@@ -1,0 +1,147 @@
+/* ==========================================================================
+   VIBE IDE WORKSPACE — HALYARD UNIFIED DESIGN SYSTEM
+   ========================================================================== */
+
+.vibe-workspace {
+  --vibe-bg: var(--ttg-bg-base);
+  --vibe-sidebar: var(--ttg-bg-sidebar);
+  --vibe-panel: var(--ttg-bg-sidebar);
+  --vibe-card: var(--ttg-bg-surface);
+  --vibe-hover: var(--ttg-bg-hover);
+  --vibe-border: var(--ttg-border-subtle);
+  --vibe-border-strong: var(--ttg-border-default);
+  --vibe-text: var(--ttg-text-primary);
+  --vibe-muted: var(--ttg-text-secondary);
+  --vibe-dim: var(--ttg-text-muted);
+  --vibe-accent: var(--ttg-accent);
+  --vibe-indigo: var(--ttg-accent);
+  --vibe-accent-soft: var(--ttg-accent-soft);
+  --vibe-ok: var(--ttg-success);
+  --vibe-danger: var(--ttg-danger);
+  background: var(--ttg-bg-base) !important;
+  color: var(--ttg-text-primary) !important;
+  font-family: var(--ttg-font-sans);
+}
+
+.vibe-workspace button,
+.vibe-workspace input,
+.vibe-workspace textarea {
+  font-family: inherit;
+}
+
+/* Live Operation Status Banner (Halyard hairline bar) */
+.vibe-operation-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-sidebar);
+  color: var(--ttg-text-secondary);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.vibe-state-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--ttg-success);
+  flex-shrink: 0;
+}
+
+.vibe-state-dot.is-running {
+  background: var(--ttg-accent);
+  animation: vibePulse 1.4s var(--ttg-ease) infinite;
+}
+
+@keyframes vibePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+.vibe-operation-phase {
+  color: var(--ttg-text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vibe-operation-time {
+  margin-left: auto;
+  color: var(--ttg-accent);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--ttg-accent-soft);
+  border: 1px solid var(--ttg-accent-border);
+  padding: 1px 7px;
+  border-radius: var(--ttg-radius-pill);
+  font-size: 11px;
+}
+
+.vibe-operation-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--ttg-danger) 35%, transparent);
+  border-radius: var(--ttg-radius-sm);
+  background: var(--ttg-danger-soft);
+  color: var(--ttg-danger);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.vibe-operation-stop:hover {
+  border-color: var(--ttg-danger);
+  background: color-mix(in srgb, var(--ttg-danger) 22%, transparent);
+}
+
+/* Conversation Stream & Halyard User Message Bubble */
+.vibe-transcript {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ttg-scrollbar-thumb) transparent;
+}
+
+.vibe-workspace .user-msg-bubble {
+  background: var(--ttg-user-bubble-bg) !important;
+  border: 1px solid var(--ttg-user-bubble-border) !important;
+  border-radius: 14px !important;
+  padding: 10px 15px !important;
+  color: var(--ttg-text-primary) !important;
+  box-shadow: none !important;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+/* Halyard Rounded Elevated Composer */
+.vibe-composer {
+  background: var(--ttg-bg-surface) !important;
+  border: 1px solid var(--ttg-border-default) !important;
+  border-radius: var(--ttg-radius-xl) !important;
+  padding: 12px 14px !important;
+  box-shadow: var(--ttg-shadow-sm) !important;
+  transition: border-color var(--ttg-duration-fast) var(--ttg-ease),
+              box-shadow var(--ttg-duration-fast) var(--ttg-ease) !important;
+}
+
+.vibe-composer:focus-within {
+  border-color: var(--ttg-border-focus) !important;
+  box-shadow: 0 0 0 2px var(--ttg-accent-soft) !important;
+}
+
+.vibe-composer textarea {
+  color: var(--ttg-text-primary) !important;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.vibe-composer textarea::placeholder {
+  color: var(--ttg-text-muted);
+}

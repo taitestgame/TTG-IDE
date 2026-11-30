@@ -1,0 +1,459 @@
+/* ==========================================================================
+   HARNESS MONITOR, MCP, CONNECTOR CATALOG & TOOLS SETTINGS — HALYARD SYSTEM
+   ========================================================================== */
+
+.harness-monitor {
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+}
+
+.harness-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.harness-heading h3 {
+  margin: 4px 0 !important;
+  font-size: 18px !important;
+  font-weight: 600 !important;
+  color: var(--ttg-text-primary);
+}
+
+.harness-monitor p,
+.harness-section > small {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ttg-text-secondary);
+}
+
+.harness-monitor button,
+.harness-monitor select {
+  background: var(--ttg-bg-surface);
+  border: 1px solid var(--ttg-border-default);
+  color: var(--ttg-text-primary);
+  border-radius: var(--ttg-radius-md);
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.harness-monitor button:hover:not(:disabled) {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-strong);
+}
+
+.harness-heading > button {
+  background: var(--ttg-btn-primary-bg);
+  border-color: transparent;
+  color: var(--ttg-btn-primary-fg);
+  font-weight: 600;
+}
+
+.harness-heading > button:hover:not(:disabled) {
+  background: var(--ttg-btn-primary-hover);
+}
+
+.harness-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.harness-stats > div {
+  padding: 14px 16px;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-lg);
+  background: var(--ttg-bg-sidebar);
+}
+
+.harness-stats span,
+.harness-stats small {
+  display: block;
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+  line-height: 1.5;
+}
+
+.harness-stats strong {
+  display: block;
+  font-size: 22px;
+  font-weight: 600;
+  color: var(--ttg-text-primary);
+  margin: 6px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.harness-stats em {
+  font-size: 11px;
+  font-style: normal;
+  color: var(--ttg-accent);
+  margin-left: 6px;
+}
+
+.harness-section {
+  padding: 18px 0;
+  border-top: 1px solid var(--ttg-border-subtle);
+}
+
+.harness-section h4 {
+  font-size: 13.5px !important;
+  font-weight: 600 !important;
+  color: var(--ttg-text-primary);
+  margin: 0 0 10px;
+}
+
+.harness-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.harness-section-title h4 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.harness-section-title > span {
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.harness-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 22px;
+  margin: 12px 0;
+}
+
+.harness-facts span {
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+}
+
+.harness-facts b {
+  margin-left: 6px;
+  color: var(--ttg-text-primary);
+  font-weight: 600;
+}
+
+.harness-memory-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.harness-memory-grid > div {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-lg);
+  background: var(--ttg-bg-sidebar);
+}
+
+.harness-memory-grid h5 {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ttg-text-primary);
+}
+
+.harness-memory-grid h5 span {
+  color: var(--ttg-accent);
+}
+
+.harness-memory-grid ul {
+  padding-left: 16px;
+  margin-top: 10px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--ttg-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.harness-table-scroll {
+  overflow-x: auto;
+  margin-top: 12px;
+}
+
+.harness-monitor table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.harness-monitor th {
+  color: var(--ttg-text-tertiary);
+  font-weight: 600;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--ttg-border-default);
+  white-space: nowrap;
+}
+
+.harness-monitor td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  color: var(--ttg-text-secondary);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+  max-width: 260px;
+}
+
+.harness-monitor td small {
+  display: block;
+  margin-top: 4px;
+  color: var(--ttg-text-tertiary);
+  font-size: 10px;
+}
+
+.harness-monitor .harness-failed td,
+.harness-monitor .harness-error {
+  color: var(--ttg-danger);
+}
+
+.harness-footer {
+  padding-top: 14px;
+  border-top: 1px solid var(--ttg-border-subtle);
+  color: var(--ttg-text-tertiary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.harness-memory-editor {
+  display: grid;
+  gap: 12px;
+  margin: 14px 0;
+  padding: 16px;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-lg);
+  background: var(--ttg-bg-sidebar);
+}
+
+.harness-memory-editor label {
+  font-size: 12px;
+  font-weight: 500;
+  display: grid;
+  gap: 6px;
+  color: var(--ttg-text-secondary);
+}
+
+.harness-memory-editor label:has(input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+}
+
+.harness-memory-editor input:not([type='checkbox']),
+.harness-memory-editor select,
+.harness-memory-editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-primary);
+  padding: 8px 11px;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-md);
+}
+
+.harness-memory-editor > div,
+.harness-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.harness-row-actions button,
+.harness-heading > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.harness-extension-toolbar {
+  display: flex;
+  gap: 10px;
+  margin: 14px 0;
+}
+
+.harness-extension-toolbar input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 12px;
+}
+
+.harness-extension {
+  border: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-sidebar);
+  border-radius: var(--ttg-radius-lg);
+  padding: 16px;
+  margin-bottom: 10px;
+}
+
+.harness-extension h4 {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  color: var(--ttg-text-primary);
+}
+
+.tool-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 13px 15px;
+  margin-bottom: 8px;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-lg);
+  background: var(--ttg-bg-sidebar);
+  transition: border-color var(--ttg-duration-fast) var(--ttg-ease),
+              background var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.tool-setting-row:hover {
+  border-color: var(--ttg-border-default);
+  background: var(--ttg-bg-surface);
+}
+
+.tool-setting-row > div:first-child {
+  min-width: 0;
+  flex: 1;
+}
+
+.tool-setting-row > div:last-child {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+
+.tool-setting-row h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ttg-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.tool-setting-row h4 svg {
+  color: var(--ttg-accent);
+}
+
+.tool-setting-row h4 span {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: var(--ttg-radius-pill);
+  background: var(--ttg-accent-soft);
+  border: 1px solid var(--ttg-accent-border);
+  color: var(--ttg-accent);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+
+.tool-setting-row p {
+  margin: 4px 0 0;
+  max-width: 760px;
+}
+
+.tool-setting-row small {
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+}
+
+/* Connector Catalog Grid */
+.connector-catalog {
+  margin-bottom: 22px;
+  padding-bottom: 18px;
+}
+
+.connector-catalog h4 {
+  margin: 0;
+  font-size: 15.5px;
+  color: var(--ttg-text-primary);
+}
+
+.connector-catalog > input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  margin-top: 8px;
+}
+
+.connector-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(244px, 1fr));
+  gap: 10px;
+  max-height: 520px;
+  overflow-y: auto;
+  margin-top: 12px;
+  padding-right: 4px;
+}
+
+.connector-grid > div {
+  border: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-sidebar);
+  border-radius: var(--ttg-radius-lg);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color var(--ttg-duration-fast) var(--ttg-ease),
+              background var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.connector-grid > div:hover {
+  border-color: var(--ttg-border-default);
+  background: var(--ttg-bg-surface);
+}
+
+.connector-grid strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ttg-text-primary);
+}
+
+.connector-grid p {
+  flex: 1;
+  font-size: 11.5px;
+  line-height: 1.5;
+  margin: 0;
+  color: var(--ttg-text-secondary);
+}
+
+.connector-grid button {
+  width: 100%;
+  justify-content: center;
+  padding: 7px 12px;
+  border-radius: var(--ttg-radius-md);
+  font-size: 12px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.connector-status {
+  padding: 10px 14px;
+  border: 1px solid var(--ttg-accent-border);
+  background: var(--ttg-accent-soft);
+  color: var(--ttg-text-primary);
+  border-radius: var(--ttg-radius-md);
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}

@@ -1,0 +1,28 @@
+// ============================================================================
+// TỆP: frontend/src/components/common/ConnectorCatalog.tsx
+// MỤC ĐÍCH: Danh mục kho ứng dụng cầu nối MCP có sẵn hỗ trợ kết nối 1 chạm (Canva, GitHub, Notion, Linear, Slack...).
+// LIÊN KẾT: Hiển thị trong tab Máy chủ MCP và mục Kết nối ứng dụng của Trợ lý.
+// ============================================================================
+
+import { BrandLogo } from './BrandLogo';
+import { Plug, ExternalLink } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { WailsService } from '../../services/wailsBridge';
+import './HarnessMonitor.css';
+
+type Connector = Awaited<ReturnType<typeof WailsService.getIDEConnectors>>[number];
+// [ConnectorCatalog] Tác dụng: Component/Hàm giao diện xử lý connector catalog | Liên kết: frontend/src/components/common/ConnectorCatalog.tsx.
+export function ConnectorCatalog({ onAdded }: { onAdded: () => void }) {
+  const [items, setItems] = useState<Connector[]>([]);
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState<Connector | null>(null);
+  const [endpoint, setEndpoint] = useState('');
+  const [serverMap, setServerMap] = useState<Record<string, any>>({});
+  const [busy, setBusy] = useState('');
+  const [status, setStatus] = useState('');
+  const refreshServers = async () => { const servers = await WailsService.getMCPServers(); const next: Record<string, any> = {}; for (const s of servers) next[s.name.toLowerCase()] = s; setServerMap(next); };
+  useEffect(() => { let live = true; Promise.all([WailsService.getIDEConnectors(), WailsService.getMCPServers()]).then(([catalog, servers]) => { if (live) { setItems(catalog); const next: Record<string, any> = {}; for (const s of servers) next[s.name.toLowerCase()] = s; setServerMap(next); } }).catch((error) => { if (live) setStatus(String(error)); }); return () => { live = false; }; }, []);
+  const connect = async (name: string) => { setBusy(name); setStatus('Đang kết nối; hoàn tất đăng nhập trong trình duyệt nếu được yêu cầu…'); try { const count = await WailsService.checkIDEConnector(await WailsService.getWorkspace(), name); await refreshServers(); setStatus(`✓ ${name}: Đã kết nối thành công · ${count} công cụ sẵn sàng.`); } catch (error) { setStatus(`${name}: ${String(error)}`); } finally { setBusy(''); } };
+  const save = async (target?: Connector, customEndpoint?: string) => { const item = target || selected; if (!item) return; const ep = customEndpoint !== undefined ? customEndpoint : endpoint; setBusy(item.name); try { const workspace = await WailsService.getWorkspace(); await WailsService.configureIDEConnector(workspace, item.name, ep); setSelected(null); onAdded(); await connect(item.name); } catch (error) { setStatus(String(error)); setBusy(''); } };
+  return <section className="connector-catalog"><div className="harness-section-title"><div><h4>Kết nối ứng dụng</h4><p>{items.length} ứng dụng trong danh mục. Các ứng dụng đã xác thực sẽ tự động kết nối và nạp công cụ cho Vibe & Trợ lý.</p></div></div><input aria-label="Tìm ứng dụng MCP" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Tìm Canva, Notion, Figma, Linear, GitLab…" />{status && <p role="status" className="connector-status" style={status.startsWith('✓') ? { color: '#34d399', borderColor: 'rgba(52,211,153,0.35)', background: 'rgba(16,185,129,0.12)' } : undefined}>{status}</p>}{selected && <form className="harness-memory-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}><label htmlFor="connector-endpoint">Endpoint · {selected.name}</label><input id="connector-endpoint" placeholder="https://server-cua-anh/mcp" value={endpoint} onChange={(event) => setEndpoint(event.target.value)} /><p>Xác thực: {selected.authType === 'oauth' ? 'OAuth qua trình duyệt khi kết nối' : 'Theo yêu cầu của server'}.</p><a href={selected.source} target="_blank" rel="noreferrer">Tài liệu nhà cung cấp</a><div><button type="submit" disabled={!!busy || !endpoint.trim()}>Lưu & Kết nối</button><button type="button" onClick={() => setSelected(null)}>Đóng</button></div></form>}<div className="connector-grid">{items.filter((item) => `${item.name} ${item.description}`.toLowerCase().includes(query.toLowerCase())).map((item) => { const srv = serverMap[item.name.toLowerCase()]; const isConnected = srv?.status === 'connected' || (srv?.toolCount ?? 0) > 0; return <div key={item.name}><div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:10,marginBottom:8}}><strong style={{display:"flex",alignItems:"center",gap:10,fontSize:13.5}}><BrandLogo name={item.name} size={34}/>{item.name}</strong><small style={{padding:"2px 8px",borderRadius:999,background:isConnected ? "rgba(16,185,129,0.16)" : "rgba(56,189,248,0.12)",border:isConnected ? "1px solid rgba(52,211,153,0.35)" : "1px solid rgba(56,189,248,0.25)",color:isConnected ? "#34d399" : "#38bdf8"}}>{isConnected ? `● Đã kết nối${srv?.toolCount ? ` (${srv.toolCount})` : ''}` : item.transport === 'stdio' ? 'Local MCP' : item.authType === 'oauth' ? 'OAuth' : 'Remote MCP'}</small></div><p>{item.description}</p><button type="button" disabled={!!busy} onClick={() => { if (srv) void connect(item.name); else if (item.transport === 'stdio' || !item.url.includes('${')) void save(item, item.transport === 'stdio' ? '' : item.url); else { setSelected(item); setEndpoint(''); setStatus(''); } }}>{busy === item.name ? 'Đang kết nối…' : isConnected ? 'Đã kết nối · Làm mới' : srv ? 'Kết nối / kiểm tra' : 'Kết nối ngay'}</button></div>; })}</div></section>;
+}

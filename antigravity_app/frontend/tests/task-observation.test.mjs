@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import ts from 'typescript';
+const source = fs.readFileSync(new URL('../src/services/taskObservation.ts', import.meta.url), 'utf8');
+const exports = {}; new Function('exports', ts.transpileModule(source, {compilerOptions: {module: ts.ModuleKind.CommonJS}}).outputText)(exports);
+const cache = new exports.TaskObservationCache();
+const value = (attempt, revision, status, kind = 'completion', id = status) => ({canonical_task_id:'task',task_id:'native',origin:'runtime',status,verification:'NOT_VERIFIED',attempt_id:attempt,provenance:'current',event:{id,task_id:'task',attempt_id:attempt,producer:'runtime',fingerprint:status,epoch:'host',revision,kind,status}});
+assert.equal(cache.accept(value('a',1,'RUNNING','progress')),true);
+assert.equal(cache.accept(value('a',1,'CANCELED')),true);
+assert.equal(cache.accept(value('a',1,'SUCCEEDED')),false);
+assert.equal(cache.accept(value('a',1,'CANCELED')),false);
+assert.equal(cache.accept(value('b',2,'SUCCEEDED')),false);
+assert.equal(cache.accept(value('b',2,'RUNNING','progress')),true);
+assert.equal(cache.accept(value('a',1,'SUCCEEDED')),false);
+assert.equal(cache.accept(value('b',2,'SUCCEEDED')),true);
+const historic = value('legacy',0,'SUCCEEDED');historic.provenance='legacy_partial';assert.equal(cache.accept(historic),false);
+console.log('Observation consumer rejects duplicate, late success, unselected/stale attempt and unknown historic provenance');

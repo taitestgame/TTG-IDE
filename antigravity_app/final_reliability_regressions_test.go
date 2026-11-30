@@ -1,0 +1,170 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+	"ttgide/internal/agent"
+)
+
+// =============================================================================
+// TASK 2 REGRESSION: edit_file Reconciler (OutcomeNoEffect vs UNKNOWN_OUTCOME)
+// =============================================================================
+func TestFinalTask2_EditFileReconcilerAndSandboxGuidance(t *testing.T) {
+	ws := t.TempDir()
+	origCode := "package demo\n\nfunc Foo() int { return 1 }\n"
+	_ = os.WriteFile(filepath.Join(ws, "demo.go"), []byte(origCode), 0644)
+
+	t.Run("AssistantDirectEditProjectFileReturnsStructuredGuidanceAndNoUnknownOutcome", func(t *testing.T) {
+		var turn int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch atomic.AddInt32(&turn, 1) {
+			case 1:
+				writeSSENativeToolCallWithContract(w, `{"expectation":"deliverable_artifact","capabilities":["project_read","scratch_write"]}`, "td_e1", "tool_describe", map[string]any{"names": []string{"edit_file"}})
+			case 2:
+				// Model mistakenly calls edit_file("demo.go") directly on Assistant
+				writeSSENativeToolCall(w, "e1", "edit_file", map[string]any{
+					"path":        "demo.go",
+					"target":      "return 1",
+					"replacement": "return 2",
+				})
+			default:
+				writeSSEChunks(w, []string{"Đã nhận lỗi sandbox, sẽ dùng ide_control để sửa dự án."})
+			}
+		}))
+		defer srv.Close()
+
+		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+		defer app.shutdown(context.Background())
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("final_task2_scratch_only", []agent.ActionCapability{agent.CapProjectRead, agent.CapScratchWrite}, nil))
+		plan, err := app.assistant().execute(ctx, "asst_edit_sandbox", "Sửa demo.go", nil)
+		// Even if completion verifier flags error tool, the tool result MUST NOT be UNKNOWN_OUTCOME
+		// and MUST contain structured guidance pointing to ide_control!
+		if plan == nil {
+			t.Fatalf("expected non-nil plan, err=%v", err)
+		}
+		foundEdit := false
+		for _, tc := range plan.ToolCalls {
+			if tc.Name == "edit_file" {
+				foundEdit = true
+				if strings.Contains(tc.Result, "UNKNOWN_OUTCOME") {
+					t.Fatalf("pre-write missing file in scratch must be OutcomeNoEffect, NOT UNKNOWN_OUTCOME: %s", tc.Result)
+				}
+				if !strings.Contains(tc.Result, "ASSISTANT_SANDBOX_READ_ONLY_PROJECT") || !strings.Contains(tc.Result, "ide_control") {
+					t.Fatalf("expected structured sandbox guidance pointing to ide_control, got: %s", tc.Result)
+				}
+			}
+		}
+		if !foundEdit {
+			t.Fatalf("expected edit_file call to be recorded")
+		}
+		// Project demo.go MUST remain untouched!
+		after, _ := os.ReadFile(filepath.Join(ws, "demo.go"))
+		if string(after) != origCode {
+			t.Fatalf("SECURITY VIOLATION: project demo.go was modified!")
+		}
+	})
+
+	t.Run("PatchMismatchOnScratchFileReturnsOutcomeNoEffectNotUnknownOutcome", func(t *testing.T) {
+		var turn int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch atomic.AddInt32(&turn, 1) {
+			case 1:
+				writeSSENativeToolCallWithContract(w, `{"expectation":"deliverable_artifact","capabilities":["project_read","scratch_write"]}`, "td_em", "tool_describe", map[string]any{"names": []string{"edit_file"}})
+			case 2:
+				writeSSENativeToolCall(w, "e_mis", "edit_file", map[string]any{
+					"path":        "scratch.txt",
+					"target":      "NON_EXISTENT_SNIPPET",
+					"replacement": "NEW",
+				})
+			case 3:
+				// Follow-up valid edit proves session was NOT poisoned by UNKNOWN_OUTCOME!
+				writeSSENativeToolCall(w, "e_ok", "edit_file", map[string]any{
+					"path":        "scratch.txt",
+					"target":      "OLD_VALUE",
+					"replacement": "NEW_VALUE",
+				})
+			default:
+				writeSSEChunks(w, []string{"Đã sửa scratch.txt thành NEW_VALUE sau khi nhận lỗi target không khớp."})
+			}
+		}))
+		defer srv.Close()
+
+		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+		defer app.shutdown(context.Background())
+		sessScratchDir := app.assistant().sessionWorkspaceDir("asst_edit_mismatch")
+		_ = os.WriteFile(filepath.Join(sessScratchDir, "scratch.txt"), []byte("OLD_VALUE\n"), 0644)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("final_task2_scratch_mismatch", []agent.ActionCapability{agent.CapProjectRead, agent.CapScratchWrite}, nil))
+		plan, err := app.assistant().execute(ctx, "asst_edit_mismatch", "Sửa scratch.txt", nil)
+		if err != nil {
+			t.Fatalf("expected recovery after patch mismatch without UNKNOWN_OUTCOME halt, got: %v", err)
+		}
+		if plan == nil || !strings.Contains(plan.Answer, "NEW_VALUE") {
+			t.Fatalf("unexpected plan: %#v", plan)
+		}
+		after, _ := os.ReadFile(filepath.Join(sessScratchDir, "scratch.txt"))
+		if !strings.Contains(string(after), "NEW_VALUE") {
+			t.Fatalf("expected scratch.txt updated to NEW_VALUE, got: %q", string(after))
+		}
+	})
+}
+
+// =============================================================================
+// TASK 4 REGRESSION: Final Response Protocol Recovery (No Tool Replay)
+// =============================================================================
+func TestFinalTask4_FinalResponseSummaryRecoveryWithoutReplay(t *testing.T) {
+	ws := t.TempDir()
+	var turn int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&turn, 1)
+		switch n {
+		case 1:
+			writeSSENativeToolCallWithContract(w, `{"expectation":"deliverable_artifact","capabilities":["project_read","scratch_write"]}`, "w1", "write_file", map[string]any{
+				"path":    "report.md",
+				"content": "TOTAL: 3950\n",
+			})
+		case 2:
+			// Simulate model emitting pure malformed textual directive on final turn
+			writeSSEChunks(w, []string{"!call nonexistent_tool foo=\"bar\""})
+		default:
+			// Bounded text-only summary recovery turn (tools=nil) succeeds!
+			writeSSEChunks(w, []string{"Đã ghi tệp report.md với tổng TOTAL: 3950 thành công."})
+		}
+	}))
+	defer srv.Close()
+
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	plan, err := app.assistant().execute(ctx, "asst_task4_summary_rec", "Ghi report.md với TOTAL: 3950.", nil)
+	if err != nil {
+		t.Fatalf("expected bounded text-only summary recovery to succeed, got: %v", err)
+	}
+	if plan == nil || !strings.Contains(plan.Answer, "3950") {
+		t.Fatalf("expected clean final summary containing 3950, got: %#v", plan)
+	}
+	// Verify write_file ran ONCE (no mutation replay!)
+	writeCount := 0
+	for _, tc := range plan.ToolCalls {
+		if tc.Name == "write_file" {
+			writeCount++
+		}
+	}
+	if writeCount != 1 {
+		t.Fatalf("expected write_file executed exactly once (no replay), got %d", writeCount)
+	}
+}

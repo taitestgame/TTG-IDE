@@ -1,0 +1,471 @@
+/* ==========================================================================
+   SHARED HALYARD CONVERSATION PRESENTATION LAYER
+   Exact geometry from @deepseek-ai/dsh-client-ui-conversation (MIT License)
+   ========================================================================== */
+
+.ttg-conv-root {
+  --dsh-chat-content-width: 748px;
+  --dsh-composer-card-max-width: 780px;
+  --dsh-composer-side-clearance: 16px;
+  --dsh-composer-text-max-height: 336px;
+
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-primary);
+  overflow: hidden;
+}
+
+.ttg-conv-root.is-compact {
+  --dsh-chat-content-width: 100%;
+  --dsh-composer-card-max-width: 100%;
+  --dsh-composer-side-clearance: 10px;
+}
+
+/* Single Halyard Session Header (exact reference padding: 20px 28px 14px 20px) */
+.ttg-conv-header {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 28px 14px 20px;
+  margin-bottom: 10px;
+  background: var(--ttg-bg-base);
+  --wails-draggable: drag;
+}
+
+.ttg-conv-root.is-compact .ttg-conv-header {
+  padding: 10px 14px;
+  margin-bottom: 4px;
+}
+
+.ttg-conv-header::after {
+  content: '';
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 0;
+  height: 1px;
+  background: var(--ttg-border-subtle);
+}
+
+.ttg-conv-header-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  --wails-draggable: no-drag;
+}
+
+.ttg-conv-header-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ttg-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ttg-conv-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  --wails-draggable: no-drag;
+}
+
+/* Centered Transcript Column (max-width: 748px) */
+.ttg-conv-transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 20px 20px;
+  user-select: text;
+}
+
+.ttg-conv-transcript-inner {
+  width: 100%;
+  max-width: var(--dsh-chat-content-width);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+/* Halyard EmptyHero (Zero 3-Card SaaS Clutter) */
+.ttg-conv-empty {
+  width: 100%;
+  max-width: var(--dsh-chat-content-width);
+  margin: auto;
+  padding: 40px 16px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+}
+
+.ttg-conv-empty-mark {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ttg-bg-sidebar);
+  border: 1px solid var(--ttg-border-default);
+  color: var(--ttg-accent);
+}
+
+.ttg-conv-empty h1 {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--ttg-text-primary);
+}
+
+.ttg-conv-empty p {
+  margin: 0;
+  max-width: 520px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--ttg-text-secondary);
+}
+
+.ttg-conv-empty-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* Bottom-Pinned Composer Region (max-width: 780px, side clearance 16px) */
+.ttg-conv-composer-region {
+  flex: none;
+  width: 100%;
+  padding: 4px var(--dsh-composer-side-clearance) 16px;
+  background: var(--ttg-bg-base);
+}
+
+.ttg-conv-composer-stack {
+  width: 100%;
+  max-width: var(--dsh-composer-card-max-width);
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Unified Dock Directly Above Composer (Queue / Plan / Approval / Activity) */
+.ttg-composer-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 8px;
+}
+
+.ttg-composer-dock-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 12px;
+  background: var(--ttg-bg-sidebar);
+  font-size: 12px;
+  color: var(--ttg-text-secondary);
+}
+
+/* Compact Halyard ToolNode Summary Row */
+.ttg-tool-node {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 10px;
+  background: var(--ttg-bg-sidebar);
+  color: var(--ttg-text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-tool-node:hover {
+  background: var(--ttg-bg-surface);
+  border-color: var(--ttg-border-default);
+}
+
+.ttg-tool-node-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ttg-tool-node-name {
+  font-family: var(--ttg-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ttg-text-primary);
+  white-space: nowrap;
+}
+
+.ttg-tool-node-summary {
+  font-size: 12px;
+  color: var(--ttg-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-tool-node-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Collapsible ReasoningRow */
+.ttg-reasoning-row {
+  border-left: 2px solid var(--ttg-border-default);
+  padding-left: 12px;
+  margin: 4px 0;
+}
+
+.ttg-reasoning-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  color: var(--ttg-text-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ttg-reasoning-toggle:hover {
+  color: var(--ttg-text-primary);
+}
+
+.ttg-reasoning-body {
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ttg-text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+
+/* ==========================================================================
+   CONVERSATION ACTIVITY TIMELINE & JUMP-TO-LATEST
+   ========================================================================== */
+.ttg-timeline-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ttg-timeline-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ttg-timeline-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ttg-border-subtle);
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-timeline-chip:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-timeline-chip.is-active {
+  background: var(--ttg-bg-active);
+  border-color: var(--ttg-border-default);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-timeline-chip small {
+  font-size: 10.5px;
+  color: var(--ttg-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ttg-timeline-empty {
+  padding: 18px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ttg-text-muted);
+}
+
+.ttg-timeline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ttg-timeline-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ttg-timeline-row {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-timeline-row:hover {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-default);
+}
+
+.ttg-timeline-row.is-error {
+  border-color: color-mix(in srgb, var(--ttg-danger) 35%, transparent);
+}
+
+.ttg-timeline-icon {
+  color: var(--ttg-accent);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ttg-timeline-row.is-error .ttg-timeline-icon {
+  color: var(--ttg-danger);
+}
+
+.ttg-timeline-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ttg-timeline-copy strong {
+  font-size: 12px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-timeline-copy small {
+  font-size: 11px;
+  color: var(--ttg-text-muted);
+  font-family: var(--ttg-font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-timeline-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--ttg-text-muted);
+  flex-shrink: 0;
+}
+
+.ttg-timeline-inspect-btn {
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--ttg-border-subtle);
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ttg-timeline-inspect-btn:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-scroll-latest-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 40;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ttg-border-default);
+  background: var(--ttg-bg-elevated);
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: var(--ttg-shadow-md);
+  cursor: pointer;
+  animation: ttg-popover-in var(--ttg-duration-menu) var(--ttg-ease) both;
+}
+
+.ttg-scroll-latest-btn:hover {
+  background: var(--ttg-bg-surface);
+  border-color: var(--ttg-border-strong);
+}

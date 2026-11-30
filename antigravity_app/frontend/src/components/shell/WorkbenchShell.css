@@ -1,0 +1,1026 @@
+/* ==========================================================================
+   TTG IDE — HALYARD-FAITHFUL 3-COLUMN WORKBENCH SHELL
+   Derived from @deepseek-ai/dsh-client-ui-layout & dsh-client-ui-sidebar (MIT)
+   ========================================================================== */
+
+.ttg-shell-frame {
+  position: relative;
+  display: grid;
+  grid-template-rows: 100%;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+  transition: grid-template-columns 0.28s var(--ttg-ease);
+}
+
+.ttg-shell-frame[data-dragging='true'] {
+  transition: none;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ttg-shell-frame,
+  .ttg-shell-handle {
+    transition: none;
+  }
+}
+
+.ttg-shell-sidebar-col {
+  background: var(--ttg-bg-sidebar);
+  border-right: 1px solid var(--ttg-border-subtle);
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ttg-shell-center-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--ttg-bg-base);
+}
+
+.ttg-shell-details-col {
+  border-left: 1px solid var(--ttg-border-default);
+  background: var(--ttg-bg-sidebar);
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ttg-shell-frame[data-details-collapsed='true'] .ttg-shell-details-col {
+  border-left: none;
+}
+
+/* Halyard Drag Handles */
+.ttg-shell-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  margin-left: -4px;
+  cursor: col-resize;
+  z-index: 30;
+  touch-action: none;
+  transition: left 0.28s var(--ttg-ease);
+}
+
+.ttg-shell-frame[data-dragging='true'] .ttg-shell-handle {
+  transition: none;
+}
+
+.ttg-shell-handle:hover::before,
+.ttg-shell-handle[data-dragging='true']::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: var(--ttg-accent);
+  opacity: 0.55;
+}
+
+.ttg-shell-handle[data-side='details']::after {
+  content: '';
+  box-sizing: border-box;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 10px;
+  height: 32px;
+  transform: translate(-50%, -50%);
+  border-radius: 10px;
+  background: var(--ttg-bg-elevated);
+  border: 1px solid var(--ttg-border-default);
+  opacity: 0;
+  transition: opacity 0.2s var(--ttg-ease), background 0.15s var(--ttg-ease);
+}
+
+.ttg-shell-handle[data-side='details']:hover::after,
+.ttg-shell-handle[data-side='details'][data-dragging='true']::after {
+  opacity: 1;
+}
+
+/* ==========================================================================
+   APP SIDEBAR (Halyard SidebarRoot: 264px expanded / 56px collapsed rail)
+   ========================================================================== */
+.ttg-sidebar {
+  --ttg-sidebar-px: 12px;
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 6px var(--ttg-sidebar-px) 10px;
+  background: var(--ttg-bg-sidebar);
+  color: var(--ttg-text-primary);
+  font-size: 13px;
+  user-select: none;
+  overflow: hidden;
+}
+
+.ttg-sidebar.is-collapsed {
+  padding: 14px 10px 10px;
+  align-items: center;
+}
+
+.ttg-sidebar-logo-row {
+  flex: none;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0 6px 4px;
+  margin-bottom: 4px;
+  --wails-draggable: drag;
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-logo-row {
+  height: 36px;
+  padding: 0;
+  margin-bottom: 10px;
+  justify-content: center;
+}
+
+.ttg-sidebar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--ttg-text-primary);
+  cursor: pointer;
+  text-align: left;
+  --wails-draggable: no-drag;
+}
+
+.ttg-sidebar-brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ttg-bg-surface);
+  border: 1px solid var(--ttg-border-default);
+  color: var(--ttg-accent);
+  flex-shrink: 0;
+}
+
+.ttg-sidebar-brand-name {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ttg-sidebar-brand-name span {
+  color: var(--ttg-accent);
+  margin-left: 2px;
+}
+
+.ttg-sidebar-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  --wails-draggable: no-drag;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-sidebar-icon-btn:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
+
+/* Halyard New Session Button (height 38px, radius 12px) */
+.ttg-sidebar-new-btn {
+  flex: none;
+  height: 38px;
+  margin: 0 0 8px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--ttg-border-default);
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-sidebar-new-btn:hover {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-strong);
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-new-btn {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 10px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-new-btn:hover {
+  background: var(--ttg-bg-hover);
+}
+
+/* Search / Command Trigger */
+.ttg-sidebar-search {
+  flex: none;
+  height: 32px;
+  margin-bottom: 10px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-tertiary);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.ttg-sidebar-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+}
+
+.ttg-sidebar-search input::placeholder {
+  color: var(--ttg-text-muted);
+}
+
+/* Primary Navigation (Vibe, Code, Assistant, Research Lab, Multi-AI) */
+.ttg-sidebar-nav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-nav {
+  align-items: center;
+  width: 100%;
+}
+
+.ttg-sidebar-nav-item {
+  height: 32px;
+  width: 100%;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-sidebar-nav-item:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-sidebar-nav-item[aria-current='page'] {
+  background: var(--ttg-bg-active);
+  color: var(--ttg-text-primary);
+  font-weight: 600;
+}
+
+.ttg-sidebar-nav-item[aria-current='page'] svg {
+  color: var(--ttg-accent);
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-nav-item {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 10px;
+}
+
+/* Scrollable Workspace & Sessions Region */
+.ttg-sidebar-region {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+
+.ttg-sidebar-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ttg-text-muted);
+}
+
+.ttg-workspace-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ttg-workspace-header-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ttg-workspace-toggle {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ttg-text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ttg-workspace-toggle:hover {
+  background: var(--ttg-bg-hover);
+}
+
+.ttg-workspace-toggle span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-workspace-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 12px;
+  margin-left: 10px;
+  border-left: 1px solid var(--ttg-border-subtle);
+}
+
+.ttg-session-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 22px;
+  align-items: center;
+  border-radius: 7px;
+}
+
+.ttg-session-row:hover {
+  background: var(--ttg-bg-hover);
+}
+
+.ttg-session-row.is-active {
+  background: var(--ttg-bg-active);
+}
+
+.ttg-session-btn {
+  height: 30px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ttg-session-row.is-active .ttg-session-btn,
+.ttg-session-btn:hover {
+  color: var(--ttg-text-primary);
+}
+
+.ttg-session-row.is-active .ttg-session-btn {
+  font-weight: 500;
+}
+
+.ttg-session-btn span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-session-more {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ttg-text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.ttg-session-row:hover .ttg-session-more,
+.ttg-session-row.is-active .ttg-session-more {
+  opacity: 1;
+}
+
+.ttg-session-more:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+/* Sidebar Footer (Settings + Theme + Command Palette pinned bottom-left) */
+.ttg-sidebar-footer {
+  flex: none;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--ttg-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-footer {
+  align-items: center;
+  width: 100%;
+}
+
+.ttg-sidebar-footer-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-footer-row {
+  flex-direction: column;
+}
+
+.ttg-sidebar-footer-btn {
+  height: 34px;
+  flex: 1;
+  min-width: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ttg-sidebar-footer-btn:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-sidebar.is-collapsed .ttg-sidebar-footer-btn {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  padding: 0;
+  justify-content: center;
+  border-radius: 10px;
+}
+
+/* ==========================================================================
+   RIGHT CONTEXTUAL DETAILS DRAWER (Halyard DetailsPanel)
+   ========================================================================== */
+.ttg-details-drawer {
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--ttg-bg-sidebar);
+  color: var(--ttg-text-primary);
+  overflow: hidden;
+}
+
+.ttg-details-header {
+  flex: none;
+  min-height: 56px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ttg-details-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ttg-details-title strong {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ttg-details-subtitle {
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ttg-details-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px;
+  user-select: text;
+}
+
+.ttg-details-body pre {
+  background: var(--ttg-code-bg);
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 10px;
+  padding: 12px;
+  font-family: var(--ttg-font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ttg-text-secondary);
+}
+
+
+/* ==========================================================================
+   PHASE 3 PRODUCT POLISH: FOCUS MODE, CONTEXTUAL SIDEBAR, PINNED INSPECTOR
+   ========================================================================== */
+.ttg-shell-frame[data-focus-mode='true'] .ttg-shell-sidebar-col {
+  border-right: none;
+}
+
+.ttg-sidebar-nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.ttg-sidebar-sub-item {
+  height: 29px;
+  font-size: 12px;
+  padding-left: 10px;
+}
+
+.ttg-sidebar-context-note {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ttg-bg-surface);
+  border: 1px solid var(--ttg-border-subtle);
+  color: var(--ttg-text-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+  margin: 2px 0 4px;
+}
+
+.ttg-details-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ttg-text-muted);
+  line-height: 1.2;
+}
+
+.ttg-details-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.ttg-sidebar-icon-btn.is-pinned {
+  color: var(--ttg-accent);
+  background: var(--ttg-accent-soft);
+}
+
+.ttg-details-meta-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.ttg-details-pre {
+  margin: 0;
+}
+
+/* Floating exit focus-mode pill (non-intrusive, bottom-left) */
+.ttg-focus-exit-pill {
+  position: fixed;
+  left: 14px;
+  bottom: 14px;
+  z-index: 60;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--ttg-border-default);
+  background: var(--ttg-bg-elevated);
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-shadow: var(--ttg-shadow-md);
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-focus-exit-pill:hover {
+  background: var(--ttg-bg-surface);
+  border-color: var(--ttg-border-strong);
+}
+
+
+/* ==========================================================================
+   V3 CODE MODE SINGLE SIDEBAR, MODE SWITCHER & ACTIVITY PANEL STYLES
+   ========================================================================== */
+.ttg-mode-switcher {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  --wails-draggable: no-drag;
+}
+
+.ttg-mode-switcher-trigger {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px 0 4px;
+  border-radius: 8px;
+  border: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-mode-switcher-trigger:hover {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-default);
+}
+
+.ttg-mode-switcher-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-mode-switcher-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 80;
+  background: var(--ttg-bg-elevated);
+  border: 1px solid var(--ttg-border-default);
+  border-radius: 10px;
+  box-shadow: var(--ttg-shadow-lg);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ttg-mode-switcher-item {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ttg-mode-switcher-item:hover,
+.ttg-mode-switcher-item.is-active {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-mode-switcher-item.is-active svg {
+  color: var(--ttg-accent);
+}
+
+/* Code Single-Sidebar Explorer */
+.ttg-code-sidebar {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  gap: 6px;
+}
+
+.ttg-code-tabs {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--ttg-bg-base);
+  border: 1px solid var(--ttg-border-subtle);
+}
+
+.ttg-code-tab {
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.ttg-code-tab:hover {
+  color: var(--ttg-text-primary);
+}
+
+.ttg-code-tab.is-active {
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  font-weight: 600;
+}
+
+.ttg-code-project-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 2px;
+}
+
+.ttg-code-project-name {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.ttg-code-project-name:hover {
+  background: var(--ttg-bg-hover);
+}
+
+.ttg-code-project-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-code-project-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.ttg-tree-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ttg-tree-row {
+  width: 100%;
+  min-height: 26px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-tree-row:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.ttg-tree-row.is-active {
+  background: var(--ttg-bg-active);
+  color: var(--ttg-text-primary);
+  font-weight: 500;
+}
+
+.ttg-tree-chevron {
+  width: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ttg-text-muted);
+  flex-shrink: 0;
+}
+
+.ttg-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-tree-dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ttg-accent);
+  flex-shrink: 0;
+}
+
+.ttg-code-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Header Activity Icon with Running Dot (No Text Label!) */
+.ttg-activity-icon-btn {
+  position: relative;
+}
+
+.ttg-activity-live-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ttg-accent);
+  box-shadow: 0 0 0 2px var(--ttg-bg-base);
+}
+
+/* Activity Panel 5 Collapsible Groups */
+.ttg-activity-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ttg-activity-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--ttg-bg-surface);
+  border: 1px solid var(--ttg-border-subtle);
+  font-size: 11.5px;
+  color: var(--ttg-text-secondary);
+}
+
+.ttg-activity-group {
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 10px;
+  background: var(--ttg-bg-base);
+  overflow: hidden;
+}
+
+.ttg-activity-group-head {
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.ttg-activity-group-head:hover {
+  background: var(--ttg-bg-hover);
+}
+
+.ttg-activity-group-body {
+  padding: 6px 10px 10px;
+  border-top: 1px solid var(--ttg-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}

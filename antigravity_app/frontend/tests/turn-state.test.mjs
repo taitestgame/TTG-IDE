@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import ts from 'typescript';
+const source = fs.readFileSync(new URL('../src/services/turnState.ts',import.meta.url),'utf8');
+const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText;
+const exports={};new Function('exports',compiled)(exports);
+const items=[{type:'text',id:'earlier',text:'hello'},{type:'tool',toolCall:{id:'read',name:'read_file'}},{type:'text',id:'draft',text:'hello'}];
+assert.deepEqual(exports.retractTurnText(items,'draft'),items.slice(0,2));
+const final=exports.finalizeTurnTrajectory(items,'draft','Verified project answer');
+assert.equal(final.at(-1).text,'Verified project answer');
+assert.equal(final.filter(item=>item.type==='text'&&item.text==='Verified project answer').length,1);
+assert.equal(final[0].text,'hello');
+assert.equal(items.length,3);
+console.log('Turn response lifecycle checks passed');

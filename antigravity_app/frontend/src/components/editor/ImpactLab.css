@@ -1,0 +1,161 @@
+/* ==========================================================================
+   IMPACT LAB — HALYARD UNIFIED DESIGN SYSTEM
+   ========================================================================== */
+.impact-lab {
+  height: clamp(240px, 42vh, 470px);
+  min-height: 180px;
+  flex-shrink: 0;
+  overflow: auto;
+  border-top: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-sidebar);
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+  font-size: 12.5px;
+  padding: 12px 16px;
+}
+
+.impact-lab header,
+.impact-overview,
+.impact-lab nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.impact-lab header > span {
+  flex: 1;
+  color: var(--ttg-text-secondary);
+}
+
+.impact-lab button,
+.impact-lab select {
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-sm);
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-primary);
+  padding: 4px 9px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.impact-lab button:hover:not(:disabled) {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-strong);
+}
+
+.impact-lab button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.impact-lab button[aria-pressed='true'] {
+  border-color: var(--ttg-accent-border);
+  background: var(--ttg-accent-soft);
+  color: var(--ttg-accent);
+  font-weight: 600;
+}
+
+.impact-overview code {
+  overflow-wrap: anywhere;
+  font-family: var(--ttg-font-mono);
+  background: var(--ttg-inline-code-bg);
+  padding: 1px 5px;
+  border-radius: var(--ttg-radius-xs);
+}
+
+.impact-snapshot {
+  overflow-wrap: anywhere;
+  color: var(--ttg-text-secondary);
+}
+
+.impact-snapshot b,
+.impact-warning {
+  color: var(--ttg-warning);
+}
+
+.impact-warning {
+  overflow-wrap: anywhere;
+  margin: 6px 0;
+}
+
+.impact-note {
+  color: var(--ttg-text-tertiary);
+}
+
+.impact-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  margin: 8px 0;
+  color: var(--ttg-text-secondary);
+}
+
+.impact-graph {
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-md);
+  background: var(--ttg-bg-base);
+  padding: 8px;
+}
+
+.impact-graph svg {
+  width: 100%;
+  min-width: 550px;
+  font-size: 10px;
+}
+
+.impact-graph g {
+  cursor: pointer;
+}
+
+.impact-graph g:focus rect {
+  stroke-width: 2.5;
+}
+
+.impact-tests > div,
+.impact-evidence > div {
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  padding: 8px 0;
+}
+
+.impact-tests small,
+.impact-evidence small {
+  display: block;
+  color: var(--ttg-text-tertiary);
+}
+
+.impact-location {
+  display: block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+  margin: 4px 0;
+}
+
+.impact-status {
+  color: var(--ttg-accent);
+  font-weight: 500;
+}
+
+.impact-lab pre {
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--ttg-font-mono);
+  font-size: 11.5px;
+  background: var(--ttg-code-bg);
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-md);
+  padding: 10px;
+}
+
+.impact-lab details {
+  margin: 8px 0;
+}

@@ -1,0 +1,737 @@
+/* ==========================================================================
+   TTG IDE UNIFIED DESIGN SYSTEM — HALYARD EDITION
+   Single source of truth for Primitive -> Semantic -> Component tokens.
+   Reference: @tokenharbor/halyard / @deepseek-ai/dsh-web-frontend (MIT)
+   ========================================================================== */
+
+:root {
+  /* ------------------------------------------------------------------------
+     1. PRIMITIVE PALETTE (Halyard Bluish-Neutral & Semantic Scales)
+     ------------------------------------------------------------------------ */
+  --ttg-p-neutral-0: #ffffff;
+  --ttg-p-neutral-50: #f9fafb;
+  --ttg-p-neutral-60: #f5f6f7;
+  --ttg-p-neutral-75: #f1f3f5;
+  --ttg-p-neutral-100: #ebeef2;
+  --ttg-p-neutral-150: #e9ecf2;
+  --ttg-p-neutral-200: #e1e5ee;
+  --ttg-p-neutral-300: #cfd3d6;
+  --ttg-p-neutral-400: #adb2b8;
+  --ttg-p-neutral-500: #979da6;
+  --ttg-p-neutral-600: #81858c;
+  --ttg-p-neutral-700: #61666b;
+  --ttg-p-neutral-750: #43454a;
+  --ttg-p-neutral-800: #353638;
+  --ttg-p-neutral-850: #2c2c2e;
+  --ttg-p-neutral-875: #232324;
+  --ttg-p-neutral-900: #1b1b1c;
+  --ttg-p-neutral-950: #151517;
+  --ttg-p-neutral-1000: #0f1115;
+
+  --ttg-p-blue-50: #edf3fe;
+  --ttg-p-blue-100: #e4edfd;
+  --ttg-p-blue-200: #d3e2ff;
+  --ttg-p-blue-400: #679efe;
+  --ttg-p-blue-450: #5686fe;
+  --ttg-p-blue-500: #4176e6;
+  --ttg-p-blue-600: #3360c4;
+  --ttg-p-blue-900: #283142;
+
+  --ttg-p-green-400: #4ed17e;
+  --ttg-p-green-500: #22c55e;
+  --ttg-p-green-600: #16a34a;
+  --ttg-p-amber-400: #f7ad31;
+  --ttg-p-amber-500: #f59e0b;
+  --ttg-p-amber-600: #d97706;
+  --ttg-p-red-400: #f25a5a;
+  --ttg-p-red-500: #ef4444;
+  --ttg-p-red-600: #dc2626;
+
+  /* ------------------------------------------------------------------------
+     2. TYPOGRAPHY, SPACING, RADII, MOTION
+     ------------------------------------------------------------------------ */
+  --ttg-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Helvetica Neue", Arial, sans-serif;
+  --ttg-font-mono: "SF Mono", "JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, Menlo, monospace;
+
+  --ttg-space-1: 4px;
+  --ttg-space-2: 8px;
+  --ttg-space-3: 12px;
+  --ttg-space-4: 16px;
+  --ttg-space-5: 20px;
+  --ttg-space-6: 24px;
+
+  --ttg-radius-xs: 4px;
+  --ttg-radius-sm: 6px;
+  --ttg-radius-md: 8px;
+  --ttg-radius-lg: 12px;
+  --ttg-radius-xl: 16px;
+  --ttg-radius-pill: 9999px;
+
+  --ttg-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ttg-ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
+  --ttg-duration-fast: 100ms;
+  --ttg-duration-menu: 140ms;
+  --ttg-duration-base: 180ms;
+  --ttg-duration-panel: 220ms;
+  --ttg-duration-modal: 190ms;
+  --ttg-duration-slow: 260ms;
+
+  /* Typography Scale (Vietnamese-friendly optical hierarchy) */
+  --ttg-text-workspace: 15px;
+  --ttg-text-section: 13px;
+  --ttg-text-body: 13.5px;
+  --ttg-text-secondary-size: 12.5px;
+  --ttg-text-meta: 11.5px;
+  --ttg-text-micro: 10.5px;
+
+  /* ------------------------------------------------------------------------
+     3. SEMANTIC TOKENS — HALYARD DARK (Default Desktop Theme)
+     ------------------------------------------------------------------------ */
+  color-scheme: dark;
+  --ttg-bg-base: var(--ttg-p-neutral-950);
+  --ttg-bg-sidebar: var(--ttg-p-neutral-900);
+  --ttg-bg-surface: var(--ttg-p-neutral-875);
+  --ttg-bg-elevated: var(--ttg-p-neutral-850);
+  --ttg-bg-menu: var(--ttg-p-neutral-800);
+  --ttg-bg-hover: rgba(255, 255, 255, 0.06);
+  --ttg-bg-active: rgba(255, 255, 255, 0.11);
+  --ttg-bg-backdrop: rgba(0, 0, 0, 0.56);
+  --ttg-bg-skeleton: rgba(255, 255, 255, 0.07);
+
+  --ttg-border-subtle: rgba(255, 255, 255, 0.06);
+  --ttg-border-default: rgba(255, 255, 255, 0.11);
+  --ttg-border-strong: rgba(255, 255, 255, 0.18);
+  --ttg-border-focus: var(--ttg-p-blue-400);
+
+  --ttg-text-primary: var(--ttg-p-neutral-50);
+  --ttg-text-secondary: var(--ttg-p-neutral-300);
+  --ttg-text-tertiary: var(--ttg-p-neutral-400);
+  --ttg-text-muted: var(--ttg-p-neutral-600);
+
+  --ttg-accent: var(--ttg-p-blue-400);
+  --ttg-accent-hover: var(--ttg-p-blue-450);
+  --ttg-accent-soft: rgba(103, 158, 254, 0.14);
+  --ttg-accent-border: rgba(103, 158, 254, 0.32);
+
+  /* Monochrome High-Contrast Primary Button (Halyard Signature) */
+  --ttg-btn-primary-bg: var(--ttg-p-neutral-50);
+  --ttg-btn-primary-fg: var(--ttg-p-neutral-1000);
+  --ttg-btn-primary-hover: var(--ttg-p-neutral-100);
+
+  --ttg-success: var(--ttg-p-green-400);
+  --ttg-success-soft: rgba(78, 209, 126, 0.14);
+  --ttg-warning: var(--ttg-p-amber-400);
+  --ttg-warning-soft: rgba(247, 173, 49, 0.14);
+  --ttg-danger: var(--ttg-p-red-400);
+  --ttg-danger-soft: rgba(242, 90, 90, 0.14);
+
+  --ttg-code-bg: var(--ttg-p-neutral-900);
+  --ttg-code-header: var(--ttg-p-neutral-850);
+  --ttg-inline-code-bg: var(--ttg-p-neutral-850);
+  --ttg-user-bubble-bg: var(--ttg-p-neutral-875);
+  --ttg-user-bubble-border: rgba(255, 255, 255, 0.08);
+
+  --ttg-scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --ttg-scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+
+  --ttg-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.24);
+  --ttg-shadow-md: 0 6px 20px rgba(0, 0, 0, 0.36);
+  --ttg-shadow-lg: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 16px 40px rgba(0, 0, 0, 0.56);
+
+  /* ------------------------------------------------------------------------
+     4. LEGACY / MODULE TOKEN BRIDGES (Zero-Break Compatibility)
+     ------------------------------------------------------------------------ */
+  --ag-bg-base: var(--ttg-bg-base);
+  --ag-bg-surface: var(--ttg-bg-sidebar);
+  --ag-bg-sidebar: var(--ttg-bg-sidebar);
+  --ag-bg-activity: var(--ttg-bg-base);
+  --ag-bg-card: var(--ttg-bg-surface);
+  --ag-bg-elevated: var(--ttg-bg-elevated);
+  --ag-bg-input: var(--ttg-bg-surface);
+  --ag-bg-hover: var(--ttg-bg-hover);
+  --ag-bg-card-hover: var(--ttg-bg-elevated);
+  --ag-bg-active: var(--ttg-bg-active);
+  --ag-border: var(--ttg-border-default);
+  --ag-border-subtle: var(--ttg-border-subtle);
+  --ag-border-strong: var(--ttg-border-strong);
+  --ag-border-hover: var(--ttg-border-strong);
+  --ag-border-focus: var(--ttg-border-focus);
+  --ag-text-primary: var(--ttg-text-primary);
+  --ag-text-secondary: var(--ttg-text-secondary);
+  --ag-text-muted: var(--ttg-text-muted);
+  --ag-blue: var(--ttg-accent);
+  --ag-cyan: var(--ttg-accent);
+  --ag-blue-light: var(--ttg-accent);
+  --ag-blue-hover: var(--ttg-accent-hover);
+  --ag-purple: var(--ttg-accent);
+  --ag-green: var(--ttg-success);
+  --ag-amber: var(--ttg-warning);
+  --ag-red: var(--ttg-danger);
+  --ag-surface-glass: var(--ttg-bg-elevated);
+  --ag-accent-gradient: var(--ttg-btn-primary-bg);
+  --ag-shadow-lg: var(--ttg-shadow-lg);
+  --ag-glow-primary: none;
+
+  --wb-bg: var(--ttg-bg-base);
+  --wb-panel: var(--ttg-bg-sidebar);
+  --wb-surface: var(--ttg-bg-surface);
+  --wb-raised: var(--ttg-bg-elevated);
+  --wb-hover: var(--ttg-bg-hover);
+  --wb-line: var(--ttg-border-subtle);
+  --wb-line-strong: var(--ttg-border-default);
+  --wb-text: var(--ttg-text-primary);
+  --wb-muted: var(--ttg-text-secondary);
+  --wb-dim: var(--ttg-text-muted);
+  --wb-accent: var(--ttg-accent);
+  --wb-indigo: var(--ttg-accent);
+  --wb-accent-soft: var(--ttg-accent-soft);
+  --wb-ok: var(--ttg-success);
+  --wb-warn: var(--ttg-warning);
+  --wb-danger: var(--ttg-danger);
+
+  --vibe-bg: var(--ttg-bg-base);
+  --vibe-sidebar: var(--ttg-bg-sidebar);
+  --vibe-panel: var(--ttg-bg-sidebar);
+  --vibe-card: var(--ttg-bg-surface);
+  --vibe-hover: var(--ttg-bg-hover);
+  --vibe-border: var(--ttg-border-subtle);
+  --vibe-border-strong: var(--ttg-border-default);
+  --vibe-text: var(--ttg-text-primary);
+  --vibe-muted: var(--ttg-text-secondary);
+  --vibe-dim: var(--ttg-text-muted);
+  --vibe-accent: var(--ttg-accent);
+  --vibe-indigo: var(--ttg-accent);
+  --vibe-accent-soft: var(--ttg-accent-soft);
+  --vibe-ok: var(--ttg-success);
+  --vibe-danger: var(--ttg-danger);
+
+  --asst-bg: var(--ttg-bg-base);
+  --asst-sidebar: var(--ttg-bg-sidebar);
+  --asst-surface: var(--ttg-bg-surface);
+  --asst-raised: var(--ttg-bg-elevated);
+  --asst-border: var(--ttg-border-subtle);
+  --asst-border-strong: var(--ttg-border-default);
+  --asst-text: var(--ttg-text-primary);
+  --asst-muted: var(--ttg-text-secondary);
+  --asst-dim: var(--ttg-text-muted);
+  --asst-cyan: var(--ttg-accent);
+  --asst-ok: var(--ttg-success);
+  --asst-danger: var(--ttg-danger);
+}
+
+/* ==========================================================================
+   HALYARD LIGHT THEME
+   ========================================================================== */
+html[data-theme='light'],
+body.theme-light {
+  color-scheme: light;
+  --ttg-bg-base: var(--ttg-p-neutral-0);
+  --ttg-bg-sidebar: var(--ttg-p-neutral-50);
+  --ttg-bg-surface: var(--ttg-p-neutral-60);
+  --ttg-bg-elevated: var(--ttg-p-neutral-0);
+  --ttg-bg-menu: var(--ttg-p-neutral-0);
+  --ttg-bg-hover: rgba(38, 49, 72, 0.06);
+  --ttg-bg-active: rgba(38, 49, 72, 0.10);
+  --ttg-bg-backdrop: rgba(15, 17, 21, 0.32);
+  --ttg-bg-skeleton: rgba(0, 0, 0, 0.05);
+
+  --ttg-border-subtle: rgba(0, 0, 0, 0.06);
+  --ttg-border-default: rgba(0, 0, 0, 0.10);
+  --ttg-border-strong: rgba(0, 0, 0, 0.16);
+  --ttg-border-focus: var(--ttg-p-blue-500);
+
+  --ttg-text-primary: var(--ttg-p-neutral-1000);
+  --ttg-text-secondary: var(--ttg-p-neutral-700);
+  --ttg-text-tertiary: var(--ttg-p-neutral-600);
+  --ttg-text-muted: var(--ttg-p-neutral-500);
+
+  --ttg-accent: var(--ttg-p-blue-500);
+  --ttg-accent-hover: var(--ttg-p-blue-600);
+  --ttg-accent-soft: var(--ttg-p-blue-50);
+  --ttg-accent-border: rgba(65, 118, 230, 0.28);
+
+  --ttg-btn-primary-bg: var(--ttg-p-neutral-1000);
+  --ttg-btn-primary-fg: var(--ttg-p-neutral-0);
+  --ttg-btn-primary-hover: var(--ttg-p-neutral-750);
+
+  --ttg-success: var(--ttg-p-green-600);
+  --ttg-success-soft: rgba(22, 163, 74, 0.10);
+  --ttg-warning: var(--ttg-p-amber-600);
+  --ttg-warning-soft: rgba(217, 119, 6, 0.10);
+  --ttg-danger: var(--ttg-p-red-600);
+  --ttg-danger-soft: rgba(220, 38, 38, 0.08);
+
+  --ttg-code-bg: var(--ttg-p-neutral-50);
+  --ttg-code-header: var(--ttg-p-neutral-60);
+  --ttg-inline-code-bg: var(--ttg-p-neutral-100);
+  --ttg-user-bubble-bg: var(--ttg-p-blue-50);
+  --ttg-user-bubble-border: rgba(65, 118, 230, 0.16);
+
+  --ttg-scrollbar-thumb: rgba(15, 17, 21, 0.16);
+  --ttg-scrollbar-thumb-hover: rgba(15, 17, 21, 0.30);
+
+  --ttg-shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.05);
+  --ttg-shadow-md: 0 4px 12px rgba(0, 0, 0, 0.04), 0 2px 8px rgba(0, 0, 0, 0.06);
+  --ttg-shadow-lg: 0 0 1px rgba(0, 0, 0, 0.2), 0 0 4px rgba(0, 0, 0, 0.04), 0 12px 32px rgba(0, 0, 0, 0.12);
+}
+
+/* ==========================================================================
+   BROWSER SURFACES, ACCESSIBILITY & REDUCED MOTION
+   ========================================================================== */
+::selection {
+  background: var(--ttg-accent-soft);
+  color: var(--ttg-text-primary);
+}
+
+input, textarea {
+  caret-color: var(--ttg-accent);
+}
+
+:focus-visible {
+  outline: 2px solid var(--ttg-border-focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ==========================================================================
+   STANDARDIZED REUSABLE UI PRIMITIVES (.ttg-*)
+   ========================================================================== */
+.ttg-btn {
+  height: 30px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: var(--ttg-radius-md);
+  border: 1px solid var(--ttg-border-default);
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-btn:hover:not(:disabled) {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-strong);
+}
+
+.ttg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ttg-btn-primary {
+  background: var(--ttg-btn-primary-bg);
+  color: var(--ttg-btn-primary-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.ttg-btn-primary:hover:not(:disabled) {
+  background: var(--ttg-btn-primary-hover);
+  border-color: transparent;
+}
+
+.ttg-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ttg-text-secondary);
+}
+
+.ttg-btn-ghost:hover:not(:disabled) {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+  border-color: transparent;
+}
+
+.ttg-btn-danger {
+  background: var(--ttg-danger-soft);
+  color: var(--ttg-danger);
+  border-color: color-mix(in srgb, var(--ttg-danger) 30%, transparent);
+}
+
+.ttg-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ttg-danger) 22%, transparent);
+  border-color: var(--ttg-danger);
+}
+
+.ttg-input,
+.ttg-select,
+.ttg-textarea {
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: var(--ttg-radius-md);
+  border: 1px solid var(--ttg-border-default);
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  transition: border-color var(--ttg-duration-fast) var(--ttg-ease),
+              box-shadow var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.ttg-input:focus,
+.ttg-select:focus,
+.ttg-textarea:focus {
+  outline: none;
+  border-color: var(--ttg-border-focus);
+  box-shadow: 0 0 0 2px var(--ttg-accent-soft);
+}
+
+.ttg-panel {
+  background: var(--ttg-bg-sidebar);
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-lg);
+  padding: 14px 16px;
+}
+
+.ttg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--ttg-radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-secondary);
+  border: 1px solid var(--ttg-border-subtle);
+}
+
+.ttg-badge-accent {
+  background: var(--ttg-accent-soft);
+  color: var(--ttg-accent);
+  border-color: var(--ttg-accent-border);
+}
+
+.ttg-badge-success {
+  background: var(--ttg-success-soft);
+  color: var(--ttg-success);
+  border-color: color-mix(in srgb, var(--ttg-success) 30%, transparent);
+}
+
+.ttg-badge-warning {
+  background: var(--ttg-warning-soft);
+  color: var(--ttg-warning);
+  border-color: color-mix(in srgb, var(--ttg-warning) 30%, transparent);
+}
+
+.ttg-badge-danger {
+  background: var(--ttg-danger-soft);
+  color: var(--ttg-danger);
+  border-color: color-mix(in srgb, var(--ttg-danger) 30%, transparent);
+}
+
+.ttg-skeleton {
+  background: var(--ttg-bg-skeleton);
+  border-radius: var(--ttg-radius-sm);
+  animation: ttgSkeletonPulse 1.6s var(--ttg-ease) infinite;
+}
+
+@keyframes ttgSkeletonPulse {
+  0%, 100% { opacity: 0.9; }
+  50% { opacity: 0.45; }
+}
+
+/* ==========================================================================
+   UNIFIED RESEARCH LAB DESIGN SYSTEM (Experiment, Living, Causal, Resumable)
+   ========================================================================== */
+.research-lab {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 22px;
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: text;
+}
+
+.research-lab-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+}
+
+.research-lab-header h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ttg-text-primary);
+}
+
+.research-lab-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  background: var(--ttg-bg-sidebar);
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-md);
+}
+
+.research-lab-nav button {
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: var(--ttg-radius-sm);
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.research-lab-nav button:hover:not([aria-pressed='true']) {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.research-lab-nav button[aria-pressed='true'] {
+  background: var(--ttg-bg-elevated);
+  border-color: var(--ttg-border-default);
+  color: var(--ttg-text-primary);
+  font-weight: 600;
+}
+
+.research-lab-card {
+  background: var(--ttg-bg-sidebar);
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-lg);
+  padding: 14px 16px;
+  margin-bottom: 12px;
+}
+
+.research-lab-card h3,
+.research-lab-card h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ttg-text-primary);
+}
+
+.research-lab-card p {
+  margin: 0 0 8px;
+  color: var(--ttg-text-secondary);
+  font-size: 12.5px;
+}
+
+.research-lab-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.research-lab label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ttg-text-secondary);
+}
+
+.research-lab button:not(.research-lab-nav button) {
+  min-height: 30px;
+  padding: 5px 11px;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-md);
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  margin-right: 6px;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.research-lab button:not(.research-lab-nav button):hover:not(:disabled) {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-strong);
+}
+
+.research-lab button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.research-lab input:not([type='checkbox']),
+.research-lab select,
+.research-lab textarea {
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-md);
+  background: var(--ttg-bg-base);
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+  font-size: 12px;
+}
+
+.research-lab pre {
+  background: var(--ttg-code-bg);
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-md);
+  padding: 10px 12px;
+  font-family: var(--ttg-font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ttg-text-secondary);
+  overflow: auto;
+  max-height: 300px;
+}
+
+.research-lab table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.research-lab th {
+  text-align: left;
+  padding: 8px 10px;
+  color: var(--ttg-text-tertiary);
+  font-weight: 600;
+  border-bottom: 1px solid var(--ttg-border-default);
+}
+
+.research-lab td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  color: var(--ttg-text-primary);
+  vertical-align: top;
+}
+
+.research-lab details {
+  margin-top: 8px;
+}
+
+.research-lab summary {
+  cursor: pointer;
+  color: var(--ttg-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.research-lab-alert {
+  padding: 10px 12px;
+  border-radius: var(--ttg-radius-md);
+  background: var(--ttg-danger-soft);
+  border: 1px solid color-mix(in srgb, var(--ttg-danger) 30%, transparent);
+  color: var(--ttg-danger);
+  font-size: 12px;
+  margin-bottom: 12px;
+  white-space: pre-wrap;
+}
+
+
+/* ==========================================================================
+   MOTION SYSTEM — SUBTLE, FAST, PURPOSEFUL (Impeccable Operate Mode)
+   ========================================================================== */
+@keyframes ttg-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ttg-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ttg-panel-in {
+  from {
+    opacity: 0;
+    transform: translateX(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ttg-highlight-pulse {
+  0% {
+    box-shadow: 0 0 0 2px var(--ttg-accent), 0 0 0 6px var(--ttg-accent-soft);
+    background-color: var(--ttg-accent-soft);
+  }
+  70% {
+    box-shadow: 0 0 0 2px var(--ttg-accent-border), 0 0 0 4px transparent;
+  }
+  100% {
+    box-shadow: none;
+    background-color: transparent;
+  }
+}
+
+.ttg-animate-fade {
+  animation: ttg-fade-in var(--ttg-duration-fast) var(--ttg-ease) both;
+}
+
+.ttg-animate-popover {
+  animation: ttg-popover-in var(--ttg-duration-menu) var(--ttg-ease) both;
+}
+
+.ttg-animate-panel {
+  animation: ttg-panel-in var(--ttg-duration-panel) var(--ttg-ease) both;
+}
+
+.ttg-highlight-target {
+  animation: ttg-highlight-pulse 1.5s var(--ttg-ease-standard) both;
+  border-radius: var(--ttg-radius-lg);
+}
+
+.ttg-btn:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.ttg-kbd {
+  font-size: 9.5px;
+  font-family: var(--ttg-font-mono);
+  color: var(--ttg-text-muted);
+  background: var(--ttg-bg-surface);
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 4px;
+  padding: 1px 4px;
+  line-height: 1.2;
+}

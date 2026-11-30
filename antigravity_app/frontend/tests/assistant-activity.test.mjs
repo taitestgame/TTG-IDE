@@ -1,0 +1,10 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import ts from 'typescript';
+const source=fs.readFileSync(new URL('../src/components/assistant/assistantActivity.ts',import.meta.url),'utf8');
+const exports={};new Function('exports',ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText)(exports);
+const chunks=Array.from({length:1000},()=>({type:'thought_stream',payload:'private chunk'}));
+const events=[{type:'tool_start'},...chunks,{type:'delegated_task_finished'}, {type:'error'}];
+assert.deepEqual(exports.assistantActivityEvents(events).map(e=>e.type),['tool_start','delegated_task_finished','error']);
+assert.equal(events.length,1003);
+console.log('1000 reasoning chunks do not become 1000 activities; tool/completion/error events retained');

@@ -1,0 +1,824 @@
+/* ==========================================================================
+   WORKSPACE DIALOGS & SETTINGS MODAL — HALYARD UNIFIED DESIGN SYSTEM
+   ========================================================================== */
+
+.workspace-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--ttg-bg-backdrop);
+  color: var(--ttg-text-primary);
+  font-family: var(--ttg-font-sans);
+}
+
+.workspace-dialog-header {
+  min-height: 58px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 14px 22px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-sidebar);
+}
+
+.workspace-dialog-header h2 {
+  font-size: 16.5px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 2px 0 0;
+  color: var(--ttg-text-primary);
+}
+
+.dialog-eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+  color: var(--ttg-text-tertiary);
+  text-transform: uppercase;
+}
+
+.dialog-muted {
+  color: var(--ttg-text-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.dialog-icon-button {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: var(--ttg-radius-md);
+  color: var(--ttg-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.dialog-icon-button:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.connection-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ttg-text-tertiary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.connection-status i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.connection-status.is-connected {
+  color: var(--ttg-success);
+}
+
+.dialog-notice {
+  padding: 10px 18px;
+  background: var(--ttg-bg-sidebar);
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  font-size: 12px;
+  color: var(--ttg-text-secondary);
+}
+
+.dialog-notice.is-error {
+  color: var(--ttg-danger);
+  background: var(--ttg-danger-soft);
+  border-bottom-color: color-mix(in srgb, var(--ttg-danger) 30%, transparent);
+}
+
+/* Telegram Live Chat Modal */
+.telegram-workspace {
+  display: flex;
+  flex-direction: column;
+  width: min(1200px, 100%);
+  height: min(820px, 100%);
+  min-height: 0;
+  background: var(--ttg-bg-base);
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-xl);
+  overflow: hidden;
+  box-shadow: var(--ttg-shadow-lg);
+}
+
+.telegram-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.telegram-header-actions label {
+  font-size: 11.5px;
+}
+
+.telegram-workspace-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.telegram-conversations {
+  width: 244px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 10px;
+  background: var(--ttg-bg-sidebar);
+  border-right: 1px solid var(--ttg-border-subtle);
+  overflow-y: auto;
+}
+
+.telegram-conversations > .dialog-eyebrow {
+  padding: 0 10px 8px;
+  display: flex;
+  justify-content: space-between;
+}
+
+.telegram-session {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--ttg-radius-md);
+  background: transparent;
+  color: var(--ttg-text-secondary);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.telegram-session:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.telegram-session.is-selected {
+  background: var(--ttg-bg-active);
+  border-color: var(--ttg-border-subtle);
+  color: var(--ttg-text-primary);
+}
+
+.telegram-initial {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: 1px solid var(--ttg-accent-border);
+  background: var(--ttg-accent-soft);
+  color: var(--ttg-accent);
+  border-radius: var(--ttg-radius-md);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.telegram-session > span:last-child {
+  min-width: 0;
+}
+
+.telegram-session strong,
+.telegram-session small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telegram-session strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.telegram-session small {
+  font-size: 10.5px;
+  color: var(--ttg-text-tertiary);
+  margin-top: 2px;
+}
+
+.telegram-connection-details {
+  margin-top: auto;
+  padding: 16px 10px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  color: var(--ttg-text-secondary);
+}
+
+.telegram-connection-details small {
+  color: var(--ttg-text-tertiary);
+  font-size: 10px;
+}
+
+.telegram-conversation {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.telegram-conversation-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 22px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+}
+
+.telegram-conversation-heading strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.telegram-conversation-heading > div > span {
+  margin-left: 12px;
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+}
+
+.telegram-transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px clamp(18px, 4vw, 56px) 28px;
+}
+
+.telegram-message {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+}
+
+.telegram-message-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: var(--ttg-text-tertiary);
+}
+
+.telegram-message-meta strong {
+  color: var(--ttg-accent);
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.telegram-message-meta time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.telegram-message-content {
+  color: var(--ttg-text-primary);
+  font-size: 13.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.telegram-message.from-user .telegram-message-content {
+  background: var(--ttg-user-bubble-bg);
+  border: 1px solid var(--ttg-user-bubble-border);
+  border-radius: var(--ttg-radius-lg);
+  padding: 11px 15px;
+}
+
+.telegram-message-content img {
+  display: block;
+  max-width: min(100%, 640px);
+  max-height: 420px;
+  object-fit: contain;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-md);
+  margin-top: 12px;
+}
+
+.telegram-working {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 0;
+  color: var(--ttg-accent);
+  font-size: 12px;
+}
+
+.telegram-tool-results {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ttg-border-subtle);
+  color: var(--ttg-text-tertiary);
+  font-size: 11px;
+}
+
+.telegram-tool-results summary {
+  cursor: pointer;
+}
+
+.telegram-tool-results > div {
+  padding: 8px 0;
+}
+
+.telegram-tool-results > div > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.telegram-tool-results code {
+  color: var(--ttg-accent);
+}
+
+.telegram-tool-results pre {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.telegram-composer {
+  padding: 14px 22px;
+  border-top: 1px solid var(--ttg-border-subtle);
+  background: var(--ttg-bg-sidebar);
+}
+
+.telegram-composer-field {
+  display: flex;
+  gap: 10px;
+  padding: 6px;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-lg);
+  background: var(--ttg-bg-base);
+}
+
+.telegram-composer input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 7px 10px;
+  background: transparent;
+  color: var(--ttg-text-primary);
+  font: inherit;
+  outline: none;
+}
+
+.telegram-composer-field:focus-within {
+  border-color: var(--ttg-border-focus);
+}
+
+.telegram-composer button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: var(--ttg-radius-md);
+  background: var(--ttg-btn-primary-bg);
+  color: var(--ttg-btn-primary-fg);
+  font-weight: 600;
+  padding: 0 15px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.telegram-composer button:hover:not(:disabled) {
+  background: var(--ttg-btn-primary-hover);
+}
+
+.telegram-composer button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.telegram-composer-hint {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  color: var(--ttg-text-tertiary);
+  font-size: 10.5px;
+}
+
+.dialog-empty-state {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  padding: 28px;
+}
+
+.dialog-empty-state h3 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--ttg-text-primary);
+}
+
+.dialog-empty-state p {
+  max-width: 360px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ttg-text-secondary);
+}
+
+/* ==========================================================================
+   SETTINGS WORKSPACE SHELL (HALYARD FLAT ELEVATED)
+   ========================================================================== */
+.settings-backdrop {
+  background: var(--ttg-bg-backdrop) !important;
+}
+
+.settings-workspace {
+  min-height: 0;
+  max-width: 100% !important;
+  max-height: 100% !important;
+  background: var(--ttg-bg-base) !important;
+  border: 1px solid var(--ttg-border-default) !important;
+  border-radius: var(--ttg-radius-xl) !important;
+  box-shadow: var(--ttg-shadow-lg) !important;
+}
+
+.settings-workspace .workspace-dialog-header {
+  padding: 14px 22px !important;
+  min-height: 56px;
+  background: var(--ttg-bg-sidebar) !important;
+}
+
+.settings-body,
+.settings-content,
+.settings-provider-workspace {
+  min-height: 0;
+  min-width: 0;
+}
+
+.settings-navigation {
+  width: 224px !important;
+  flex-shrink: 0;
+  background: var(--ttg-bg-sidebar) !important;
+  padding: 14px 10px !important;
+  gap: 16px !important;
+  border-right: 1px solid var(--ttg-border-subtle) !important;
+}
+
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-nav-group > .dialog-eyebrow {
+  padding: 0 10px 6px;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--ttg-text-muted);
+}
+
+.settings-nav-group button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 11px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--ttg-radius-md);
+  color: var(--ttg-text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.settings-nav-group button:hover {
+  background: var(--ttg-bg-hover);
+  color: var(--ttg-text-primary);
+}
+
+.settings-nav-group button[aria-current='page'] {
+  background: var(--ttg-bg-active);
+  border-color: var(--ttg-border-subtle);
+  color: var(--ttg-text-primary);
+  font-weight: 600;
+}
+
+.settings-nav-group button[aria-current='page'] svg {
+  color: var(--ttg-accent);
+}
+
+.settings-nav-group small {
+  color: var(--ttg-accent);
+  background: var(--ttg-accent-soft);
+  border: 1px solid var(--ttg-accent-border);
+  padding: 1px 7px;
+  border-radius: var(--ttg-radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-nav-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: auto;
+  padding: 12px 10px 0;
+  border-top: 1px solid var(--ttg-border-subtle);
+  color: var(--ttg-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.settings-nav-footer span {
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--ttg-text-tertiary);
+}
+
+.settings-provider-list {
+  width: 256px !important;
+  flex-shrink: 0;
+  background: var(--ttg-bg-sidebar) !important;
+  border-right: 1px solid var(--ttg-border-subtle) !important;
+}
+
+.settings-models-heading {
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.settings-models-heading > div {
+  min-width: 0;
+}
+
+.settings-models-heading > div:first-child {
+  flex: 1 1 220px;
+}
+
+.settings-models-heading > div:last-child {
+  flex-shrink: 0;
+}
+
+.settings-models-heading h3 {
+  font-size: 16.5px !important;
+  line-height: 1.4;
+  font-weight: 600 !important;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+  color: var(--ttg-text-primary);
+}
+
+.settings-workspace button,
+.settings-subdialog button {
+  font-family: inherit;
+  transition: background var(--ttg-duration-fast) var(--ttg-ease),
+              border-color var(--ttg-duration-fast) var(--ttg-ease),
+              color var(--ttg-duration-fast) var(--ttg-ease);
+}
+
+.settings-workspace button:not(.settings-nav-group button),
+.settings-subdialog button {
+  border-radius: var(--ttg-radius-md) !important;
+}
+
+.settings-workspace button:disabled,
+.settings-subdialog button:disabled {
+  cursor: not-allowed !important;
+  opacity: 0.45;
+}
+
+.settings-content input:not([type='checkbox']):not([type='color']):not([type='range']),
+.settings-content textarea,
+.settings-content select,
+.settings-subdialog input:not([type='checkbox']),
+.settings-subdialog textarea,
+.settings-subdialog select {
+  background: var(--ttg-bg-surface) !important;
+  border: 1px solid var(--ttg-border-default) !important;
+  border-radius: var(--ttg-radius-md) !important;
+  color: var(--ttg-text-primary) !important;
+  font-family: inherit;
+  min-width: 0;
+}
+
+.settings-content input:focus,
+.settings-content textarea:focus,
+.settings-content select:focus,
+.settings-subdialog input:focus,
+.settings-subdialog select:focus {
+  border-color: var(--ttg-border-focus) !important;
+  box-shadow: 0 0 0 2px var(--ttg-accent-soft) !important;
+  outline: none;
+}
+
+.settings-subdialog-backdrop {
+  background: var(--ttg-bg-backdrop) !important;
+  z-index: 10001 !important;
+  padding: 24px;
+}
+
+.settings-subdialog {
+  max-width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--ttg-bg-elevated) !important;
+  border: 1px solid var(--ttg-border-default) !important;
+  border-radius: var(--ttg-radius-xl) !important;
+  box-shadow: var(--ttg-shadow-lg) !important;
+  padding: 22px !important;
+}
+
+.settings-subdialog > div:first-child {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  align-items: flex-start !important;
+}
+
+.settings-subdialog > div:last-child {
+  position: sticky;
+  bottom: -22px;
+  padding: 14px 0 0;
+  margin-top: 18px;
+  background: var(--ttg-bg-elevated);
+  border-top: 1px solid var(--ttg-border-subtle);
+}
+
+.settings-subdialog > div:last-child button:last-child {
+  background: var(--ttg-btn-primary-bg) !important;
+  color: var(--ttg-btn-primary-fg) !important;
+  border: 1px solid transparent !important;
+  font-weight: 600 !important;
+}
+
+.settings-page {
+  overflow-y: auto;
+  padding: 22px 26px !important;
+}
+
+.settings-page > h3,
+.settings-page > div > h3 {
+  font-size: 17px !important;
+  font-weight: 600 !important;
+  margin-bottom: 6px !important;
+  color: var(--ttg-text-primary);
+}
+
+.provider-template {
+  margin-bottom: 18px;
+}
+
+.provider-template > label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ttg-text-secondary);
+  margin-bottom: 7px;
+}
+
+.provider-template > label span {
+  font-size: 10.5px;
+  color: var(--ttg-accent);
+  font-weight: 500;
+}
+
+.provider-template-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-md);
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.provider-template-picker {
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--ttg-border-default);
+  border-radius: var(--ttg-radius-lg);
+  background: var(--ttg-bg-base);
+}
+
+.provider-template-picker > input {
+  width: 100%;
+  padding: 8px 11px;
+  font-size: 12px;
+}
+
+.provider-template-options {
+  max-height: 220px;
+  overflow-y: auto;
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.provider-template-options button {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid transparent;
+  border-radius: var(--ttg-radius-md);
+  background: transparent;
+  color: var(--ttg-text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.provider-template-options button:hover,
+.provider-template-options button[aria-pressed='true'] {
+  background: var(--ttg-accent-soft);
+  border-color: var(--ttg-accent-border);
+}
+
+.provider-template-options strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.provider-template-options span {
+  font-size: 11px;
+  color: var(--ttg-text-secondary);
+  line-height: 1.45;
+}
+
+.provider-template-options small {
+  font-size: 10.5px;
+  color: var(--ttg-text-tertiary);
+  font-family: var(--ttg-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.provider-key-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--ttg-accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.dialog-secondary-action {
+  padding: 7px 13px;
+  border-radius: var(--ttg-radius-md);
+  border: 1px solid var(--ttg-border-default);
+  background: var(--ttg-bg-surface);
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.dialog-secondary-action:hover:not(:disabled) {
+  background: var(--ttg-bg-hover);
+  border-color: var(--ttg-border-strong);
+}
