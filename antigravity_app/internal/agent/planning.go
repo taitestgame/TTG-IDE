@@ -3438,13 +3438,17 @@ func verifyCompletionContract(contract CompletionContract, scope ActionScope, re
 			leakedToken, scope.Source,
 		)
 	}
-	if strings.TrimSpace(finalAnswer) != "" {
-		if grounding := ValidateFinalReportAgainstAuthoritativeEvidence(finalAnswer, receipts); !grounding.OK {
-			return false, fmt.Sprintf(
-				"REJECTED_AUTHORITATIVE_EVIDENCE_CONTRADICTION (ProtocolValid=true, ExecutionAuthorized=true, CompletionVerified=false, violations=%s, scope=%s)",
-				strings.Join(grounding.Violations, "; "), scope.Source,
-			)
+	if authIntegrity := ValidateAuthoritativeVerdictReceipts(receipts); authIntegrity.HasAuthoritativeVerdicts && !authIntegrity.OK {
+		reasonCode := "REJECTED_AUTHORITATIVE_RECEIPT_INTEGRITY"
+		if authIntegrity.HasMissingVerdict {
+			reasonCode = "REJECTED_MISSING_AUTHORITATIVE_VERDICT"
+		} else if authIntegrity.HasStaleEvidence && authIntegrity.FreshCount == 0 {
+			reasonCode = "REJECTED_STALE_AUTHORITATIVE_EVIDENCE"
 		}
+		return false, fmt.Sprintf(
+			"%s (ProtocolValid=true, ExecutionAuthorized=true, CompletionVerified=false, errors=%s, scope=%s)",
+			reasonCode, strings.Join(authIntegrity.Errors, "; "), scope.Source,
+		)
 	}
 	var haltedTool string
 	var blockedDownstream []string

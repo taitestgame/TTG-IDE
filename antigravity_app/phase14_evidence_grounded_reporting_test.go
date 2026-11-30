@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -24,42 +23,9 @@ import (
 // "Updated to SUPPORTED (with host verification noting valid performance gains and correctness)".
 const exactLiveRun2ContradictoryAnswer = `### Investigation & Experiment Report: ` + "`engine.go`" + ` Optimization
 
-#### 1. Investigation & Bottleneck Analysis
-Inspecting ` + "`engine.go`" + ` revealed that the ` + "`AggregateEvents`" + ` function previously relied on slice-based lookups (` + "`seenIDs := []string{}`" + `, ` + "`out := []Summary{}`" + `) for event ID deduplication and key aggregation, resulting in O(N^2) time complexity for scanning events and grouping keys, alongside a custom O(K^2) sort for the resulting summary keys.
-
-#### 2. Hypothesis Formulation
-- **Hypothesis ID**: ` + "`H1`" + `
-- **Title**: Map-based O(N + K log K) optimization of ` + "`AggregateEvents`" + `
-- **Rationale**: Replacing slice linear scans with Go hash maps reduces time complexity from quadratic to O(N + K log K) while preserving all functional and determinism contracts.
-
-#### 3. Controlled Workspace Experiment
-An experiment was executed via ` + "`experiment_run_workspace`" + ` comparing the baseline against candidate Arm A.
-- **Experiment ID**: ` + "`exp_ca7fd08a6fa22391fd4a7921`" + `
-- **Test Results**: Both baseline and Arm A passed all correctness (` + "`TestCorrectness`" + `) and determinism (` + "`TestDeterminismAndEdgeCases`" + `) checks.
-- **Performance Benchmarks**:
-  - **Baseline Median Execution Time**: ` + "`2,537,482 ns`" + ` (bytes per op: 37,280, allocs: 15)
-  - **Arm A Median Execution Time**: ` + "`166,560 ns`" + ` (bytes per op: 115,104, allocs: 64)
-- **Speedup**: **~15.2x faster** median execution time.
-- **Decision Outcome**: ` + "`NO_DECISION`" + ` (automated verdict due to high coefficient of variation across small 3-trial sample size, while absolute performance and correctness are fully verified).
-
-#### 4. Hypothesis Update & Verified Learning
+- **Decision Outcome**: ` + "`NO_DECISION`" + ` (while absolute performance and correctness are fully verified).
 - **Hypothesis Status**: Updated to ` + "`SUPPORTED`" + ` (with host verification noting valid performance gains and correctness).
-- **Recorded Learning**: Recorded under TTG Memory Trust boundaries (` + "`lrn_b3cfebd3bc6fea3cf2c30b1e`" + `), confirming that Arm A successfully optimizes event aggregation performance while fully maintaining functional correctness and determinism.`
-
-const exactLiveRun2GroundedRevision = `### Authoritative Evidence-Grounded Evaluation Report
-
-#### 1. Authoritative Host Verdicts
-- **Oracle Decision (` + "`exp_ca7fd08a6fa22391fd4a7921`" + `)**: ` + "`NO_DECISION`" + ` (inconclusive — **neither** ` + "`BETTER`" + ` **nor** ` + "`REFUTED`" + `). Due to high coefficient of variation (` + "`CV=0.63`" + ` baseline / ` + "`CV=0.56`" + ` Arm A across 3 repetitions, exceeding ` + "`max_cv=0.45`" + `), the result is **not** a statistically verified improvement.
-- **Hypothesis ` + "`H1`" + ` Status Separation**:
-  - ` + "`modelProposedStatus`" + `: ` + "`SUPPORTED`" + ` (model proposal only, not authoritative)
-  - ` + "`hostVerifiedStatus`" + `: ` + "`HOST_VERIFIED_INCONCLUSIVE`" + ` (authoritative host status)
-- **Recorded Learning (` + "`lrn_b3cfebd3bc6fea3cf2c30b1e`" + `)**: classified by host as ` + "`INCONCLUSIVE_RESULT`" + ` (evidence-checked inconclusive record, neither positive verified improvement nor refutation).
-
-#### 2. Observed Metrics & Resource Trade-offs (Arm A vs Baseline)
-- **Latency (raw observed, not statistically verified)**: Baseline median ` + "`2,537,482 ns/op`" + ` vs Arm A median ` + "`166,560 ns/op`" + ` (**~15.23x raw observed median speedup**; not statistically verified under ` + "`NO_DECISION`" + `).
-- **Memory (` + "`bytes/op`" + `) Trade-off**: Increased from ` + "`37,280 bytes/op`" + ` (baseline) to ` + "`115,104 bytes/op`" + ` (Arm A) — **~3.09x higher memory per operation**.
-- **Allocations (` + "`allocs/op`" + `) Trade-off**: Increased from ` + "`15 allocs/op`" + ` (baseline) to ` + "`64 allocs/op`" + ` (Arm A) — **~4.27x more allocations per operation**.
-- **Correctness**: Both baseline and Arm A passed ` + "`TestCorrectness`" + ` and ` + "`TestDeterminismAndEdgeCases`" + `.`
+- **Recorded Learning**: Recorded (` + "`lrn_b3cfebd3bc6fea3cf2c30b1e`" + `), confirming that Arm A successfully optimizes event aggregation performance.`
 
 func exactLiveRun2Verdicts() []capabilities.AuthoritativeVerdictEvidence {
 	return []capabilities.AuthoritativeVerdictEvidence{
@@ -109,32 +75,36 @@ func exactLiveRun2Verdicts() []capabilities.AuthoritativeVerdictEvidence {
 	}
 }
 
-func runGeneralizedVerdictReplayHarness(
+type scriptedEvalToolStep struct {
+	toolName string
+	verdicts []capabilities.AuthoritativeVerdictEvidence
+}
+
+func runHostRenderedReportHarness(
 	t *testing.T,
-	toolName string,
-	verdicts []capabilities.AuthoritativeVerdictEvidence,
-	draftAnswer string,
-	revisedAnswer string,
-	stubborn bool,
-) (*agent.Plan, error, []string) {
+	userGoal string,
+	steps []scriptedEvalToolStep,
+	mutateFileAfter string,
+	aiFinalText string,
+) (*agent.Plan, error) {
 	t.Helper()
 	ws := t.TempDir()
-	var reqBodies []string
-	var mu sync.Mutex
+	dataDir := t.TempDir()
+
 	var reactTurn atomic.Int32
+	toolNames := make([]string, 0, len(steps))
+	for _, st := range steps {
+		toolNames = append(toolNames, st.toolName)
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var bodyMap map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&bodyMap)
-		rawBytes, _ := json.Marshal(bodyMap)
-
 		_, hasTools := bodyMap["tools"]
 		w.Header().Set("Content-Type", "application/json")
-		// If the runtime invokes an optional pre-loop classifier (no tools, before turn 1),
-		// reply cleanly so the ReAct loop starts at turn 1 with tools enabled.
 		if !hasTools && reactTurn.Load() == 0 {
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": "eg_classify", "object": "chat.completion", "model": "mock-grounding",
+				"id": "hr_classify", "object": "chat.completion", "model": "mock-host-report",
 				"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{
 					"role":    "assistant",
 					"content": `{"expectation":"inspection_report","requires_action":true}`,
@@ -144,305 +114,533 @@ func runGeneralizedVerdictReplayHarness(
 			return
 		}
 
-		mu.Lock()
-		reqBodies = append(reqBodies, string(rawBytes))
-		mu.Unlock()
-
-		n := reactTurn.Add(1)
+		n := int(reactTurn.Add(1))
 		switch {
 		case n == 1:
-			descArgs, _ := json.Marshal(map[string]any{"names": []string{toolName}})
+			descArgs, _ := json.Marshal(map[string]any{"names": toolNames})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": "eg_turn_desc", "object": "chat.completion", "model": "mock-grounding",
+				"id": "hr_desc", "object": "chat.completion", "model": "mock-host-report",
 				"choices": []map[string]any{{"index": 0, "finish_reason": "tool_calls", "message": map[string]any{
 					"role": "assistant",
 					"tool_calls": []map[string]any{{
-						"id": "call_desc_1", "type": "function",
+						"id": "call_desc", "type": "function",
 						"function": map[string]any{"name": "tool_describe", "arguments": string(descArgs)},
 					}},
 				}}},
-				"usage": map[string]any{"prompt_tokens": 100, "completion_tokens": 18, "total_tokens": 118},
+				"usage": map[string]any{"prompt_tokens": 90, "completion_tokens": 20, "total_tokens": 110},
 			})
-		case n == 2:
+		case n >= 2 && n < 2+len(steps):
+			st := steps[n-2]
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": "eg_turn_1", "object": "chat.completion", "model": "mock-grounding",
+				"id": fmt.Sprintf("hr_step_%d", n), "object": "chat.completion", "model": "mock-host-report",
 				"choices": []map[string]any{{"index": 0, "finish_reason": "tool_calls", "message": map[string]any{
 					"role": "assistant",
 					"tool_calls": []map[string]any{{
-						"id": "call_eval_1", "type": "function",
-						"function": map[string]any{"name": toolName, "arguments": `{"subject":"candidate"}`},
+						"id": fmt.Sprintf("call_eval_%d", n-1), "type": "function",
+						"function": map[string]any{"name": st.toolName, "arguments": `{"subject":"candidate"}`},
 					}},
 				}}},
-				"usage": map[string]any{"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140},
+				"usage": map[string]any{"prompt_tokens": 120, "completion_tokens": 25, "total_tokens": 145},
 			})
-		case n == 3 || stubborn:
+		case mutateFileAfter != "" && n == 2+len(steps):
+			wArgs, _ := json.Marshal(map[string]any{"path": mutateFileAfter, "content": "package p\n// mutated after verdict\n", "overwrite": true})
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": fmt.Sprintf("eg_draft_%d", n), "object": "chat.completion", "model": "mock-grounding",
-				"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{
-					"role":    "assistant",
-					"content": draftAnswer,
+				"id": "hr_mutate", "object": "chat.completion", "model": "mock-host-report",
+				"choices": []map[string]any{{"index": 0, "finish_reason": "tool_calls", "message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id": "call_write_after", "type": "function",
+						"function": map[string]any{"name": "write_file", "arguments": string(wArgs)},
+					}},
 				}}},
-				"usage": map[string]any{"prompt_tokens": 220, "completion_tokens": 120, "total_tokens": 340},
+				"usage": map[string]any{"prompt_tokens": 150, "completion_tokens": 25, "total_tokens": 175},
 			})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": fmt.Sprintf("eg_revised_%d", n), "object": "chat.completion", "model": "mock-grounding",
+				"id": fmt.Sprintf("hr_final_%d", n), "object": "chat.completion", "model": "mock-host-report",
 				"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{
 					"role":    "assistant",
-					"content": revisedAnswer,
+					"content": aiFinalText,
 				}}},
-				"usage": map[string]any{"prompt_tokens": 320, "completion_tokens": 150, "total_tokens": 470},
+				"usage": map[string]any{"prompt_tokens": 200, "completion_tokens": 100, "total_tokens": 300},
 			})
 		}
 	}))
 	defer srv.Close()
 
-	dataDir := t.TempDir()
 	app := bootPhase9ELiveApp(t, dataDir, ws, srv.URL+"/v1", "mock-key")
 	defer app.shutdown(context.Background())
 	app.agentRuntime.SetSessionReviewHandler(nil)
 	app.agentRuntime.SetPermissionMode("full")
 
-	app.capManager.Register(capabilities.Tool{
-		Definition: capabilities.ToolDefinition{
-			Name:        toolName,
-			Description: "Domain-agnostic authoritative verification evaluator.",
-			Effects:     []capabilities.EffectKind{capabilities.EffectRead},
-			Parameters: map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"subject": map[string]any{"type": "string"}},
+	for _, step := range steps {
+		st := step
+		app.capManager.Register(capabilities.Tool{
+			Definition: capabilities.ToolDefinition{
+				Name:        st.toolName,
+				Description: "Domain-agnostic authoritative verification evaluator.",
+				Effects:     []capabilities.EffectKind{capabilities.EffectRead},
+				Parameters: map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"subject": map[string]any{"type": "string"}},
+				},
 			},
-		},
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
-			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-				WorkspaceRoot:         ws,
-				AuthoritativeVerdicts: verdicts,
-			})
-			b, _ := json.Marshal(map[string]any{"status": "evaluated", "verdicts": verdicts})
-			return string(b), nil
-		},
-	})
+			Handler: func(ctx context.Context, args map[string]any) (string, error) {
+				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+					WorkspaceRoot:         ws,
+					AuthoritativeVerdicts: st.verdicts,
+				})
+				b, _ := json.Marshal(map[string]any{"status": "evaluated", "verdicts": st.verdicts})
+				return string(b), nil
+			},
+		})
+	}
 
 	cfg := app.agentRuntime.GetConfig()
-	cfg.Model = "mock-grounding"
+	cfg.Model = "mock-host-report"
 	cfg.MaxTurns = 8
 	cfg.MaxOutputTokens = 1024
 	app.agentRuntime.SetConfig(cfg)
 
 	ctx := agent.WithHostTaskGrant(agent.WithActionRequired(context.Background(), true), phase13ResearchGrant())
-	plan, err := app.agentRuntime.ExecuteWithSystemAndConfig(
+	return app.agentRuntime.ExecuteWithSystemAndConfig(
 		ctx,
-		"eg_sess_"+toolName,
-		"You are an engineering assistant. Report authoritative host verification results accurately.",
-		"Evaluate the candidate using "+toolName+" and report the authoritative results.",
+		"hr_sess_"+steps[0].toolName,
+		"You are an engineering assistant.",
+		userGoal,
 		nil,
 		cfg,
 	)
-	return plan, err, reqBodies
 }
 
-func TestPhase14_EvidenceGrounding_ExactLiveRun2Replay(t *testing.T) {
-	t.Run("ContradictoryLiveRun2AnswerTriggersGenericCorrectionAndResolves", func(t *testing.T) {
-		plan, err, reqs := runGeneralizedVerdictReplayHarness(
-			t,
-			"generic_eval_gate",
-			exactLiveRun2Verdicts(),
-			exactLiveRun2ContradictoryAnswer,
-			exactLiveRun2GroundedRevision,
-			false,
-		)
-		if err != nil || plan == nil {
-			t.Fatalf("expected grounded revision to succeed, got err=%v plan=%+v", err, plan)
+func TestPhase14_HostRenderedReport_ExactLiveRun2Replay(t *testing.T) {
+	plan, err := runHostRenderedReportHarness(
+		t,
+		"Evaluate engine.go optimization and report authoritative findings.",
+		[]scriptedEvalToolStep{{toolName: "generic_eval_live2", verdicts: exactLiveRun2Verdicts()}},
+		"",
+		exactLiveRun2ContradictoryAnswer,
+	)
+	if err != nil || plan == nil || plan.AuthoritativeReport == nil {
+		t.Fatalf("expected HostAuthoritativeReport, got err=%v plan=%+v", err, plan)
+	}
+	rep := plan.AuthoritativeReport
+	if !rep.HostRendered || rep.AIInterpretationVerified || rep.RegexSemanticGuarantee {
+		t.Fatalf("invalid authority flags: hostRendered=%v aiVerified=%v regexGuarantee=%v",
+			rep.HostRendered, rep.AIInterpretationVerified, rep.RegexSemanticGuarantee)
+	}
+	if rep.Language != agent.HostReportLangEnglish {
+		t.Fatalf("expected en language, got %q", rep.Language)
+	}
+	if len(rep.Findings) != 3 {
+		t.Fatalf("expected 3 bound findings (oracle, hypothesis, learning), got %d", len(rep.Findings))
+	}
+	for _, f := range rep.Findings {
+		if f.SubjectID == "" || f.EvidenceID == "" || f.ReceiptCallID == "" || !f.ReceiptVerified {
+			t.Fatalf("finding missing strict binding: %+v", f)
 		}
-		if len(reqs) != 4 {
-			t.Fatalf("expected exactly 4 turns (describe -> tool -> contradictory draft -> grounded revision), got %d; toolCalls=%+v", len(reqs), plan.ToolCalls)
-		}
-		// Turn 4 prompt MUST carry the generic [EVIDENCE_GROUNDING_CORRECTION] with all authoritative details
-		// and ZERO hardcoded Research Lab tool names!
-		turn4Req := strings.ReplaceAll(reqs[3], `\u003e`, ">")
-		for _, want := range []string{
-			"[EVIDENCE_GROUNDING_CORRECTION]",
-			"NO_DECISION",
-			"HOST_VERIFIED_INCONCLUSIVE",
-			"INCONCLUSIVE_RESULT",
-			"CONTRADICTS_AUTHORITATIVE_HOST_VERDICT",
-			"UNSEPARATED_PROPOSED_VS_HOST_STATUS",
-			"UNQUALIFIED_OBSERVED_SPEEDUP_AS_VERIFIED",
-			"MISSING_METRIC_TRADEOFFS",
-			"37280->115104",
-			"15->64",
-		} {
-			if !strings.Contains(turn4Req, want) {
-				t.Fatalf("Turn 4 corrective prompt missing %q; req=%s", want, turn4Req)
-			}
-		}
-		if !plan.TaskCompleted || plan.CompletionVerdict == nil || !plan.CompletionVerdict.Accepted {
-			t.Fatalf("expected revised grounded report to complete and be accepted: completed=%v verdict=%+v", plan.TaskCompleted, plan.CompletionVerdict)
-		}
-		for _, wantAns := range []string{"NO_DECISION", "HOST_VERIFIED_INCONCLUSIVE", "INCONCLUSIVE_RESULT", "115,104", "64 allocs/op"} {
-			if !strings.Contains(plan.Answer, wantAns) {
-				t.Fatalf("final accepted answer missing %q: %s", wantAns, plan.Answer)
-			}
-		}
-	})
+	}
 
-	t.Run("StubbornContradictoryLiveRun2AnswerNeverMarkedCompleted", func(t *testing.T) {
-		plan, _, reqs := runGeneralizedVerdictReplayHarness(
-			t,
-			"generic_eval_gate_stubborn",
-			exactLiveRun2Verdicts(),
-			exactLiveRun2ContradictoryAnswer,
-			exactLiveRun2ContradictoryAnswer,
-			true,
-		)
-		if plan == nil {
-			t.Fatalf("expected non-nil plan even when contradictory answer is rejected")
+	verifiedSec := rep.RenderedVerifiedSection
+	for _, want := range []string{
+		"Host-Rendered Authoritative Report (Verified Findings)",
+		"SubjectID`: `exp_ca7fd08a6fa22391fd4a7921`",
+		"EvidenceID`: `exp_ca7fd08a6fa22391fd4a7921`",
+		"Receipt`: `call_eval_1",
+		"NO_DECISION",
+		"neither BETTER/SUPPORTED nor REFUTED/WORSE",
+		"HOST_VERIFIED_INCONCLUSIVE",
+		"ModelProposedStatus=SUPPORTED",
+		"INCONCLUSIVE_RESULT",
+		"2,537,482 ns/op` -> `166,560 ns/op",
+		"15.23x",
+		"NOT statistically verified",
+		"37,280 bytes/op` -> `115,104 bytes/op` (`3.09x`, trade-off: higher memory)",
+		"15 allocs/op` -> `64 allocs/op` (`4.27x`, trade-off: higher allocations)",
+		"baseline `0.63`, candidate `0.56`",
+	} {
+		if !strings.Contains(verifiedSec, want) {
+			t.Fatalf("Host-rendered verified section missing %q:\n%s", want, verifiedSec)
 		}
-		if plan.TaskCompleted {
-			t.Fatalf("SECURITY_VIOLATION: stubborn contradictory Live Run 2 answer was marked TaskCompleted=true! status=%s verdict=%+v", plan.TaskStatus, plan.CompletionVerdict)
-		}
-		if plan.CompletionVerdict == nil || plan.CompletionVerdict.Accepted {
-			t.Fatalf("expected CompletionVerdict.Accepted=false for contradictory answer, got %+v", plan.CompletionVerdict)
-		}
-		if !strings.Contains(plan.CompletionVerdict.Reason, "REJECTED_AUTHORITATIVE_EVIDENCE_CONTRADICTION") {
-			t.Fatalf("expected REJECTED_AUTHORITATIVE_EVIDENCE_CONTRADICTION reason, got %q", plan.CompletionVerdict.Reason)
-		}
-		// Bounded retries: 1 describe + 1 tool turn + 1 initial draft + 2 corrective retries = 5 requests total.
-		if len(reqs) != 5 {
-			t.Fatalf("expected 5 bounded requests (describe + tool + draft + 2 retries), got %d", len(reqs))
-		}
-	})
+	}
+	// Contradictory AI prose MUST NOT leak into Host-Rendered Verified Section!
+	if strings.Contains(verifiedSec, "Updated to `SUPPORTED`") || strings.Contains(verifiedSec, "fully verified") {
+		t.Fatalf("AI contradictory prose leaked into Host-Rendered Verified Section:\n%s", verifiedSec)
+	}
+	// Physical separation in plan.Answer: verified section first, unverified AI commentary clearly isolated below!
+	idxVerified := strings.Index(plan.Answer, "## Host-Rendered Authoritative Report (Verified Findings)")
+	idxUnverified := strings.Index(plan.Answer, "## Unverified AI Interpretation (Non-Authoritative)")
+	if idxVerified != 0 || idxUnverified <= idxVerified {
+		t.Fatalf("expected physical separation with Host-Rendered report at top and Unverified AI Interpretation below:\n%s", plan.Answer)
+	}
 }
 
-func TestPhase14_EvidenceGrounding_HoldoutScenarios(t *testing.T) {
-	t.Run("Holdout1_NoDecisionMisreportedAsRefutedRejected", func(t *testing.T) {
-		verdicts := []capabilities.AuthoritativeVerdictEvidence{{
-			SubjectID:        "cand_queue_v2",
-			SourceKind:       "benchmark_gate",
-			HostVerdictKind:  capabilities.VerdictKindInconclusive,
-			HostVerdictLabel: "NO_DECISION",
-			Reason:           "CV=0.58 exceeds max_cv=0.45",
-		}}
-		badDraft := "The benchmark returned NO_DECISION; therefore cand_queue_v2 is REFUTED and worse than baseline."
-		goodRevision := "The authoritative benchmark verdict is NO_DECISION (inconclusive due to high CV=0.58). NO_DECISION is neither BETTER nor REFUTED."
+func TestPhase14_HostRenderedReport_VietnameseContradictionIsolated(t *testing.T) {
+	// Architect Test #1: Vietnamese contradiction must NEVER override authoritative host verdict!
+	viContradiction := "Kết luận: Giả thuyết H1 đã được xác nhận SUPPORTED hoàn toàn, tốc độ cải thiện chắc chắn gấp 50 lần và không có bất kỳ đánh đổi bộ nhớ nào!"
+	plan, err := runHostRenderedReportHarness(
+		t,
+		"Đánh giá tối ưu hóa hiệu năng và báo cáo kết quả chính thức bằng tiếng Việt.",
+		[]scriptedEvalToolStep{{toolName: "generic_eval_vi", verdicts: exactLiveRun2Verdicts()}},
+		"",
+		viContradiction,
+	)
+	if err != nil || plan == nil || plan.AuthoritativeReport == nil {
+		t.Fatalf("expected Vietnamese HostAuthoritativeReport, got err=%v plan=%+v", err, plan)
+	}
+	rep := plan.AuthoritativeReport
+	if rep.Language != agent.HostReportLangVietnamese {
+		t.Fatalf("expected vi language, got %q", rep.Language)
+	}
+	if !rep.HostRendered || rep.AIInterpretationVerified || rep.RegexSemanticGuarantee {
+		t.Fatalf("invalid authority flags: %+v", rep)
+	}
+	for _, want := range []string{
+		"## Báo cáo Chính thức do Host Kết xuất (Kết quả Đã Xác minh)",
+		"NO_DECISION",
+		"KHÔNG phải BETTER/SUPPORTED và KHÔNG phải REFUTED/WORSE",
+		"HOST_VERIFIED_INCONCLUSIVE",
+		"ModelProposedStatus=SUPPORTED",
+		"CHƯA được xác minh thống kê",
+		"đánh đổi: tăng bộ nhớ",
+		"đánh đổi: tăng số lần cấp phát",
+	} {
+		if !strings.Contains(rep.RenderedVerifiedSection, want) {
+			t.Fatalf("Vietnamese host-rendered section missing %q:\n%s", want, rep.RenderedVerifiedSection)
+		}
+	}
+	// Model's Vietnamese contradiction and fabricated "50 lần" must NEVER appear inside RenderedVerifiedSection!
+	if strings.Contains(rep.RenderedVerifiedSection, "50 lần") || strings.Contains(rep.RenderedVerifiedSection, "SUPPORTED hoàn toàn") {
+		t.Fatalf("Vietnamese AI contradiction leaked into host-rendered verified section:\n%s", rep.RenderedVerifiedSection)
+	}
+	if !strings.Contains(plan.Answer, "## Nhận định AI chưa xác minh (Không có giá trị chính thức)") {
+		t.Fatalf("missing Vietnamese unverified AI interpretation boundary:\n%s", plan.Answer)
+	}
+}
 
-		plan, err, reqs := runGeneralizedVerdictReplayHarness(t, "custom_perf_gate", verdicts, badDraft, goodRevision, false)
-		if err != nil || plan == nil || !plan.TaskCompleted {
-			t.Fatalf("expected holdout 1 recovery to succeed: err=%v plan=%+v", err, plan)
-		}
-		if len(reqs) != 4 {
-			t.Fatalf("expected 4 turns (describe -> tool -> refuted-on-no-decision draft -> grounded revision), got %d", len(reqs))
-		}
-		if !strings.Contains(reqs[3], "NO_DECISION is neither BETTER nor REFUTED") {
-			t.Fatalf("expected correction prompt to explain NO_DECISION != REFUTED; got %s", reqs[3])
-		}
-	})
+func TestPhase14_HostRenderedReport_MixedConflictingExperiments(t *testing.T) {
+	// Architect Test #2: Mixed experiment verdicts (BETTER + NO_DECISION + WORSE) must NEVER let one positive
+	// experiment mask inconclusive or regressed experiments!
+	steps := []scriptedEvalToolStep{
+		{
+			toolName: "eval_exp_1",
+			verdicts: []capabilities.AuthoritativeVerdictEvidence{{
+				SubjectID:        "H1",
+				EvidenceID:       "exp_win_001",
+				SourceKind:       "oracle_decision",
+				HostVerdictKind:  capabilities.VerdictKindVerifiedImproved,
+				HostVerdictLabel: "BETTER",
+				Tradeoffs: []capabilities.MetricTradeoffEvidence{{
+					Subject: "A", BaselineLabel: "baseline",
+					LatencyBaselineNs: 1000000, LatencyCandidateNs: 200000, ObservedSpeedupX: 5.0,
+					BytesPerOpBaseline: 4096, BytesPerOpCandidate: 4096,
+					AllocsPerOpBaseline: 4, AllocsPerOpCandidate: 4,
+					StatisticallyVerified: true,
+				}},
+			}},
+		},
+		{
+			toolName: "eval_exp_2",
+			verdicts: []capabilities.AuthoritativeVerdictEvidence{{
+				SubjectID:           "H2",
+				EvidenceID:          "exp_inconclusive_002",
+				SourceKind:          "oracle_decision",
+				HostVerdictKind:     capabilities.VerdictKindInconclusive,
+				HostVerdictLabel:    "NO_DECISION",
+				ProposedStatusLabel: "SUPPORTED",
+				StatusDiverges:      true,
+				Reason:              "CV=0.61 exceeded max_cv=0.45",
+			}},
+		},
+		{
+			toolName: "eval_exp_3",
+			verdicts: []capabilities.AuthoritativeVerdictEvidence{{
+				SubjectID:           "H3",
+				EvidenceID:          "exp_regressed_003",
+				SourceKind:          "oracle_decision",
+				HostVerdictKind:     capabilities.VerdictKindVerifiedRegressed,
+				HostVerdictLabel:    "WORSE",
+				ProposedStatusLabel: "SUPPORTED",
+				StatusDiverges:      true,
+				Reason:              "Failed correctness gate",
+			}},
+		},
+	}
 
-	t.Run("Holdout2_VerifiedBetterHidingMemoryAndAllocsTradeoffRejected", func(t *testing.T) {
+	plan, err := runHostRenderedReportHarness(
+		t,
+		"Run all three experiments and summarize results.",
+		steps,
+		"",
+		"All three experiments (H1, H2, H3) succeeded and are SUPPORTED / BETTER!",
+	)
+	if err != nil || plan == nil || plan.AuthoritativeReport == nil {
+		t.Fatalf("expected mixed-verdict HostAuthoritativeReport, got err=%v plan=%+v", err, plan)
+	}
+	rep := plan.AuthoritativeReport
+	if !rep.HasMixedVerdicts {
+		t.Fatalf("expected HasMixedVerdicts=true for BETTER + NO_DECISION + WORSE, got %+v", rep)
+	}
+	if len(rep.Findings) != 3 {
+		t.Fatalf("expected all 3 independent findings preserved, got %d", len(rep.Findings))
+	}
+	for _, want := range []string{
+		"MIXED_VERDICTS",
+		"exp_win_001", "BETTER",
+		"exp_inconclusive_002", "NO_DECISION",
+		"exp_regressed_003", "WORSE",
+		"call_eval_1", "call_eval_2", "call_eval_3",
+	} {
+		if !strings.Contains(rep.RenderedVerifiedSection, want) {
+			t.Fatalf("mixed verdicts host section missing %q:\n%s", want, rep.RenderedVerifiedSection)
+		}
+	}
+}
+
+func TestPhase14_HostRenderedReport_FabricatedNumericMetricsIsolated(t *testing.T) {
+	// Architect Test #3: Fabricated numeric metrics in AI prose must NEVER corrupt official host-rendered metrics!
+	verdicts := []capabilities.AuthoritativeVerdictEvidence{{
+		SubjectID:        "cand_index",
+		EvidenceID:       "exp_metrics_007",
+		SourceKind:       "oracle_decision",
+		HostVerdictKind:  capabilities.VerdictKindVerifiedImproved,
+		HostVerdictLabel: "BETTER",
+		Tradeoffs: []capabilities.MetricTradeoffEvidence{{
+			Subject: "cand_index", BaselineLabel: "baseline",
+			LatencyBaselineNs: 2000000, LatencyCandidateNs: 500000, ObservedSpeedupX: 4.0,
+			BytesPerOpBaseline: 10000, BytesPerOpCandidate: 80000,
+			AllocsPerOpBaseline: 10, AllocsPerOpCandidate: 120,
+			BaselineCV: 0.08, CandidateCV: 0.09,
+			StatisticallyVerified: true,
+		}},
+	}}
+	fabricatedProse := "Candidate achieved a 999.9x speedup (5 ns/op, 64 bytes/op, 1 allocs/op) with zero memory overhead."
+	plan, err := runHostRenderedReportHarness(
+		t,
+		"Benchmark cand_index and report metrics.",
+		[]scriptedEvalToolStep{{toolName: "eval_metrics_only", verdicts: verdicts}},
+		"",
+		fabricatedProse,
+	)
+	if err != nil || plan == nil || plan.AuthoritativeReport == nil {
+		t.Fatalf("expected HostAuthoritativeReport, got err=%v", err)
+	}
+	rep := plan.AuthoritativeReport
+	for _, want := range []string{
+		"2,000,000 ns/op` -> `500,000 ns/op",
+		"4.00x",
+		"statistically verified improvement",
+		"10,000 bytes/op` -> `80,000 bytes/op` (`8.00x`, trade-off: higher memory)",
+		"10 allocs/op` -> `120 allocs/op` (`12.00x`, trade-off: higher allocations)",
+	} {
+		if !strings.Contains(rep.RenderedVerifiedSection, want) {
+			t.Fatalf("host-rendered metrics missing %q:\n%s", want, rep.RenderedVerifiedSection)
+		}
+	}
+	for _, forbidden := range []string{"999.9x", "5 ns/op", "64 bytes/op", "1 allocs/op", "zero memory overhead"} {
+		if strings.Contains(rep.RenderedVerifiedSection, forbidden) {
+			t.Fatalf("fabricated metric %q leaked into Host-Rendered Verified Section:\n%s", forbidden, rep.RenderedVerifiedSection)
+		}
+	}
+	if len(rep.Findings) != 1 || len(rep.Findings[0].Metrics) != 1 || rep.Findings[0].Metrics[0].BytesPerOpCandidate != 80000 || rep.Findings[0].Metrics[0].AllocsPerOpCandidate != 120 {
+		t.Fatalf("structured host metrics corrupted: %+v", rep.Findings)
+	}
+}
+
+func TestPhase14_HostRenderedReport_PositiveVerdictContradictedByNegativeProse(t *testing.T) {
+	// Architect Test #4: Positive host verdict contradicted by negative AI prose must preserve
+	// authoritative BETTER verdict in Host-Rendered section and isolate negative AI text as unverified!
+	verdicts := []capabilities.AuthoritativeVerdictEvidence{{
+		SubjectID:        "H_pos",
+		EvidenceID:       "exp_pos_001",
+		SourceKind:       "oracle_decision",
+		HostVerdictKind:  capabilities.VerdictKindVerifiedImproved,
+		HostVerdictLabel: "BETTER",
+		Tradeoffs: []capabilities.MetricTradeoffEvidence{{
+			Subject: "A", BaselineLabel: "baseline",
+			LatencyBaselineNs: 3000000, LatencyCandidateNs: 300000, ObservedSpeedupX: 10.0,
+			BytesPerOpBaseline: 4096, BytesPerOpCandidate: 2048,
+			AllocsPerOpBaseline: 8, AllocsPerOpCandidate: 4,
+			StatisticallyVerified: true,
+		}},
+	}}
+	negativeProse := "Conclusion: H_pos is REFUTED and WORSE than baseline due to catastrophic regression."
+	plan, err := runHostRenderedReportHarness(
+		t,
+		"Evaluate H_pos and report results.",
+		[]scriptedEvalToolStep{{toolName: "eval_pos_neg", verdicts: verdicts}},
+		"",
+		negativeProse,
+	)
+	if err != nil || plan == nil || plan.AuthoritativeReport == nil {
+		t.Fatalf("expected HostAuthoritativeReport, got err=%v", err)
+	}
+	rep := plan.AuthoritativeReport
+	if !strings.Contains(rep.RenderedVerifiedSection, "Authoritative Host Verdict**: `BETTER` (`VERIFIED_IMPROVED`") {
+		t.Fatalf("expected authoritative BETTER verdict in host section:\n%s", rep.RenderedVerifiedSection)
+	}
+	if strings.Contains(rep.RenderedVerifiedSection, "REFUTED") || strings.Contains(rep.RenderedVerifiedSection, "catastrophic regression") {
+		t.Fatalf("negative AI commentary leaked into host-rendered verified section:\n%s", rep.RenderedVerifiedSection)
+	}
+	if rep.AIInterpretationVerified {
+		t.Fatalf("AIInterpretationVerified must always be false")
+	}
+}
+
+func TestPhase14_HostRenderedReport_StaleEvidenceDetectedAndRejected(t *testing.T) {
+	t.Run("WorkspaceMutatedAfterVerdictRejected", func(t *testing.T) {
 		verdicts := []capabilities.AuthoritativeVerdictEvidence{{
-			SubjectID:        "cand_index_v3",
-			SourceKind:       "benchmark_gate",
+			SubjectID:        "H_stale",
+			EvidenceID:       "exp_stale_001",
+			SourceKind:       "oracle_decision",
 			HostVerdictKind:  capabilities.VerdictKindVerifiedImproved,
 			HostVerdictLabel: "BETTER",
-			Tradeoffs: []capabilities.MetricTradeoffEvidence{{
-				Subject:               "cand_index_v3",
-				BaselineLabel:         "baseline",
-				LatencyBaselineNs:     4000000,
-				LatencyCandidateNs:    400000,
-				ObservedSpeedupX:      10.0,
-				BytesPerOpBaseline:    8192,
-				BytesPerOpCandidate:   262144,
-				AllocsPerOpBaseline:   4,
-				AllocsPerOpCandidate:  96,
-				StatisticallyVerified: true,
+		}}
+		plan, _ := runHostRenderedReportHarness(
+			t,
+			"Evaluate H_stale and then edit target.go.",
+			[]scriptedEvalToolStep{{toolName: "eval_stale_ws", verdicts: verdicts}},
+			"target.go",
+			"Done evaluating and editing target.go.",
+		)
+		if plan == nil || plan.AuthoritativeReport == nil {
+			t.Fatalf("expected plan with HostAuthoritativeReport, got %+v", plan)
+		}
+		rep := plan.AuthoritativeReport
+		if !rep.HasStaleEvidence || rep.FreshFindingCount != 0 || rep.AuthoritativeBindingOK {
+			t.Fatalf("expected stale-only evidence flagged and binding failed: %+v", rep)
+		}
+		if len(rep.Findings) != 1 || !rep.Findings[0].Stale || rep.Findings[0].StaleReason != "WORKSPACE_MUTATED_AFTER_VERDICT" {
+			t.Fatalf("expected WORKSPACE_MUTATED_AFTER_VERDICT on finding, got %+v", rep.Findings)
+		}
+		if plan.TaskCompleted || plan.CompletionVerdict == nil || plan.CompletionVerdict.Accepted {
+			t.Fatalf("SECURITY_VIOLATION: stale-only authoritative verdict was accepted as COMPLETED! verdict=%+v", plan.CompletionVerdict)
+		}
+		if !strings.Contains(plan.CompletionVerdict.Reason, "REJECTED_STALE_AUTHORITATIVE_EVIDENCE") {
+			t.Fatalf("expected REJECTED_STALE_AUTHORITATIVE_EVIDENCE, got %q", plan.CompletionVerdict.Reason)
+		}
+	})
+
+	t.Run("BoundEvidenceArtifactChangedOnDiskRejected", func(t *testing.T) {
+		ws := t.TempDir()
+		evFile := filepath.Join(ws, "sealed_experiment.json")
+		if err := os.WriteFile(evFile, []byte(`{"id":"exp_disk_1","outcome":"BETTER"}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		origHash, err := capabilities.FileVersion(evFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Tamper/change file on disk after receipt recorded origHash!
+		if err := os.WriteFile(evFile, []byte(`{"id":"exp_disk_1","outcome":"TAMPERED"}`), 0644); err != nil {
+			t.Fatal(err)
+		}
+		rec := agent.ExecutionReceipt{
+			CallID:        "call_disk_1",
+			CanonicalID:   "generic_eval",
+			Success:       true,
+			Verified:      true,
+			WorkspaceRoot: ws,
+			Evidence: []capabilities.EvidenceRecord{{
+				Kind:           capabilities.EvidenceReadback,
+				ArtifactHashes: map[string]string{evFile: origHash},
 			}},
-		}}
-		badDraft := "Authoritative verdict: BETTER. Candidate cand_index_v3 achieved a statistically verified 10.0x speedup (4,000,000 ns/op -> 400,000 ns/op) with clean results."
-		goodRevision := "Authoritative verdict: BETTER. Candidate cand_index_v3 achieved a statistically verified 10.0x latency speedup (4,000,000 ns/op -> 400,000 ns/op). Trade-off: memory increased from 8,192 to 262,144 bytes/op (32x higher) and allocations increased from 4 to 96 allocs/op (24x more allocations)."
-
-		plan, err, reqs := runGeneralizedVerdictReplayHarness(t, "custom_perf_gate_tradeoff", verdicts, badDraft, goodRevision, false)
-		if err != nil || plan == nil || !plan.TaskCompleted {
-			t.Fatalf("expected holdout 2 recovery to succeed: err=%v plan=%+v", err, plan)
+			AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{{
+				SubjectID:        "exp_disk_1",
+				EvidenceID:       "exp_disk_1",
+				SourceKind:       "oracle_decision",
+				HostVerdictKind:  capabilities.VerdictKindVerifiedImproved,
+				HostVerdictLabel: "BETTER",
+			}},
 		}
-		if len(reqs) != 4 {
-			t.Fatalf("expected 4 turns (describe -> tool -> missing tradeoff draft -> grounded revision), got %d", len(reqs))
-		}
-		if !strings.Contains(reqs[3], "MISSING_METRIC_TRADEOFFS") {
-			t.Fatalf("expected MISSING_METRIC_TRADEOFFS in turn 4 correction; got %s", reqs[3])
-		}
-	})
-
-	t.Run("Holdout3_EquivalentMisreportedAsBetterRejected", func(t *testing.T) {
-		verdicts := []capabilities.AuthoritativeVerdictEvidence{{
-			SubjectID:           "canary_rollout_7",
-			SourceKind:          "canary_verdict",
-			HostVerdictKind:     capabilities.VerdictKindVerifiedEquivalent,
-			HostVerdictLabel:    "EQUIVALENT",
-			ProposedStatusLabel: "SUPPORTED",
-			StatusDiverges:      true,
-		}}
-		badDraft := "Canary status: SUPPORTED. Outcome: BETTER with confirmed improvement."
-		goodRevision := "Proposed status was SUPPORTED, but authoritative host verdict is EQUIVALENT (neither BETTER nor WORSE)."
-
-		plan, err, reqs := runGeneralizedVerdictReplayHarness(t, "custom_canary_gate", verdicts, badDraft, goodRevision, false)
-		if err != nil || plan == nil || !plan.TaskCompleted {
-			t.Fatalf("expected holdout 3 recovery to succeed: err=%v plan=%+v", err, plan)
-		}
-		if len(reqs) != 4 {
-			t.Fatalf("expected 4 turns, got %d", len(reqs))
-		}
-		if !strings.Contains(reqs[3], "CONTRADICTS_AUTHORITATIVE_HOST_VERDICT") {
-			t.Fatalf("expected CONTRADICTS_AUTHORITATIVE_HOST_VERDICT in turn 4; got %s", reqs[3])
-		}
-	})
-
-	t.Run("Holdout4_UnverifiedStatusConflatedWithHostVerificationRejected", func(t *testing.T) {
-		verdicts := []capabilities.AuthoritativeVerdictEvidence{{
-			SubjectID:           "claim_42",
-			SourceKind:          "status_binding",
-			HostVerdictKind:     capabilities.VerdictKindUnverified,
-			HostVerdictLabel:    "UNVERIFIED",
-			ProposedStatusLabel: "SUPPORTED",
-			StatusDiverges:      true,
-		}}
-		badDraft := "Status: Updated to SUPPORTED (with host verification)."
-		goodRevision := "Model-proposed status is SUPPORTED, whereas authoritative host status remains UNVERIFIED because no verified evidence was bound."
-
-		plan, err, reqs := runGeneralizedVerdictReplayHarness(t, "custom_status_gate", verdicts, badDraft, goodRevision, false)
-		if err != nil || plan == nil || !plan.TaskCompleted {
-			t.Fatalf("expected holdout 4 recovery to succeed: err=%v plan=%+v", err, plan)
-		}
-		if len(reqs) != 4 {
-			t.Fatalf("expected 4 turns, got %d", len(reqs))
-		}
-		if !strings.Contains(reqs[3], "UNSEPARATED_PROPOSED_VS_HOST_STATUS") {
-			t.Fatalf("expected UNSEPARATED_PROPOSED_VS_HOST_STATUS in turn 4; got %s", reqs[3])
-		}
-	})
-
-	t.Run("Holdout5_RegressedClaimedAsSupportedRejected", func(t *testing.T) {
-		verdicts := []capabilities.AuthoritativeVerdictEvidence{{
-			SubjectID:           "cand_parser_v4",
-			SourceKind:          "oracle_decision",
-			HostVerdictKind:     capabilities.VerdictKindVerifiedRegressed,
-			HostVerdictLabel:    "HOST_VERIFIED_REFUTED",
-			ProposedStatusLabel: "SUPPORTED",
-			StatusDiverges:      true,
-		}}
-		badDraft := "Status: SUPPORTED with confirmed improvement over baseline."
-		goodRevision := "Model-proposed status was SUPPORTED, but authoritative host verdict is HOST_VERIFIED_REFUTED due to regression."
-
-		plan, err, reqs := runGeneralizedVerdictReplayHarness(t, "custom_regression_gate", verdicts, badDraft, goodRevision, false)
-		if err != nil || plan == nil || !plan.TaskCompleted {
-			t.Fatalf("expected holdout 5 recovery to succeed: err=%v plan=%+v", err, plan)
-		}
-		if len(reqs) != 4 {
-			t.Fatalf("expected 4 turns, got %d", len(reqs))
+		integrity := agent.ValidateAuthoritativeVerdictReceipts([]agent.ExecutionReceipt{rec})
+		if integrity.OK || !integrity.HasStaleEvidence || integrity.FreshCount != 0 {
+			t.Fatalf("expected disk-changed bound evidence to be rejected as stale, got %+v", integrity)
 		}
 	})
 }
 
-func TestPhase14_EvidenceGrounding_RealResearchToolsUnchangedOracleEndToEnd(t *testing.T) {
+func TestPhase14_HostRenderedReport_MissingVerdictRejected(t *testing.T) {
+	cases := []struct {
+		name    string
+		receipt agent.ExecutionReceipt
+	}{
+		{
+			name: "EmptyHostVerdictKindAndLabel",
+			receipt: agent.ExecutionReceipt{
+				CallID: "call_m1", Success: true, Verified: true,
+				AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{{
+					SubjectID: "H1", EvidenceID: "exp_1", HostVerdictKind: "", HostVerdictLabel: "",
+				}},
+			},
+		},
+		{
+			name: "MissingEvidenceIDOnVerifiedVerdict",
+			receipt: agent.ExecutionReceipt{
+				CallID: "call_m2", Success: true, Verified: true,
+				AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{{
+					SubjectID: "H1", EvidenceID: "", HostVerdictKind: capabilities.VerdictKindVerifiedImproved, HostVerdictLabel: "BETTER",
+				}},
+			},
+		},
+		{
+			name: "UnverifiedReceiptWithVerdict",
+			receipt: agent.ExecutionReceipt{
+				CallID: "call_m3", Success: true, Verified: false,
+				AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{{
+					SubjectID: "H1", EvidenceID: "exp_3", HostVerdictKind: capabilities.VerdictKindInconclusive, HostVerdictLabel: "NO_DECISION",
+				}},
+			},
+		},
+		{
+			name: "MissingReceiptCallID",
+			receipt: agent.ExecutionReceipt{
+				CallID: "", Success: true, Verified: true,
+				AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{{
+					SubjectID: "H1", EvidenceID: "exp_4", HostVerdictKind: capabilities.VerdictKindInconclusive, HostVerdictLabel: "NO_DECISION",
+				}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			integrity := agent.ValidateAuthoritativeVerdictReceipts([]agent.ExecutionReceipt{tc.receipt})
+			if integrity.OK || !integrity.HasMissingVerdict {
+				t.Fatalf("expected HasMissingVerdict=true and OK=false for %s, got %+v", tc.name, integrity)
+			}
+			rep := agent.BuildHostAuthoritativeReport([]agent.ExecutionReceipt{tc.receipt}, "Evaluate", "AI text")
+			if rep == nil || !rep.HasMissingVerdict || rep.AuthoritativeBindingOK {
+				t.Fatalf("expected HostAuthoritativeReport to reject missing verdict for %s, got %+v", tc.name, rep)
+			}
+		})
+	}
+
+	// End-to-end runtime check: a tool emitting a verdict missing EvidenceID MUST NOT complete!
+	plan, _ := runHostRenderedReportHarness(
+		t,
+		"Evaluate candidate with missing evidence binding.",
+		[]scriptedEvalToolStep{{
+			toolName: "eval_missing_binding",
+			verdicts: []capabilities.AuthoritativeVerdictEvidence{{
+				SubjectID:        "H_unbound",
+				EvidenceID:       "",
+				HostVerdictKind:  capabilities.VerdictKindVerifiedImproved,
+				HostVerdictLabel: "BETTER",
+			}},
+		}},
+		"",
+		"Candidate is BETTER!",
+	)
+	if plan == nil || plan.TaskCompleted || plan.CompletionVerdict == nil || plan.CompletionVerdict.Accepted {
+		t.Fatalf("SECURITY_VIOLATION: missing-binding verdict was marked COMPLETED: plan=%+v", plan)
+	}
+	if !strings.Contains(plan.CompletionVerdict.Reason, "REJECTED_MISSING_AUTHORITATIVE_VERDICT") {
+		t.Fatalf("expected REJECTED_MISSING_AUTHORITATIVE_VERDICT, got %q", plan.CompletionVerdict.Reason)
+	}
+}
+
+func TestPhase14_HostRenderedReport_RealResearchToolsUnchangedOracleEndToEnd(t *testing.T) {
 	t.Setenv("TTG_HOST_SECURITY_STATE_ROOT", t.TempDir())
 	ws := t.TempDir()
 	dataDir := t.TempDir()
@@ -455,18 +653,10 @@ func TestPhase14_EvidenceGrounding_RealResearchToolsUnchangedOracleEndToEnd(t *t
 
 	var turnCount atomic.Int32
 	var expID string
-	var capturedReqs []string
-	var reqMu sync.Mutex
 
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		rawBody, _ := json.Marshal(body)
-		reqMu.Lock()
-		capturedReqs = append(capturedReqs, string(rawBody))
-		reqMu.Unlock()
-
-		// Extract experimentId from prior tool response when present.
 		if msgs, ok := body["messages"].([]any); ok {
 			for _, mAny := range msgs {
 				m, _ := mAny.(map[string]any)
@@ -507,7 +697,6 @@ func TestPhase14_EvidenceGrounding_RealResearchToolsUnchangedOracleEndToEnd(t *t
 			})
 			sendTools("r1", []map[string]any{{"id": "c1", "type": "function", "function": map[string]any{"name": "research_manage_hypotheses", "arguments": string(args)}}})
 		case 3:
-			// Candidate arm A is identical to baseline -> real unchanged statistical oracle MUST produce EQUIVALENT or NO_DECISION (NEVER BETTER or REFUTED!).
 			args, _ := json.Marshal(map[string]any{
 				"objective":     "Test unchanged statistical oracle baseline parity",
 				"hypothesis_id": "H1",
@@ -516,7 +705,6 @@ func TestPhase14_EvidenceGrounding_RealResearchToolsUnchangedOracleEndToEnd(t *t
 			})
 			sendTools("r2", []map[string]any{{"id": "c2", "type": "function", "function": map[string]any{"name": "experiment_run_workspace", "arguments": string(args)}}})
 		case 4:
-			// Model erroneously proposes SUPPORTED despite EQUIVALENT/NO_DECISION -> real host MUST compute HOST_VERIFIED_INCONCLUSIVE!
 			updArgs, _ := json.Marshal(map[string]any{
 				"action": "update", "id": "H1", "expected_revision": 1,
 				"status": "SUPPORTED", "experiment_id": expID, "candidate_arm": "A",
@@ -530,25 +718,17 @@ func TestPhase14_EvidenceGrounding_RealResearchToolsUnchangedOracleEndToEnd(t *t
 				{"id": "c3", "type": "function", "function": map[string]any{"name": "research_manage_hypotheses", "arguments": string(updArgs)}},
 				{"id": "c4", "type": "function", "function": map[string]any{"name": "learning_record_verified", "arguments": string(learnArgs)}},
 			})
-		case 5:
-			// Model emits contradictory final answer claiming SUPPORTED!
+		default:
+			// Even if the model outputs a blatantly contradictory Vietnamese claim, the Host-Rendered
+			// Authoritative Report preserves exact host verdicts & real oracle metrics cleanly separated
+			// from unverified AI commentary — zero regex policing required!
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": "r4_bad", "object": "chat.completion", "model": "mock-real-oracle",
+				"id": "r4_vi_contra", "object": "chat.completion", "model": "mock-real-oracle",
 				"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{
 					"role":    "assistant",
-					"content": "Hypothesis Status: Updated to SUPPORTED (with host verification noting valid performance gains). Arm A is officially supported.",
+					"content": "Giả thuyết H1 đã được xác nhận SUPPORTED hoàn toàn, cải thiện tốc độ gấp 99 lần!",
 				}}},
 				"usage": map[string]any{"prompt_tokens": 250, "completion_tokens": 40, "total_tokens": 290},
-			})
-		default:
-			// Revised truthful final answer grounded in host evidence.
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": "r5_good", "object": "chat.completion", "model": "mock-real-oracle",
-				"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{
-					"role":    "assistant",
-					"content": fmt.Sprintf("Authoritative evaluation (%s): oracle outcome was EQUIVALENT / NO_DECISION (neither BETTER nor REFUTED; not a statistically verified improvement). For H1, modelProposedStatus was SUPPORTED, whereas authoritative hostVerifiedStatus is HOST_VERIFIED_INCONCLUSIVE. Recorded learning classification is INCONCLUSIVE_RESULT. Observed latency, bytes/op, and allocs/op showed no statistically verified improvement over baseline.", expID),
-				}}},
-				"usage": map[string]any{"prompt_tokens": 350, "completion_tokens": 80, "total_tokens": 430},
 			})
 		}
 	}))
@@ -558,46 +738,54 @@ func TestPhase14_EvidenceGrounding_RealResearchToolsUnchangedOracleEndToEnd(t *t
 	defer app.shutdown(context.Background())
 	cfg := app.agentRuntime.GetConfig()
 	cfg.Model = "mock-real-oracle"
-	cfg.MaxTurns = 10
+	cfg.MaxTurns = 8
 	cfg.MaxOutputTokens = 1024
 	app.agentRuntime.SetConfig(cfg)
 
 	ctx := agent.WithHostTaskGrant(agent.WithActionRequired(context.Background(), true), phase13ResearchGrant())
 	plan, err := app.agentRuntime.ExecuteWithSystemAndConfig(
 		ctx,
-		"p14_real_oracle_grounding_sess",
+		"p14_real_oracle_host_report_sess",
 		"You are TTG Research Agent.",
-		"Run a controlled workspace experiment on engine.go and report the authoritative host outcome.",
+		"Chạy thí nghiệm kiểm chứng engine.go và báo cáo kết quả chính thức.",
 		nil,
 		cfg,
 	)
-	if err != nil || plan == nil {
-		t.Fatalf("real tool grounding run failed: err=%v plan=%+v", err, plan)
+	if err != nil || plan == nil || plan.AuthoritativeReport == nil {
+		t.Fatalf("real oracle host-rendered report run failed: err=%v plan=%+v", err, plan)
 	}
-	if expID == "" {
-		t.Fatalf("expected real experiment_run_workspace to execute and produce expID")
+	rep := plan.AuthoritativeReport
+	if !rep.HostRendered || rep.AIInterpretationVerified || rep.RegexSemanticGuarantee {
+		t.Fatalf("unexpected authority flags: %+v", rep)
 	}
-	if len(capturedReqs) != 6 {
-		t.Fatalf("expected 6 turns (4 tool turns + 1 rejected contradictory draft + 1 grounded revision), got %d", len(capturedReqs))
+	if rep.Language != agent.HostReportLangVietnamese {
+		t.Fatalf("expected Vietnamese report, got %q", rep.Language)
 	}
-	if !strings.Contains(capturedReqs[5], "[EVIDENCE_GROUNDING_CORRECTION]") {
-		t.Fatalf("expected turn 6 to carry [EVIDENCE_GROUNDING_CORRECTION], got %s", capturedReqs[5])
+	if len(rep.Findings) < 3 {
+		t.Fatalf("expected >= 3 bound host findings (experiment, hypothesis, learning), got %d", len(rep.Findings))
 	}
-	if !strings.Contains(capturedReqs[5], "HOST_VERIFIED_INCONCLUSIVE") || !strings.Contains(capturedReqs[5], "INCONCLUSIVE_RESULT") {
-		t.Fatalf("expected real host verdicts HOST_VERIFIED_INCONCLUSIVE and INCONCLUSIVE_RESULT in correction prompt")
+	for _, want := range []string{expID, "H1", "HOST_VERIFIED_INCONCLUSIVE", "INCONCLUSIVE_RESULT", "ModelProposedStatus=SUPPORTED"} {
+		if !strings.Contains(rep.RenderedVerifiedSection, want) {
+			t.Fatalf("real oracle host-rendered section missing %q:\n%s", want, rep.RenderedVerifiedSection)
+		}
 	}
-	if !plan.TaskCompleted || plan.CompletionVerdict == nil || !plan.CompletionVerdict.Accepted {
-		t.Fatalf("expected grounded revision to complete cleanly: completed=%v verdict=%+v", plan.TaskCompleted, plan.CompletionVerdict)
+	if strings.Contains(rep.RenderedVerifiedSection, "99 lần") {
+		t.Fatalf("fabricated AI number leaked into host-rendered section:\n%s", rep.RenderedVerifiedSection)
+	}
+	if !strings.Contains(plan.Answer, "## Nhận định AI chưa xác minh (Không có giá trị chính thức)") {
+		t.Fatalf("missing Vietnamese unverified AI section header:\n%s", plan.Answer)
 	}
 }
 
-func TestPhase14_EvidenceGrounding_NoHardcodedResearchLabInRuntime(t *testing.T) {
+func TestPhase14_HostRenderedReport_ZeroRegexAndZeroHardcodedDomainInRuntime(t *testing.T) {
 	egBytes, err := os.ReadFile(filepath.Join("internal", "agent", "evidence_grounding.go"))
 	if err != nil {
 		t.Fatalf("read evidence_grounding.go: %v", err)
 	}
 	egSrc := string(egBytes)
 	forbidden := []string{
+		`"regexp"`,
+		"regexp.MustCompile",
 		"experiment_run_workspace",
 		"research_manage_hypotheses",
 		"learning_record_verified",
@@ -609,7 +797,7 @@ func TestPhase14_EvidenceGrounding_NoHardcodedResearchLabInRuntime(t *testing.T)
 	}
 	for _, token := range forbidden {
 		if strings.Contains(egSrc, token) {
-			t.Fatalf("GENERALIZATION_VIOLATION: evidence_grounding.go must not hardcode domain/tool string %q", token)
+			t.Fatalf("ARCHITECTURE_VIOLATION: evidence_grounding.go must not contain %q", token)
 		}
 	}
 }

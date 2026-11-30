@@ -86,28 +86,29 @@ const (
 // Plan đại diện cho kế hoạch thực thi tổng thể do Planner lập ra
 // [Plan] Cấu trúc dữ liệu (struct) biểu diễn kế hoạch thực thi (Plan) (internal/agent/types.go).
 type Plan struct {
-	ID                        string              `json:"id"`
-	Goal                      string              `json:"goal"`
-	Summary                   string              `json:"summary,omitempty"`
-	Assumptions               []string            `json:"assumptions,omitempty"`
-	AcceptanceCriteria        []string            `json:"acceptanceCriteria,omitempty"`
-	Steps                     []PlanStep          `json:"steps"`
-	CurrentStep               int                 `json:"currentStep"`
-	ApprovalStatus            string              `json:"approvalStatus,omitempty"`
-	ApprovedAt                time.Time           `json:"approvedAt,omitempty"`
-	CheckpointID              string              `json:"checkpointId,omitempty"`
-	Answer                    string              `json:"answer,omitempty"`
-	Thinking                  string              `json:"thinking,omitempty"`
-	ToolCalls                 []ToolCall          `json:"toolCalls,omitempty"`
-	TaskStatus                string              `json:"taskStatus,omitempty"`
-	TaskCompleted             bool                `json:"taskCompleted"`
-	ExecutionEvidenceVerified bool                `json:"executionEvidenceVerified,omitempty"`
-	SemanticQuality           string              `json:"semanticQuality,omitempty"`
-	VerificationCoverage      string              `json:"verificationCoverage,omitempty"`
-	UnknownOutcome            bool                `json:"unknownOutcome,omitempty"`
-	CompletionContract        *CompletionContract `json:"completionContract,omitempty"`
-	CompletionVerdict         *CompletionVerdict  `json:"completionVerdict,omitempty"`
-	ReasoningTelemetry        map[string]any      `json:"reasoningTelemetry,omitempty"`
+	ID                        string                   `json:"id"`
+	Goal                      string                   `json:"goal"`
+	Summary                   string                   `json:"summary,omitempty"`
+	Assumptions               []string                 `json:"assumptions,omitempty"`
+	AcceptanceCriteria        []string                 `json:"acceptanceCriteria,omitempty"`
+	Steps                     []PlanStep               `json:"steps"`
+	CurrentStep               int                      `json:"currentStep"`
+	ApprovalStatus            string                   `json:"approvalStatus,omitempty"`
+	ApprovedAt                time.Time                `json:"approvedAt,omitempty"`
+	CheckpointID              string                   `json:"checkpointId,omitempty"`
+	Answer                    string                   `json:"answer,omitempty"`
+	Thinking                  string                   `json:"thinking,omitempty"`
+	ToolCalls                 []ToolCall               `json:"toolCalls,omitempty"`
+	TaskStatus                string                   `json:"taskStatus,omitempty"`
+	TaskCompleted             bool                     `json:"taskCompleted"`
+	ExecutionEvidenceVerified bool                     `json:"executionEvidenceVerified,omitempty"`
+	SemanticQuality           string                   `json:"semanticQuality,omitempty"`
+	VerificationCoverage      string                   `json:"verificationCoverage,omitempty"`
+	UnknownOutcome            bool                     `json:"unknownOutcome,omitempty"`
+	CompletionContract        *CompletionContract      `json:"completionContract,omitempty"`
+	CompletionVerdict         *CompletionVerdict       `json:"completionVerdict,omitempty"`
+	AuthoritativeReport       *HostAuthoritativeReport `json:"authoritativeReport,omitempty"`
+	ReasoningTelemetry        map[string]any           `json:"reasoningTelemetry,omitempty"`
 	// Artifacts are files written by a mutating tool during this run only.
 	// Callers send these outward; nothing else is inferred from answer text.
 	Artifacts []string  `json:"artifacts,omitempty"`

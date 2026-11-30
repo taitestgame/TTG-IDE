@@ -2028,9 +2028,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 
 	// 6. VÒNG LẶP REACT CHÍNH (ReAct Execution Loop)
-	evidenceGroundingRetries := 0
-	const maxEvidenceGroundingRetries = 2
-	forceTextOnlyGroundingTurn := false
 	for {
 		turn, allowed := iterationBudget.Consume()
 		if !allowed {
@@ -2114,12 +2111,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		if evidenceReady {
 			runtimeNotice = fmt.Sprintf("[TTG_RUNTIME_ORCHESTRATION_METADATA]\n%s\nTool evidence is ready for synthesis, but the task is not completed. If the evidence is sufficient and fair for the user's goal, provide the final natural-language answer with concrete supported facts; otherwise request the next required tool using the active protocol. The runtime will verify the final answer separately.\n[/TTG_RUNTIME_ORCHESTRATION_METADATA]", evidenceReason)
 			if len(CollectAuthoritativeVerdicts(currentTurnReceipts)) > 0 {
-				runtimeNotice += "\n[EVIDENCE_GROUNDING_POLICY] Authoritative host verdicts are recorded in tool evidence: do not contradict authoritative host verdict labels, separate proposed status from host-verified status, distinguish observed speedup from statistically verified improvement (NO_DECISION is neither BETTER nor REFUTED), and report latency, bytes/op, and allocations/op trade-offs when data is present."
+				runtimeNotice += "\n[HOST_AUTHORITATIVE_REPORT_NOTICE] The host will render the official authoritative findings and metrics directly from verified execution receipts above your commentary. Provide concise interpretation clearly distinguishing proposed status from host-verified status and observed differences from statistically verified improvements."
 			}
-		}
-		if forceTextOnlyGroundingTurn {
-			activeTurnTools = nil
-			forceTextOnlyGroundingTurn = false
 		}
 		if contract.RequestedPatch != nil && hasTurnEvidence && len(activeTurnTools) == 0 {
 			runtimeNotice += "\nThe exact requested patch is already committed and verified. This is the final answer phase. Do not emit or repeat tool directives; summarize only the verified result."
@@ -2847,19 +2840,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					)
 				}
 				h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "insufficient_evidence"})
-				if strings.Contains(evidenceReason, "REJECTED_AUTHORITATIVE_EVIDENCE_CONTRADICTION") {
-					groundingCheck := ValidateFinalReportAgainstAuthoritativeEvidence(responseText, receipts)
-					if evidenceGroundingRetries < maxEvidenceGroundingRetries && turn < runConfig.MaxTurns {
-						evidenceGroundingRetries++
-						forceTextOnlyGroundingTurn = true
-						correction := BuildEvidenceGroundingCorrectionPrompt(groundingCheck, receipts)
-						if strings.TrimSpace(parsedOutput.ContentText) != "" {
-							history.Add(map[string]any{"role": "assistant", "content": parsedOutput.ContentText, "_transient_nudge": true})
-						}
-						history.Add(map[string]any{"role": "user", "content": correction, "_transient_nudge": true})
-						h.emit("status", sessionID, "Evidence grounding check: requesting revised final report consistent with authoritative host evidence.")
-						continue
-					}
+				if strings.Contains(evidenceReason, "REJECTED_MISSING_AUTHORITATIVE_VERDICT") || strings.Contains(evidenceReason, "REJECTED_STALE_AUTHORITATIVE_EVIDENCE") {
 					incompleteRecoveryReason = evidenceReason
 					finalAnswer = responseText
 					break
@@ -2943,23 +2924,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				finalAnswer = parsedOutput.ContentText
 			}
 			finalReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
-			if strings.TrimSpace(finalAnswer) != "" {
-				if groundingCheck := ValidateFinalReportAgainstAuthoritativeEvidence(finalAnswer, finalReceipts); !groundingCheck.OK {
-					if evidenceGroundingRetries < maxEvidenceGroundingRetries && turn < runConfig.MaxTurns {
-						evidenceGroundingRetries++
-						forceTextOnlyGroundingTurn = true
-						latestAssistantText = ""
-						truncatedResponseParts = nil
-						h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "evidence_grounding_violation"})
-						history.Add(map[string]any{"role": "assistant", "content": finalAnswer, "_transient_nudge": true})
-						history.Add(map[string]any{"role": "user", "content": BuildEvidenceGroundingCorrectionPrompt(groundingCheck, finalReceipts), "_transient_nudge": true})
-						finalAnswer = ""
-						h.emit("status", sessionID, "Evidence grounding check: requesting revised final report consistent with authoritative host evidence.")
-						continue
-					}
-					incompleteRecoveryReason = "REJECTED_AUTHORITATIVE_EVIDENCE_CONTRADICTION:" + strings.Join(groundingCheck.Violations, "; ")
-				}
-			}
 			_, finalReason := VerifyCompletionAgainstContract(contract, actionScope, finalReceipts, finalAnswer)
 			finalVerdictLog := fmt.Sprintf("ACCEPTED (actionRequired=%v, %s)", actionRequired, finalReason)
 			if IsHaltedUncertainReason(finalReason) {
@@ -4218,6 +4182,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 
+	hostReport := BuildHostAuthoritativeReport(turnReceipts, userGoal, finalAnswer)
+	if hostReport != nil {
+		plan.AuthoritativeReport = hostReport
+		finalAnswer = hostReport.ComposedFinalAnswer
+	}
 	finalVerdict := EvaluateCompletionVerdict(contract, actionScope, turnReceipts, finalAnswer)
 	contractCopy := contract
 	verdictCopy := finalVerdict
@@ -4323,6 +4292,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"semanticQuality":           plan.SemanticQuality,
 		"verificationCoverage":      plan.VerificationCoverage,
 		"unknownOutcome":            plan.UnknownOutcome,
+		"authoritativeReport":       plan.AuthoritativeReport,
 		"partialText":               partialText,
 	})
 
