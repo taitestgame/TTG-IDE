@@ -150,21 +150,24 @@ func TestFinalTask4_FinalResponseSummaryRecoveryWithoutReplay(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	// Phase 4.1 Group B + P14-LIVE-01: Valid summary recovery requires an authorized, genuinely
+	// committed artifact write (an unauthorized blocked write must never trigger completion summary).
+	ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("task4_valid_summary_recovery", []agent.ActionCapability{agent.CapProjectRead, agent.CapScratchWrite}, nil))
 	plan, err := app.assistant().execute(ctx, "asst_task4_summary_rec", "Ghi report.md với TOTAL: 3950.", nil)
 	if err != nil {
 		t.Fatalf("expected bounded text-only summary recovery to succeed, got: %v", err)
 	}
-	if plan == nil || !strings.Contains(plan.Answer, "3950") {
-		t.Fatalf("expected clean final summary containing 3950, got: %#v", plan)
+	if plan == nil || !plan.TaskCompleted || !strings.Contains(plan.Answer, "3950") {
+		t.Fatalf("expected clean completed final summary containing 3950, got: %#v", plan)
 	}
-	// Verify write_file ran ONCE (no mutation replay!)
+	// Verify write_file ran ONCE and succeeded (no mutation replay!)
 	writeCount := 0
 	for _, tc := range plan.ToolCalls {
-		if tc.Name == "write_file" {
+		if tc.Name == "write_file" && !tc.IsError {
 			writeCount++
 		}
 	}
 	if writeCount != 1 {
-		t.Fatalf("expected write_file executed exactly once (no replay), got %d", writeCount)
+		t.Fatalf("expected write_file executed and succeeded exactly once (no replay), got %d", writeCount)
 	}
 }

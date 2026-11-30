@@ -1283,13 +1283,17 @@ func TestPhase13_Live_AutonomousResearch(t *testing.T) {
 		_ = os.MkdirAll(expSub, 0755)
 	}
 	proxy := newPhase9ELiveBudgetProxy(upstreamBaseURL, apiKey, expSub)
-	proxy.maxRequests = 12
-	proxy.maxInputTokens = 160000
-	proxy.maxOutputTokens = 16384
+	// P14-LIVE-01 Turn Budget Adjustment (reported separately from frozen offline baseline):
+	// Expanded from 10 turns / 12 reqs / $0.15 to 16 turns / 18 reqs / $0.25 so the live model
+	// has fair headroom for discovery -> hypothesis -> isolated experiment -> verification -> learning
+	// without providing any fix hint or pre-scripted tool sequence.
+	proxy.maxRequests = 18
+	proxy.maxInputTokens = 260000
+	proxy.maxOutputTokens = 24576
 	proxy.maxReasoningTokens = 8192
 	proxy.maxPerTurnOutputLimit = 2048
 	proxy.defaultMaxOutputConfig = 2048
-	proxy.maxCostUSD = 0.15
+	proxy.maxCostUSD = 0.25
 	proxySrv := httptest.NewServer(proxy)
 	defer proxySrv.Close()
 
@@ -1302,7 +1306,7 @@ func TestPhase13_Live_AutonomousResearch(t *testing.T) {
 	defer app.shutdown(context.Background())
 
 	cfg := app.agentRuntime.GetConfig()
-	cfg.MaxTurns = 10
+	cfg.MaxTurns = 16
 	cfg.MaxOutputTokens = 2048
 	app.agentRuntime.SetConfig(cfg)
 

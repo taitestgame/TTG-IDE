@@ -54,9 +54,15 @@ type SQLiteResumableStore struct {
 
 // NewSQLiteResumableStore initializes the resumable_tasks table in the existing SQLite DB
 // and enables busy_timeout + WAL mode for safe cross-process atomic CAS fencing.
+// If conn is already closed or unreachable, it fails closed without recreating an entry
+// in resumableDBMutexes.
 func NewSQLiteResumableStore(conn *sql.DB) (*SQLiteResumableStore, error) {
 	if conn == nil {
 		return nil, fmt.Errorf("nil sqlite connection")
+	}
+	if err := conn.Ping(); err != nil {
+		ReleaseResumableDBMutex(conn)
+		return nil, fmt.Errorf("sqlite connection unavailable: %w", err)
 	}
 	mu := resumableDBMutex(conn)
 	mu.Lock()
@@ -74,6 +80,7 @@ func NewSQLiteResumableStore(conn *sql.DB) (*SQLiteResumableStore, error) {
 		updated_at TEXT NOT NULL
 	)`)
 	if err != nil {
+		ReleaseResumableDBMutex(conn)
 		return nil, err
 	}
 	return &SQLiteResumableStore{conn: conn, mu: mu}, nil

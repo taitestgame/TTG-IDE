@@ -41,6 +41,7 @@ type taskProgressTracker struct {
 	LastChildState         string
 	ConsecutiveReads       int
 	RedundantReads         int
+	ConsecutiveToolErrors  int
 	RepairCount            int
 	MaxRepairs             int
 	LastVerifyFailureSig   string
@@ -77,11 +78,11 @@ func (p *taskProgressTracker) UpdateScope(scope ActionScope) {
 	p.AllowCommandExec = (!scope.Enforced || scope.HasCapability(CapCommandExec)) && !scope.DisallowCommandExec
 }
 
-// isPureReadToolForDedup returns true for read-only file/search tools whose identical output
-// should not be re-injected verbatim into the conversation context window.
+// isPureReadToolForDedup returns true for read-only/discovery tools whose identical output
+// should not be repeatedly re-fetched without state changes.
 func isPureReadToolForDedup(canonical string) bool {
 	switch canonical {
-	case "read_file", "view_file", "list_dir", "list_files", "find_files", "grep_search", "search_code", "extract_symbols":
+	case "read_file", "view_file", "list_dir", "list_files", "find_files", "grep_search", "search_code", "extract_symbols", "tool_search", "tool_describe", "skill_list", "skill_view":
 		return true
 	default:
 		return false
@@ -90,10 +91,15 @@ func isPureReadToolForDedup(canonical string) bool {
 
 func canonicalReadKey(canonical string, args map[string]any) string {
 	var p string
-	for _, k := range []string{"path", "Path", "TargetFile", "targetFile", "AbsolutePath", "file_path", "query", "pattern"} {
+	for _, k := range []string{"path", "Path", "TargetFile", "targetFile", "AbsolutePath", "file_path", "query", "pattern", "name"} {
 		if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
 			p = strings.ToLower(filepath.ToSlash(filepath.Clean(strings.TrimSpace(v))))
 			break
+		}
+	}
+	if p == "" && len(args) > 0 {
+		if raw, err := json.Marshal(args); err == nil {
+			p = hashTextSHA256Short(string(raw))
 		}
 	}
 	return fmt.Sprintf("%s|%s", canonical, p)
@@ -114,23 +120,41 @@ func (p *taskProgressTracker) ObserveToolResult(canonical string, tc ToolCall) (
 	out := tc.Result
 
 	if tc.IsError {
-		if canonical == "run_command" {
-			sig := hashTextSHA256Short(compactText(strings.TrimSpace(out), 600))
-			if sig != "" && sig == p.LastVerifyFailureSig {
-				p.UnchangedFailCount++
+		p.ConsecutiveToolErrors++
+		sig := hashTextSHA256Short(canonical + "|" + compactText(strings.TrimSpace(out), 600))
+		if sig != "" && sig == p.LastVerifyFailureSig {
+			p.UnchangedFailCount++
+			if canonical == "run_command" {
 				return out + fmt.Sprintf(
 					"\n\n[UNCHANGED_TEST_FAILURE count=%d] Command output is identical to the previous failure (%s). Do NOT repeat the exact same failing command without inspecting root cause or adjusting inputs/code within your authorized scope.",
 					p.UnchangedFailCount, sig,
 				), false
 			}
-			p.LastVerifyFailureSig = sig
-			p.UnchangedFailCount = 1
+			return out + fmt.Sprintf(
+				"\n\n[REPEATED_TOOL_ERROR tool=%s count=%d sig=%s] This tool call failed identically to the previous attempt. Do NOT repeat the same failing call; inspect the error message and tool schema, adjust arguments, or choose another authorized tool available in your session.",
+				canonical, p.UnchangedFailCount, sig,
+			), false
+		}
+		p.LastVerifyFailureSig = sig
+		p.UnchangedFailCount = 1
+		errLow := strings.ToLower(out)
+		if strings.Contains(errLow, "invalid") ||
+			strings.Contains(errLow, "missing") ||
+			strings.Contains(errLow, "required") ||
+			strings.Contains(errLow, "execution_boundary_blocked") ||
+			strings.Contains(errLow, "unknown tool") ||
+			strings.Contains(errLow, "parse") {
+			return out + fmt.Sprintf(
+				"\n\n[TOOL_ERROR_RECOVERY tool=%s] Review the exact error detail and parameter schema before retrying, or select a different authorized tool suitable for your next step.",
+				canonical,
+			), false
 		}
 		return out, false
 	}
 
 	// 1. Sự kiện: Tool execution success
 	p.ToolSuccessCount++
+	p.ConsecutiveToolErrors = 0
 
 	// 2. Xóa cache đọc khi có thao tác thay đổi trạng thái hợp lệ để model đọc được dữ liệu đĩa mới nhất
 	if isMutatingToolCall(tc) || canonical == "ide_control" || canonical == "execute_code" || canonical == "git_action" {
@@ -209,8 +233,18 @@ func (p *taskProgressTracker) ObserveToolResult(canonical string, tc ToolCall) (
 		baseKey := canonicalReadKey(canonical, tc.Arguments)
 		digest := hashTextSHA256Short(out)
 		key := baseKey + "|" + digest
-		if prev, exists := p.readDigests[key]; exists && prev.sha256Hex == digest && len(out) > 280 {
+		if prev, exists := p.readDigests[key]; exists && prev.sha256Hex == digest {
 			p.RedundantReads++
+			if len(out) <= 280 {
+				target := extractPathArg(tc.Arguments)
+				if target == "" {
+					target = baseKey
+				}
+				return out + fmt.Sprintf(
+					"\n[DUPLICATE_READ tool=%s target=%q count=%d] Output is identical to step %d. Avoid repeating unchanged read/discovery calls; advance toward the user's objective with your available tools or report if blocked.",
+					canonical, target, p.RedundantReads, prev.turnStep,
+				), true
+			}
 			var resolvedLine, anchorLine string
 			for _, line := range strings.Split(out, "\n") {
 				trimmed := strings.TrimSpace(line)
@@ -261,22 +295,42 @@ func (p *taskProgressTracker) ObserveToolResult(canonical string, tc ToolCall) (
 	return out, false
 }
 
-// GuidanceNotice returns a strictly observational progress notice ONLY when redundant reads accumulate,
-// without claiming task completion and without pushing unauthorized file edits or delegations.
+// GuidanceNotice returns a strictly observational progress notice ONLY when redundant reads,
+// stalled inspection, or consecutive tool errors accumulate, without claiming task completion
+// and without prescribing a hardcoded workflow or pushing unauthorized actions.
 func (p *taskProgressTracker) GuidanceNotice() string {
+	return p.GuidanceNoticeWithBudget(0, 0)
+}
+
+// GuidanceNoticeWithBudget enriches observational lack-of-progress notices with turn budget visibility.
+func (p *taskProgressTracker) GuidanceNoticeWithBudget(turnsUsed, maxTurns int) string {
 	if p == nil {
 		return ""
 	}
-	if p.RedundantReads >= 2 || p.ConsecutiveReads >= 5 {
+	budgetSuffix := ""
+	if turnsUsed > 0 && maxTurns > 0 {
+		remaining := maxTurns - turnsUsed
+		if remaining < 0 {
+			remaining = 0
+		}
+		budgetSuffix = fmt.Sprintf(" turn_budget=%d/%d remaining=%d.", turnsUsed, maxTurns, remaining)
+	}
+	if p.ConsecutiveToolErrors >= 2 {
+		return fmt.Sprintf(
+			"[PROGRESS_OBSERVATION stage=%s tools_ok=%d consecutive_errors=%d]%s Recent tool calls failed without state progress. Review the exact error responses and your described tool schemas, adjust your approach, or clearly report the blocker if you cannot proceed.",
+			p.Stage, p.ToolSuccessCount, p.ConsecutiveToolErrors, budgetSuffix,
+		)
+	}
+	if p.RedundantReads >= 2 || p.ConsecutiveReads >= 4 {
 		if !p.AllowFileMutation && !p.AllowIDEDelegation {
 			return fmt.Sprintf(
-				"[PROGRESS_OBSERVATION stage=%s tools_ok=%d progress_steps=%d consecutive_reads=%d redundant_reads=%d] Multiple reads returned unchanged information. Avoid repeating identical reads; inspect another relevant target if needed or synthesize your report from verified evidence.",
-				p.Stage, p.ToolSuccessCount, p.ProgressSteps, p.ConsecutiveReads, p.RedundantReads,
+				"[PROGRESS_OBSERVATION stage=%s tools_ok=%d progress_steps=%d consecutive_reads=%d redundant_reads=%d]%s Multiple reads returned unchanged information. Avoid repeating identical reads; inspect another relevant target if needed or synthesize your report from verified evidence.",
+				p.Stage, p.ToolSuccessCount, p.ProgressSteps, p.ConsecutiveReads, p.RedundantReads, budgetSuffix,
 			)
 		}
 		return fmt.Sprintf(
-			"[PROGRESS_OBSERVATION stage=%s tools_ok=%d artifacts=%d child_done=%d verifications=%d consecutive_reads=%d] Avoid repeating identical reads on unchanged files; proceed with the next relevant step for the user's goal or summarize verified results.",
-			p.Stage, p.ToolSuccessCount, p.ArtifactsCreated, p.ChildTasksFinished, p.VerificationsCompleted, p.ConsecutiveReads,
+			"[PROGRESS_OBSERVATION stage=%s tools_ok=%d artifacts=%d child_done=%d verifications=%d consecutive_reads=%d redundant_reads=%d]%s Avoid repeating unchanged read/discovery calls; use your available authorized tools to make concrete progress toward the user's objective or report clearly if blocked.",
+			p.Stage, p.ToolSuccessCount, p.ArtifactsCreated, p.ChildTasksFinished, p.VerificationsCompleted, p.ConsecutiveReads, p.RedundantReads, budgetSuffix,
 		)
 	}
 	return ""

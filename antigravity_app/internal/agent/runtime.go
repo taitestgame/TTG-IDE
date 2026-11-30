@@ -1856,6 +1856,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	haltedUncertain := false
 	haltedByUnknownTool := ""
 	lastTurn := 0
+	turnBudgetExhausted := false
+	incompleteRecoveryReason := ""
 	iterationBudget := NewIterationBudget(runConfig.MaxTurns)
 	terminalToolFailure := false
 	iterationWarningInjected := false
@@ -2201,26 +2203,46 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				}
 			}
 			if strings.Contains(callErr.Error(), "NATIVE_TOOL_CALL_REQUIRED") && len(executedToolCalls) > 0 && !haltedUncertain {
-				hasUncertain := false
-				for _, etc := range executedToolCalls {
-					if etc.hostOutcome == capabilities.OutcomeUnknown || strings.Contains(etc.Result, "UNKNOWN_OUTCOME") {
-						hasUncertain = true
-						break
-					}
-				}
-				if !hasUncertain {
+				okSum, sumBlockReason := canAttemptCompletionSummaryRecovery(
+					contract,
+					actionScope,
+					executedToolCalls,
+					currentTurnReceipts,
+					haltedUncertain,
+					planExecutionRequest,
+					plan,
+					h.sessions.todoItems(sessionID),
+				)
+				if okSum {
 					sumHistory := &ContextHistory{messages: append([]map[string]any(nil), history.messages...)}
 					sumHistory.Add(map[string]any{
 						"role":    "user",
-						"content": "Textual `!call` directives are not allowed in native mode. All required tool operations have already been executed. Do NOT call any tools; provide a clear plain-text final summary of the completed work and verified results for the user.",
+						"content": "Textual `!call` directives are not allowed in native mode. Summarize ONLY the verified tool results already recorded in this session without invoking any tools or claiming unexecuted actions.",
 					})
 					if sumOut, _, sumErr := h.callModelWithRecoveryRoute(loopCtx, sessionID, sumHistory, nil, false, runConfig); sumErr == nil && sumOut != nil {
 						if cleaned := strings.TrimSpace(stripERTBCallLinesFromChatText(sumOut.ContentText)); cleaned != "" {
-							finalAnswer = cleaned
-							naturalCompletion = true
-							break
+							if okContract, _ := VerifyCompletionAgainstContract(contract, actionScope, currentTurnReceipts, cleaned); okContract {
+								finalAnswer = cleaned
+								naturalCompletion = true
+								break
+							}
 						}
 					}
+				} else {
+					incompleteRecoveryReason = sumBlockReason
+					if lastTurn >= runConfig.MaxTurns {
+						turnBudgetExhausted = true
+					}
+					cpState := TaskStateInterrupted
+					if turnBudgetExhausted {
+						cpState = TaskStateBudgetExhausted
+					}
+					_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(cpState, "INCOMPLETE_SUMMARY_RECOVERY_BLOCKED:"+sumBlockReason, 0, 0, false))
+					finalAnswer = fmt.Sprintf("Task incomplete (%s): native tool call required and completion obligations are not satisfied; refusing unverified completion summary.", sumBlockReason)
+					hasCallError = true
+					h.emit("error", sessionID, finalAnswer)
+					h.emit("status", sessionID, StatusFailed)
+					break
 				}
 			}
 			if turn < runConfig.MaxTurns && (strings.Contains(callErr.Error(), "remained truncated after retry") || strings.Contains(callErr.Error(), "exceeded the output limit")) {
@@ -2708,33 +2730,45 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					}
 					continue
 				}
-				// TASK 4: If tools already executed and produced artifacts/receipts without UNKNOWN_OUTCOME,
-				// perform ONE bounded text-only summary recovery call (tools=nil) so the model can deliver
-				// a clean natural-language report without replaying any mutations or faking a completion.
-				hasUncertainTool := false
-				for _, etc := range executedToolCalls {
-					if etc.hostOutcome == capabilities.OutcomeUnknown || strings.Contains(etc.Result, "UNKNOWN_OUTCOME") {
-						hasUncertainTool = true
-						break
-					}
-				}
-				if len(executedToolCalls) > 0 && !hasUncertainTool {
+				// P14-LIVE-01: Strictly gate text-only summary recovery (tools=nil) on canonical completion
+				// contract, verified receipts, zero UNKNOWN outcomes, and zero pending obligations.
+				// NEVER tell the model that all operations completed when contract obligations remain unmet.
+				okSum, sumBlockReason := canAttemptCompletionSummaryRecovery(
+					contract,
+					actionScope,
+					executedToolCalls,
+					priorReceipts,
+					haltedUncertain,
+					planExecutionRequest,
+					plan,
+					h.sessions.todoItems(sessionID),
+				)
+				if okSum {
 					summaryHistory := &ContextHistory{messages: append([]map[string]any(nil), history.messages...)}
 					summaryHistory.Add(map[string]any{
 						"role":    "user",
-						"content": "All required tool operations have already been executed and recorded. Do NOT call any tools and do NOT emit any `!call` directives. Provide a clear, concise plain-text final summary of the completed work and verified results for the user.",
+						"content": "Do NOT call any tools and do NOT emit any `!call` directives. Provide a clear, concise plain-text final summary strictly grounded in the verified tool results already recorded in this session; do not claim any unexecuted action.",
 					})
 					if sumOut, _, sumErr := h.callModelWithRecoveryRoute(loopCtx, sessionID, summaryHistory, nil, false, runConfig); sumErr == nil && sumOut != nil {
 						if cleaned := strings.TrimSpace(stripERTBCallLinesFromChatText(sumOut.ContentText)); cleaned != "" {
-							finalAnswer = cleaned
-							naturalCompletion = true
-							break
+							if okContract, _ := VerifyCompletionAgainstContract(contract, actionScope, priorReceipts, cleaned); okContract {
+								finalAnswer = cleaned
+								naturalCompletion = true
+								break
+							}
 						}
 					}
+				} else {
+					incompleteRecoveryReason = sumBlockReason
 				}
 				hasCallError = true
+				if turn >= runConfig.MaxTurns {
+					turnBudgetExhausted = true
+				}
 				if strings.Contains(parsedOutput.ProtocolError, "ACTION_OUT_OF_SCOPE") || strings.Contains(parsedOutput.ProtocolError, "TARGET_OUT_OF_SCOPE") {
 					finalAnswer = "Tool action was blocked by host ActionScope policy: " + compactText(parsedOutput.ProtocolError, 600)
+				} else if incompleteRecoveryReason != "" {
+					finalAnswer = fmt.Sprintf("The requested action is incomplete (%s): protocol recovery budget exhausted before completion obligations were satisfied.", incompleteRecoveryReason)
 				} else {
 					finalAnswer = "The requested action could not be completed because the model emitted an invalid tool directive after bounded protocol recovery retries."
 				}
@@ -3694,7 +3728,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			consecutiveToolErrorTurns = 0
 		}
 
-		if notice := taskProgress.GuidanceNotice(); notice != "" && !terminalToolFailure && !completionPending {
+		if notice := taskProgress.GuidanceNoticeWithBudget(turn, runConfig.MaxTurns); notice != "" && !terminalToolFailure && !completionPending {
 			history.Add(map[string]any{
 				"role":             "user",
 				"content":          notice,
@@ -3788,6 +3822,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if actionRequired && !isTaskCompleted && !completionPending && !naturalCompletion && !haltedUncertain && !(planningRequest && hasSuccessfulInspection && planSubmitted && len(plan.Steps) > 0) && !hasCallError {
 		hasCallError = true
 		if lastTurn >= runConfig.MaxTurns {
+			turnBudgetExhausted = true
 			finalAnswer = fmt.Sprintf("The agent reached its %d-model-turn limit without returning a final response. The tool results are preserved, but task completion was not confirmed.", runConfig.MaxTurns)
 			for i := len(executedToolCalls) - 1; i >= 0; i-- {
 				if executedToolCalls[i].IsError {
@@ -4153,6 +4188,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		plan.TaskStatus = "HALTED_UNCERTAIN"
 		plan.TaskCompleted = false
 		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateUnknownOutcome, "HALTED_UNCERTAIN", 0, 0, false))
+	} else if turnBudgetExhausted {
+		plan.TaskStatus = "BUDGET_EXHAUSTED"
+		plan.TaskCompleted = false
+		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateBudgetExhausted, "TURN_BUDGET_EXHAUSTED", 0, 0, false))
+	} else if incompleteRecoveryReason != "" {
+		plan.TaskStatus = "INCOMPLETE"
+		plan.TaskCompleted = false
+		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateInterrupted, "INCOMPLETE:"+incompleteRecoveryReason, 0, 0, false))
 	} else if hasCallError {
 		plan.TaskStatus = "FAILED"
 		plan.TaskCompleted = false
@@ -4323,6 +4366,102 @@ func shouldShowUnverifiedPartial(actionRequired bool, text string) bool {
 		return false
 	}
 	return !actionRequired
+}
+
+// canAttemptCompletionSummaryRecovery is the canonical pre-summary-recovery gate (P14-LIVE-01).
+// It enforces that a text-only summary recovery turn (tools=nil) may run ONLY when:
+//  1. Verified receipts already satisfy the canonical completion contract & required outcomes.
+//  2. Zero UNKNOWN_OUTCOME or uncertain mutations exist.
+//  3. Zero pending plan steps, pending/in_progress todos, or unresolved trailing tool failures exist.
+//  4. Pure read/discovery calls alone do NOT satisfy non-inspection action obligations.
+func canAttemptCompletionSummaryRecovery(
+	contract CompletionContract,
+	scope ActionScope,
+	executedToolCalls []ToolCall,
+	receipts []ExecutionReceipt,
+	haltedUncertain bool,
+	planExecutionRequest bool,
+	plan *Plan,
+	todos []todoItem,
+) (bool, string) {
+	if len(executedToolCalls) == 0 {
+		return false, "NO_EXECUTED_TOOL_CALLS"
+	}
+	if haltedUncertain {
+		return false, "HALTED_UNCERTAIN_OUTCOME"
+	}
+	for _, etc := range executedToolCalls {
+		if etc.hostOutcome == capabilities.OutcomeUnknown || strings.Contains(etc.Result, "UNKNOWN_OUTCOME") {
+			return false, "UNKNOWN_MUTATION_OUTCOME_PRESENT"
+		}
+	}
+	for _, rec := range receipts {
+		if rec.Outcome == capabilities.OutcomeUnknown || (rec.Metadata != nil && rec.Metadata["recovery_state"] == string(OpStatusUnknownOutcome)) {
+			return false, "UNKNOWN_RECEIPT_OUTCOME_PRESENT"
+		}
+	}
+	if planExecutionRequest && plan != nil && plan.CurrentStep < len(plan.Steps) {
+		return false, "PENDING_PLAN_STEPS"
+	}
+	for _, td := range todos {
+		st := strings.ToLower(strings.TrimSpace(td.Status))
+		if st == "" || st == "pending" || st == "in_progress" || st == "open" {
+			return false, "PENDING_TODO_OBLIGATIONS"
+		}
+	}
+	if executedToolCalls[len(executedToolCalls)-1].IsError {
+		return false, "TRAILING_TOOL_EXECUTION_ERROR"
+	}
+	if !HasCompletionEvidence(receipts) {
+		return false, "NO_VERIFIED_COMPLETION_RECEIPTS"
+	}
+	okEvidence, evReason := VerifyEvidenceAgainstContract(contract, scope, receipts)
+	if !okEvidence {
+		return false, "CONTRACT_UNSATISFIED:" + evReason
+	}
+	if IsHaltedUncertainReason(evReason) {
+		return false, "UNCERTAIN_CONTRACT_VERDICT:" + evReason
+	}
+	// Reject summary recovery when ONLY read/discovery tools executed while a non-inspection action
+	// expectation or mutating/external/execution obligation is active (prevents partial exploration
+	// from triggering a fake completion summary).
+	nonReadVerified := false
+	for _, rec := range receipts {
+		if !rec.Success || !rec.Verified {
+			continue
+		}
+		for _, eff := range rec.Effects {
+			if eff != EffectRead {
+				nonReadVerified = true
+				break
+			}
+		}
+		if nonReadVerified {
+			break
+		}
+	}
+	isInspectionOnly := contract.Expectation == ExpectationInspectionReport || contract.Expectation == ExpectationDirectAnswer
+	if !nonReadVerified && !isInspectionOnly {
+		hasNonReadObligation := contract.RequiresAction ||
+			contract.RequiresStateMutation ||
+			contract.RequiresDeliverableArtifact ||
+			contract.requireIDEDelegation ||
+			contract.RequestedPatch != nil ||
+			strings.TrimSpace(contract.GateCommand) != "" ||
+			len(contract.TargetFiles) > 0 ||
+			len(contract.ExpectedDeliverables) > 0 ||
+			len(scope.ExpectedFileSHA256) > 0 ||
+			contract.Expectation == ExpectationStateChange ||
+			contract.Expectation == ExpectationDeliverableArtifact ||
+			scope.HasCapability(CapProjectWrite) ||
+			scope.HasCapability(CapScratchWrite) ||
+			scope.HasCapability(CapExternalMutation) ||
+			scope.HasCapability(CapScheduleWrite)
+		if hasNonReadObligation {
+			return false, "ONLY_READ_DISCOVERY_EXECUTED_ACTION_OBLIGATIONS_UNMET"
+		}
+	}
+	return true, evReason
 }
 
 // [incompleteRunFailure] Tác dụng: Xử lý nghiệp vụ incomplete run failure | Gọi tới: isRunCommandToolName.

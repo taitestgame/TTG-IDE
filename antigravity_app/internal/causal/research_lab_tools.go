@@ -1477,8 +1477,8 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 					"planned_experiment": map[string]any{"type": "string"},
 					"source_refs":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"status":             map[string]any{"type": "string", "enum": []string{"PROPOSED", "TESTING", "SUPPORTED", "REFUTED", "PIVOTED", "INCONCLUSIVE"}},
-					"experiment_id":      map[string]any{"type": "string"},
-					"candidate_arm":      map[string]any{"type": "string", "enum": []string{"A", "B"}},
+					"experiment_id":      map[string]any{"type": "string", "description": "Authentic experiment ID required on update to bind evidence and compute hostVerifiedStatus from Common Oracle readback."},
+					"candidate_arm":      map[string]any{"type": "string", "enum": []string{"A", "B"}, "description": "Candidate arm evaluated in experiment_id (defaults to A)."},
 					"failure_analysis":   map[string]any{"type": "string"},
 					"next_step":          map[string]any{"type": "string"},
 				},
@@ -1708,7 +1708,12 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 					Summary:      fmt.Sprintf("Updated hypothesis %s (rev=%d model=%s host=%s)", id, items[foundIdx].Revision, items[foundIdx].ModelProposedStatus, items[foundIdx].HostVerifiedStatus),
 					OracleDigest: items[foundIdx].OracleDigest,
 				})
-				b, _ := json.Marshal(map[string]any{"hypothesis": items[foundIdx]})
+				respObj := map[string]any{"hypothesis": items[foundIdx]}
+				if strings.TrimSpace(expID) == "" && items[foundIdx].HostVerifiedStatus == HostHypUnverified &&
+					(items[foundIdx].ModelProposedStatus == "SUPPORTED" || items[foundIdx].ModelProposedStatus == "REFUTED" || items[foundIdx].ModelProposedStatus == "INCONCLUSIVE") {
+					respObj["hostVerificationNote"] = "experiment_id was omitted; hostVerifiedStatus remains UNVERIFIED until update binds an authentic persisted experiment_id."
+				}
+				b, _ := json.Marshal(respObj)
 				return string(b), nil
 
 			default:
