@@ -177,6 +177,7 @@ type ExecutionReceipt struct {
 // ToolCall đại diện cho một yêu cầu kích hoạt công cụ của AI Agent
 // [ToolCall] Cấu trúc dữ liệu (struct) biểu diễn công cụ (Tool Call) call (internal/agent/types.go).
 type ToolCall struct {
+	hostResult          *ResultHandle // Process-local result authority, excluded from JSON.
 	hostExecution      *capabilities.OperationExecutionMeta
 	hostHandlerSuccess bool
 	hostOutcome        capabilities.EffectOutcome
@@ -311,6 +312,7 @@ func DefaultOutputTokenLimit(baseURL string) int {
 // AgentRuntimeConfig contains model, safety, context and session runtime settings.
 // [AgentRuntimeConfig] Cấu trúc dữ liệu (struct) biểu diễn Agent tự hành bộ thực thi AgentRuntime cấu hình hệ thống (internal/agent/types.go).
 type AgentRuntimeConfig struct {
+	CompactFailureCapsules bool `json:"compactFailureCapsules,omitempty"` // research opt-in; no authority or parser change
 	LocalOnly                bool                 `json:"localOnly,omitempty"`
 	AllowedRedirectHosts     []string             `json:"allowedRedirectHosts,omitempty"`
 	QuotaGroup               string               `json:"quotaGroup,omitempty"`

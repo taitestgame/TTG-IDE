@@ -20,6 +20,9 @@ import (
 type PreparedOperation struct {
 	owner                      *AgentRuntime
 	manager                    *capabilities.Manager
+	registry                   capabilities.RegistryBinding
+	resultFields               map[string]string
+	dependencies               []*ResultHandle
 	session, mode, scopeDigest string
 	call                       ToolCall
 	dispatchArgs               map[string]any
@@ -66,7 +69,45 @@ func (p *PreparedOperation) Contract() capabilities.ExecutionContract {
 }
 
 func (h *AgentRuntime) PrepareOperation(ctx context.Context, session string, call ToolCall, manager *capabilities.Manager) (*PreparedOperation, error) {
+	return h.prepareOperation(ctx, session, call, manager, nil, nil)
+}
+
+// PrepareOperationWithBindings resolves explicit host-created references through
+// the same approval and execution boundary as ordinary tool calls.
+func (h *AgentRuntime) PrepareOperationWithBindings(ctx context.Context, session string, call ToolCall, manager *capabilities.Manager, bindings map[string]ResultBinding) (*PreparedOperation, error) {
+	return h.prepareOperation(ctx, session, call, manager, bindings, nil)
+}
+
+func (h *AgentRuntime) prepareOperation(ctx context.Context, session string, call ToolCall, manager *capabilities.Manager, bindings map[string]ResultBinding, predecessors []*ResultHandle) (*PreparedOperation, error) {
 	ctx = WithRequestID(ctx, ResolveRequestID(ctx, session))
+	if manager == nil {
+		return nil, fmt.Errorf("INVALID_PREPARED_OPERATION: no capability manager")
+	}
+	binding, definition, registered := manager.BindTool(call.Name)
+	call.hostResult = nil
+	var dependencies []*ResultHandle
+	var err error
+	if len(bindings) > 0 {
+		call.Arguments, dependencies, err = h.resolveResultBindings(ctx, session, manager, definition, call.Arguments, bindings)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, predecessor := range predecessors {
+		if err := predecessor.authorize(ctx, h, session, manager); err != nil {
+			return nil, err
+		}
+		dependencies = appendDependency(dependencies, predecessor)
+		for _, upstream := range predecessor.source.dependencies {
+			if err := upstream.authorize(ctx, h, session, manager); err != nil {
+				return nil, err
+			}
+			dependencies = appendDependency(dependencies, upstream)
+		}
+		if len(dependencies) > maxDataflowDependencies {
+			return nil, fmt.Errorf("DATAFLOW_DEPENDENCY_LIMIT")
+		}
+	}
 	if err := h.preflightExecutionWithApprovalGate(ctx, session, call, manager, true); err != nil {
 		return nil, err
 	}
@@ -75,14 +116,11 @@ func (h *AgentRuntime) PrepareOperation(ctx context.Context, session string, cal
 		return nil, fmt.Errorf("TOOL_DISABLED_BY_USER: tool %q is disabled in IDE settings", canonTool)
 	}
 	// Freeze a detached payload before approval, including nested operations.
-	b, err := json.Marshal(manager.NormalizeArguments(call.Arguments))
+	frozenArgs, err := snapshotToolArguments(manager.NormalizeArguments(call.Arguments))
 	if err != nil {
 		return nil, err
 	}
-	call.Arguments = nil
-	if err = json.Unmarshal(b, &call.Arguments); err != nil {
-		return nil, err
-	}
+	call.Arguments = frozenArgs
 	call.hostEvidence = nil
 	call.hostExecution = nil
 	call.hostHandlerSuccess = false
@@ -91,13 +129,14 @@ func (h *AgentRuntime) PrepareOperation(ctx context.Context, session string, cal
 	call.Receipt = nil
 	EnrichToolCallMetadata(&call)
 	dispatch := h.applySessionWorkingDir(session, manager.CanonicalToolName(call.Name), call.Arguments)
-	b, _ = json.Marshal(dispatch)
-	var frozenDispatch map[string]any
-	_ = json.Unmarshal(b, &frozenDispatch)
+	frozenDispatch, err := snapshotToolArguments(dispatch)
+	if err != nil {
+		return nil, err
+	}
 	mode := h.GetPermissionMode()
 	wsRoot := h.effectiveWorkspaceRoot()
 	scope := ResolveTrustedActionScope(ctx, mode, false, nil, wsRoot)
-	p := &PreparedOperation{owner: h, manager: manager, session: session, mode: mode, scopeDigest: trustedScopeDigest(scope), call: call, scope: scope, dispatchArgs: frozenDispatch, workingDir: h.sessions.lifecycle.workingDir(session), requestDigest: capabilities.ExecutionDigest(call.Arguments)}
+	p := &PreparedOperation{owner: h, manager: manager, registry: binding, resultFields: definition.ResultFields, dependencies: dependencies, session: session, mode: mode, scopeDigest: trustedScopeDigest(scope), call: call, scope: scope, dispatchArgs: frozenDispatch, workingDir: h.sessions.lifecycle.workingDir(session), requestDigest: capabilities.ExecutionDigest(call.Arguments)}
 	id := capabilities.ExecutionProfile(ctx, session, "agent")
 	id.RequestID = ResolveRequestID(ctx, session)
 	id.OperationID = CanonicalOperationKey(id.RequestID, manager.CanonicalToolName(call.Name), call.Arguments)
@@ -105,6 +144,32 @@ func (h *AgentRuntime) PrepareOperation(ctx context.Context, session string, cal
 		id.RequestID, id.OperationID = slot.request, slot.operation
 	}
 	p.contract = capabilities.ExecutionContract{Identity: id, Tool: manager.CanonicalToolName(call.Name), Authority: scope.Source, Effects: capabilities.ResolveToolCallEffects(manager, call.Name, frozenDispatch), PayloadDigest: capabilities.ExecutionDigest(frozenDispatch), Preconditions: map[string]string{}}
+	if !registered || definition.Name != p.contract.Tool || !manager.RegistryBindingCurrent(binding) {
+		return nil, fmt.Errorf("APPROVAL_BINDING_STALE: registry entry disappeared")
+	}
+	if len(p.resultFields) > 0 || len(dependencies) > 0 {
+		if err := checkDomainAttemptScope(ctx, scope.WorkspaceRoot, session, id.RequestID); err != nil {
+			return nil, err
+		}
+	}
+	p.contract.RegistryRevision = binding.Revision()
+	dataflowEffects, _ := effectiveEffectsForCapabilityCheck(scope, p.contract.Tool, p.contract.Effects, call)
+	if len(dependencies) > 0 && (!isReadOnlyDataflowTool(definition, dataflowEffects) || manager.RequiresAuth(p.contract.Tool)) {
+		return nil, fmt.Errorf("DATAFLOW_READ_ONLY_REQUIRED")
+	}
+	if len(p.resultFields) > 0 && (!isReadOnlyDataflowTool(definition, dataflowEffects) || manager.RequiresAuth(p.contract.Tool)) {
+		return nil, fmt.Errorf("DATAFLOW_INVALID_RESULT_SCHEMA")
+	}
+	if len(dependencies) > 0 {
+		p.contract.DependencySHA256 = dependencyDigest(dependencies, bindings)
+	}
+	if len(p.resultFields) > 0 {
+		p.contract.ResultSchemaSHA256 = capabilities.ExecutionDigest(p.resultFields)
+	}
+	p.contract.SchemaSHA256 = capabilities.ExecutionDigest(definition.Parameters)
+	if p.contract.SchemaSHA256 == "" {
+		return nil, fmt.Errorf("INVALID_TOOL_SCHEMA")
+	}
 	effective := call
 	effective.Arguments = frozenDispatch
 	authCode, err := AuthorizeCall(scope, p.contract.Tool, p.contract.Effects, effective)
@@ -142,8 +207,10 @@ func (h *AgentRuntime) PrepareOperation(ctx context.Context, session string, cal
 	}
 	authCall := call
 	authCall.ID = "prepared_" + hex.EncodeToString(nonce)
-	authCall.Arguments = nil
-	_ = json.Unmarshal(b, &authCall.Arguments)
+	authCall.Arguments, err = snapshotToolArguments(frozenDispatch)
+	if err != nil {
+		return nil, err
+	}
 	authCall.Arguments["_approval_binding"] = p.contract.ApprovalBinding
 	authCall.Arguments["_approval_targets"] = append([]string(nil), p.contract.Targets...)
 	pre := map[string]string{}
@@ -161,6 +228,9 @@ func (h *AgentRuntime) PrepareOperation(ctx context.Context, session string, cal
 	if authCode == "APPROVAL_REQUIRED" || mode == "ask" {
 		p.perActionApproved = true
 	}
+	if p.perActionApproved && (len(p.resultFields) > 0 || len(p.dependencies) > 0) {
+		return nil, fmt.Errorf("DATAFLOW_REUSABLE_SCOPE_REQUIRED")
+	}
 	if err = p.validate(ctx); err != nil {
 		return nil, err
 	}
@@ -168,6 +238,18 @@ func (h *AgentRuntime) PrepareOperation(ctx context.Context, session string, cal
 }
 
 func (p *PreparedOperation) validate(ctx context.Context) error {
+	if p == nil {
+		return fmt.Errorf("INVALID_PREPARED_OPERATION")
+	}
+	for _, dep := range p.dependencies {
+		if err := dep.authorize(ctx, p.owner, p.session, p.manager); err != nil {
+			return err
+		}
+	}
+	return p.validateLocal(ctx, false)
+}
+
+func (p *PreparedOperation) validateLocal(ctx context.Context, result bool) error {
 	if p == nil || p.owner == nil || p.manager == nil || p.contract.ApprovalBinding == "" {
 		return fmt.Errorf("INVALID_PREPARED_OPERATION")
 	}
@@ -182,6 +264,10 @@ func (p *PreparedOperation) validate(ctx context.Context) error {
 	}
 	if p.manager.CanonicalToolName(p.call.Name) != p.contract.Tool {
 		return fmt.Errorf("APPROVAL_BINDING_STALE: alias target changed")
+	}
+	definition, registered := p.manager.GetDefinition(p.contract.Tool)
+	if !registered || p.contract.SchemaSHA256 == "" || capabilities.ExecutionDigest(definition.Parameters) != p.contract.SchemaSHA256 {
+		return fmt.Errorf("APPROVAL_BINDING_STALE: registered schema changed")
 	}
 	if !p.manager.ToolEnabled(p.contract.Tool) || !p.manager.ToolEnabled(p.call.Name) {
 		return fmt.Errorf("TOOL_DISABLED_BY_USER: tool %q was disabled before execution", p.contract.Tool)
@@ -198,6 +284,10 @@ func (p *PreparedOperation) validate(ctx context.Context) error {
 	}
 	if p.owner.GetPermissionMode() != p.mode || trustedScopeDigest(scope) != p.scopeDigest || (scope.Enforced && !scope.ExpiresAt.IsZero() && !time.Now().Before(scope.ExpiresAt)) {
 		return fmt.Errorf("APPROVAL_BINDING_STALE: permission/scope changed")
+	}
+	if (!result && !p.manager.RegistryBindingCurrent(p.registry)) ||
+		(result && !p.manager.ResultBindingCurrent(p.registry)) {
+		return capabilities.ErrStaleRegistryBinding
 	}
 	if err := p.owner.preflightExecutionWithApprovalGate(ctx, p.session, p.call, p.manager, p.perActionApproved); err != nil {
 		return err
@@ -232,7 +322,12 @@ func (h *AgentRuntime) ExecutePrepared(ctx context.Context, p *PreparedOperation
 	if p == nil || p.owner != h {
 		return ToolCall{}, false, fmt.Errorf("INVALID_PREPARED_OPERATION")
 	}
+	if len(p.dependencies) > 0 {
+		if err := p.validate(ctx); err != nil {
+			return ToolCall{}, false, err
+		}
+	}
 	ctx = context.WithValue(ctx, preparedOperationKey{}, p)
 	var checkpoint *Checkpoint
-	return h.executeToolCallWithManager(ctx, p.session, p.session, "Prepared host operation", p.call, &checkpoint, p.manager, h.checkpoints, false)
+	return h.executeToolCallWithManager(ctx, p.session, p.session, "Prepared host operation", p.displayCall(), &checkpoint, p.manager, h.checkpoints, false)
 }

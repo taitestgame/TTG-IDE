@@ -31,8 +31,19 @@ func (i TaskIdentity) Key() string {
 }
 
 func TaskDigest(text string) string {
-	sum := sha256.Sum256([]byte(text))
-	return hex.EncodeToString(sum[:])
+	const chunkSize = 16 << 10
+	if len(text) <= chunkSize {
+		sum := sha256.Sum256([]byte(text))
+		return hex.EncodeToString(sum[:])
+	}
+	digest := sha256.New()
+	var chunk [chunkSize]byte
+	for len(text) > 0 {
+		n := copy(chunk[:], text)
+		_, _ = digest.Write(chunk[:n])
+		text = text[n:]
+	}
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 // TaskLink contains immutable correlation metadata only, never mutable status.

@@ -239,7 +239,14 @@ func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope Acti
 		return nil
 	}
 	transportERTB := usesERTBTextTransport(h.GetConfig())
-	for _, tc := range calls {
+	for callIndex, tc := range calls {
+		located := func(e *ertb.ERTBProtocolError) *ertb.ERTBProtocolError {
+			e.CallIndex = &callIndex
+			if len(tc.ID) <= 256 {
+				e.CallID = tc.ID
+			} // correlation only; never mint or truncate identity
+			return e
+		}
 		rawName := strings.TrimSpace(tc.Name)
 		canonicalName := manager.CanonicalToolName(rawName)
 		switch canonicalName {
@@ -248,10 +255,10 @@ func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope Acti
 		}
 		def, exists := manager.GetDefinition(canonicalName)
 		if !exists {
-			return formatBatchValidationError(transportERTB, "UNKNOWN_TOOL", rawName, fmt.Sprintf("tool %q is not registered in Capability Registry", rawName))
+			return located(formatBatchValidationError(transportERTB, "UNKNOWN_TOOL", rawName, fmt.Sprintf("tool %q is not registered in Capability Registry", rawName)))
 		}
 		if !manager.ToolEnabled(canonicalName) || !manager.ToolEnabled(rawName) {
-			return formatBatchValidationError(transportERTB, "TOOL_DISABLED_BY_USER", canonicalName, fmt.Sprintf("tool %q is disabled by user preferences and cannot be invoked", canonicalName))
+			return located(formatBatchValidationError(transportERTB, "TOOL_DISABLED_BY_USER", canonicalName, fmt.Sprintf("tool %q is disabled by user preferences and cannot be invoked", canonicalName)))
 		}
 		normArgs := manager.NormalizeArguments(tc.Arguments)
 		dispatchArgs := h.applySessionWorkingDir(sessionID, canonicalName, normArgs)
@@ -259,16 +266,18 @@ func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope Acti
 		effectiveTC.Arguments = dispatchArgs
 		effects := capabilities.ResolveToolCallEffects(manager, canonicalName, dispatchArgs)
 		if authCode, authErr := AuthorizeCall(scope, canonicalName, effects, effectiveTC); authErr != nil {
-			return formatBatchValidationError(transportERTB, authCode, canonicalName, authErr.Error())
+			return located(formatBatchValidationError(transportERTB, authCode, canonicalName, authErr.Error()))
 		}
 		if h.IsToolDeferred(canonicalName) && !h.hasDescribedTool(sessionID, canonicalName) {
-			return formatBatchValidationError(transportERTB, "DEFERRED_TOOL_UNDISCLOSED", canonicalName, fmt.Sprintf("deferred tool %q must be disclosed via tool_search and tool_describe before calling", canonicalName))
+			return located(formatBatchValidationError(transportERTB, "DEFERRED_TOOL_UNDISCLOSED", canonicalName, fmt.Sprintf("deferred tool %q must be disclosed via tool_search and tool_describe before calling", canonicalName)))
 		}
 		if pe := validateToolCallSchema(def, canonicalName, tc.Name, tc.Arguments, normArgs); pe != nil {
 			if !transportERTB {
-				return formatBatchValidationError(false, pe.Code, pe.InvalidPrefix, pe.Detail)
+				native := formatBatchValidationError(false, pe.Code, pe.InvalidPrefix, pe.Detail)
+				native.ArgumentPath, native.ExpectedType, native.ActualType = pe.ArgumentPath, pe.ExpectedType, pe.ActualType
+				return located(native)
 			}
-			return pe
+			return located(pe)
 		}
 	}
 	return nil
@@ -307,10 +316,12 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 		val, ok := lookupArgCaseInsensitive(normArgs, reqKey)
 		if !ok || val == nil {
 			pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q is missing required parameter %q", canonicalName, reqKey))
+			annotateArgumentFailure(&pe, reqKey, "required declared value", "missing_or_null")
 			return &pe
 		}
 		if s, isStr := val.(string); isStr && strings.TrimSpace(s) == "" {
 			pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q has empty required parameter %q", canonicalName, reqKey))
+			annotateArgumentFailure(&pe, reqKey, "nonempty string", "empty_string")
 			return &pe
 		}
 	}
@@ -335,12 +346,18 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 				}
 				if !mappedValid {
 					pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q does not accept unknown parameter %q", canonicalName, argKey))
+					pe.ArgumentPath, pe.ExpectedType, pe.ActualType = "/arguments", "declared properties", "additional_property"
 					return &pe
 				}
 			}
 			if foundProp && propSchema != nil {
 				if msg := validateSchemaValue(propSchema, argVal, argKey, 0, def.Parameters); msg != "" {
 					pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q: %s", canonicalName, msg))
+					expected, _ := propSchema["type"].(string)
+					if expected == "" {
+						expected = "declared schema"
+					}
+					annotateArgumentFailure(&pe, argKey, expected, jsonArgumentKind(argVal))
 					return &pe
 				}
 			}
@@ -976,34 +993,26 @@ func (h *AgentRuntime) IsToolDeferred(name string) bool {
 	if h.capManager == nil {
 		return false
 	}
-	canonical := h.capManager.CanonicalToolName(name)
-	defs := h.capManager.GetDefinitions()
-	var definition *capabilities.ToolDefinition
-	for _, candidate := range defs {
-		if candidate.Name == canonical {
-			definition = &candidate
-			break
-		}
-	}
-	if definition == nil {
+	canonical, category, deferred, enabled, enabledCount := h.capManager.ToolDisclosureMetadata(name)
+	if !enabled {
 		return false
 	}
-	if strings.EqualFold(definition.Category, "mcp") {
+	if strings.EqualFold(category, "mcp") {
 		return true
 	}
 	config := h.GetConfig()
 	if config.ToolSearchDefer == nil {
-		if definition.Deferred {
+		if deferred {
 			return true
 		}
-		if len(defs) > 16 {
+		if enabledCount > 16 {
 			core := asstDisclosure.CoreToolsForRole("coding_agent", config.AssistantPromptProfile)
-			return !core[definition.Name]
+			return !core[canonical]
 		}
 		return false
 	}
 	for _, deferredName := range config.ToolSearchDefer {
-		if strings.EqualFold(deferredName, definition.Name) {
+		if strings.EqualFold(deferredName, canonical) {
 			return true
 		}
 	}
@@ -2629,6 +2638,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		if len(parsedOutput.ToolCalls) > 0 {
 			if batchPE := h.validateToolBatchBeforeExecution(sessionID, actionScope, parsedOutput.ToolCalls); batchPE != nil {
 				isScopeRejection := strings.Contains(batchPE.FormattedMessage, "ACTION_OUT_OF_SCOPE") || strings.Contains(batchPE.FormattedMessage, "TARGET_OUT_OF_SCOPE") || strings.Contains(batchPE.FormattedMessage, "ACTION_SCOPE_EXPIRED")
+				if runConfig.CompactFailureCapsules {
+					batchPE.FormattedMessage = batchPE.CompactFailureCapsule()
+				}
 				for _, rejected := range parsedOutput.ToolCalls {
 					effs := capabilities.ResolveToolCallEffects(h.capManager, rejected.Name, rejected.Arguments)
 					// Only record unresolvedWriteAttempts when the write was actually authorized by ActionScope;

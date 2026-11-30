@@ -7,6 +7,7 @@
 package capabilities
 
 import (
+	"maps"
 	"sort"
 	"strings"
 )
@@ -23,15 +24,16 @@ var duplicateToolEquivalenceGroups = [][]string{
 	{"memory", "remember_lesson", "remember_preference"},
 }
 
-// [Manager.SetDisabledTools] Tác dụng: Thiết lập cấu hình / giá trị cho disabled danh sách công cụ (Tools) | Gọi tới: m.CanonicalToolName, m.changed.
+// [Manager.SetDisabledTools] Tác dụng: Thiết lập cấu hình / giá trị cho disabled danh sách công cụ (Tools) | Gọi tới: m.canonicalToolNameLocked, m.changed.
 func (m *Manager) SetDisabledTools(names []string) {
+	m.mu.Lock()
 	resolved := make([]string, 0, len(names)*2)
 	for _, raw := range names {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
-		canon := m.CanonicalToolName(trimmed)
+		canon := m.canonicalToolNameLocked(trimmed)
 		resolved = append(resolved, trimmed, canon)
 		for _, grp := range duplicateToolEquivalenceGroups {
 			inGroup := false
@@ -49,10 +51,13 @@ func (m *Manager) SetDisabledTools(names []string) {
 			}
 		}
 	}
-	m.mu.Lock()
-	m.disabled = make(map[string]bool, len(resolved))
+	disabled := make(map[string]bool, len(resolved))
 	for _, name := range resolved {
-		m.disabled[name] = true
+		disabled[name] = true
+	}
+	if !maps.Equal(m.disabled, disabled) {
+		m.revision++
+		m.disabled = disabled
 	}
 	m.mu.Unlock()
 	m.changed()

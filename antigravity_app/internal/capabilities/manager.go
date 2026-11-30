@@ -24,12 +24,14 @@ import (
 // Manager quản lý việc đăng ký, phân quyền và điều phối thực thi các công cụ (Tool) của hệ thống
 // [Manager] Cấu trúc dữ liệu (struct) biểu diễn manager (internal/capabilities/manager.go).
 type Manager struct {
-	mu          sync.RWMutex
-	tools       map[string]Tool
-	descriptors map[string]ToolDescriptor
-	aliases     map[string]string
-	requireAuth map[string]bool
-	disabled    map[string]bool
+	mu            sync.RWMutex
+	revision      uint64
+	toolRevisions map[string]uint64
+	tools         map[string]Tool
+	descriptors   map[string]ToolDescriptor
+	aliases       map[string]string
+	requireAuth   map[string]bool
+	disabled      map[string]bool
 	// onChange fires after the tool set changes, outside the lock, so a
 	// consumer (the markdown tool gate) can re-read GetDefinitions safely.
 	onChange func()
@@ -72,16 +74,18 @@ func (m *Manager) changed() {
 // [NewManager] Tác dụng: Khởi tạo đối tượng mới cho manager | Tệp: internal/capabilities/manager.go.
 func NewManager() *Manager {
 	return &Manager{
-		tools:       make(map[string]Tool),
-		descriptors: make(map[string]ToolDescriptor),
-		aliases:     make(map[string]string),
-		requireAuth: make(map[string]bool),
+		tools:         make(map[string]Tool),
+		toolRevisions: make(map[string]uint64),
+		descriptors:   make(map[string]ToolDescriptor),
+		aliases:       make(map[string]string),
+		requireAuth:   make(map[string]bool),
 	}
 }
 
 // Register đăng ký một công cụ mới vào hệ thống kèm theo ToolDescriptor trong Registry.
 // [Manager.Register] Tác dụng: Đăng ký năng lực / công cụ register | Gọi tới: m.changed.
 func (m *Manager) Register(tool Tool) {
+	tool.Definition = cloneToolDefinition(tool.Definition)
 	desc := BuildToolDescriptor(tool.Definition)
 	if len(tool.Definition.Effects) == 0 {
 		tool.Definition.Effects = desc.Effects
@@ -90,6 +94,8 @@ func (m *Manager) Register(tool Tool) {
 	if m.descriptors == nil {
 		m.descriptors = make(map[string]ToolDescriptor)
 	}
+	m.revision++
+	m.toolRevisions[tool.Definition.Name] = m.revision
 	m.tools[tool.Definition.Name] = tool
 	m.descriptors[tool.Definition.Name] = desc
 	if tool.Definition.RequiresAuth || desc.RequiresApproval {
@@ -103,6 +109,7 @@ func (m *Manager) Register(tool Tool) {
 // external tool catalog to replace a built-in capability or alias.
 // [Manager.RegisterIfAbsent] Tác dụng: Đăng ký năng lực / công cụ if absent | Gọi tới: m.changed.
 func (m *Manager) RegisterIfAbsent(tool Tool) bool {
+	tool.Definition = cloneToolDefinition(tool.Definition)
 	name := tool.Definition.Name
 	if strings.TrimSpace(name) == "" {
 		return false
@@ -127,6 +134,8 @@ func (m *Manager) RegisterIfAbsent(tool Tool) bool {
 	if m.descriptors == nil {
 		m.descriptors = make(map[string]ToolDescriptor)
 	}
+	m.revision++
+	m.toolRevisions[name] = m.revision
 	m.tools[name] = tool
 	m.descriptors[name] = desc
 	if tool.Definition.RequiresAuth || desc.RequiresApproval {
@@ -146,7 +155,9 @@ func (m *Manager) Unregister(name string) bool {
 		m.mu.Unlock()
 		return false
 	}
+	m.revision++
 	delete(m.tools, name)
+	delete(m.toolRevisions, name)
 	delete(m.descriptors, name)
 	delete(m.requireAuth, name)
 	m.mu.Unlock()
@@ -159,12 +170,21 @@ func (m *Manager) Unregister(name string) bool {
 func (m *Manager) RegisterAlias(aliasName, targetName string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.aliases[aliasName] = targetName
+	if m.aliases[aliasName] != targetName {
+		m.revision++
+		m.aliases[aliasName] = targetName
+	}
 }
 
 // CanonicalToolName resolves namespaces and aliases before policy checks.
 // [Manager.CanonicalToolName] Tác dụng: Xử lý nghiệp vụ canonical công cụ (Tool Call) name | Tệp: internal/capabilities/manager.go.
 func (m *Manager) CanonicalToolName(name string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.canonicalToolNameLocked(name)
+}
+
+func (m *Manager) canonicalToolNameLocked(name string) string {
 	cleanName := name
 	if idx := strings.LastIndex(cleanName, ":"); idx != -1 {
 		cleanName = cleanName[idx+1:]
@@ -172,8 +192,6 @@ func (m *Manager) CanonicalToolName(name string) string {
 	if target, ok := compatibilityAliases[strings.ToLower(cleanName)]; ok {
 		cleanName = target
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
 	seen := make(map[string]bool)
 	for !seen[cleanName] {
 		seen[cleanName] = true
@@ -220,10 +238,29 @@ func (m *Manager) definitions(includeDisabled bool) []ToolDefinition {
 		if !includeDisabled && m.disabled[t.Definition.Name] {
 			continue
 		}
-		defs = append(defs, t.Definition)
+		defs = append(defs, cloneToolDefinition(t.Definition))
 	}
 	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
 	return defs
+}
+
+// ToolDisclosureMetadata reads the enabled catalog size and the policy
+// metadata for one tool without materializing any input or output schemas.
+func (m *Manager) ToolDisclosureMetadata(name string) (canonical, category string, deferred, enabled bool, enabledCount int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	canonical = m.canonicalToolNameLocked(name)
+	tool, ok := m.tools[canonical]
+	if !ok || m.disabled[canonical] {
+		return canonical, "", false, false, 0
+	}
+	enabledCount = len(m.tools)
+	for disabled := range m.disabled {
+		if _, registered := m.tools[disabled]; registered {
+			enabledCount--
+		}
+	}
+	return canonical, tool.Definition.Category, tool.Definition.Deferred, true, enabledCount
 }
 
 // GetDefinition returns a copy of a registered tool's public schema.
@@ -236,7 +273,7 @@ func (m *Manager) GetDefinition(name string) (ToolDefinition, bool) {
 	if !ok {
 		return ToolDefinition{}, false
 	}
-	return tool.Definition, true
+	return cloneToolDefinition(tool.Definition), true
 }
 
 // NormalizeArguments applies the same cross-provider argument aliases as Execute.
@@ -271,7 +308,7 @@ func (m *Manager) ReconcileOperation(ctx context.Context, name, operationID stri
 // Execute thực thi an toàn một công cụ dựa trên tên và các tham số đầu vào
 // [Manager.Execute] Tác dụng: Thực thi tác vụ execute | Gọi tới: m.execute.
 func (m *Manager) Execute(ctx context.Context, name string, args map[string]any) (string, error) {
-	return m.execute(ctx, name, args, false)
+	return m.execute(ctx, name, args, false, RegistryBinding{}, nil)
 }
 
 // Native editor/terminal actions are explicit user operations, separate from agent tool policy.
@@ -290,7 +327,7 @@ func (m *Manager) ExecuteUserAction(ctx context.Context, name string, args map[s
 		meta.AttemptID = fmt.Sprintf("att_%d", time.Now().UnixNano())
 		ctx = WithOperationExecutionMeta(ctx, meta)
 	}
-	return m.execute(ctx, name, args, true)
+	return m.execute(ctx, name, args, true, RegistryBinding{}, nil)
 }
 
 type nativeUserActionKey struct{}
@@ -302,7 +339,7 @@ func IsNativeUserAction(ctx context.Context) bool {
 }
 
 // [Manager.execute] Tác dụng: Thực thi tác vụ execute | Gọi tới: ctx.Err, m.CanonicalToolName, normalizeToolArgs, tool.Handler.
-func (m *Manager) execute(ctx context.Context, name string, args map[string]any, userAction bool) (string, error) {
+func (m *Manager) execute(ctx context.Context, name string, args map[string]any, userAction bool, binding RegistryBinding, admitted *bool) (string, error) {
 	ctx = context.WithValue(ctx, nativeUserActionKey{}, userAction)
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -312,9 +349,20 @@ func (m *Manager) execute(ctx context.Context, name string, args map[string]any,
 	if idx := strings.LastIndex(name, ":"); idx != -1 {
 		cleanName = name[idx+1:]
 	}
-	canonicalName := m.CanonicalToolName(cleanName)
-
 	m.mu.RLock()
+	canonicalName := m.canonicalToolNameLocked(cleanName)
+	if binding.manager != nil {
+		if !m.registryBindingCurrentLocked(binding) || name != binding.canonical {
+			m.mu.RUnlock()
+			return "", ErrStaleRegistryBinding
+		}
+		// Selecting the exact handler under the revision lock is the dispatch
+		// admission point. A subsequent registry edit cannot substitute it.
+		handler := m.tools[binding.canonical].Handler
+		m.mu.RUnlock()
+		*admitted = true
+		return handler(ctx, normalizeToolArgs(args))
+	}
 	if !userAction && m.disabled[canonicalName] {
 		m.mu.RUnlock()
 		return "", fmt.Errorf("tool %q is disabled in IDE settings", canonicalName)
@@ -582,6 +630,7 @@ func (m *Manager) GetDescriptor(name string) (ToolDescriptor, bool) {
 		}
 		m.mu.RUnlock()
 		if ok {
+			desc.Effects = append([]EffectKind(nil), desc.Effects...)
 			return desc, true
 		}
 	}
@@ -593,6 +642,7 @@ func (m *Manager) GetDescriptor(name string) (ToolDescriptor, bool) {
 		clean = aliasTarget
 	}
 	if preset, ok := defaultToolRegistryDescriptors[strings.ToLower(clean)]; ok {
+		preset.Effects = append([]EffectKind(nil), preset.Effects...)
 		return preset, true
 	}
 	if strings.HasPrefix(strings.ToLower(clean), "mcp__") || strings.HasPrefix(strings.ToLower(clean), "mcp_") || strings.HasPrefix(strings.ToLower(clean), "custom_") {

@@ -11,15 +11,19 @@ import (
 // ExecutionContract is an observation of a host decision, never a grant. The
 // runtime's PreparedOperation holds its authority and executable payload privately.
 type ExecutionContract struct {
-	Identity        OperationExecutionMeta `json:"identity"`
-	Tool            string                 `json:"tool"`
-	Authority       string                 `json:"authority"`
-	Effects         []EffectKind           `json:"effects"`
-	Targets         []string               `json:"targets,omitempty"`
-	PayloadDigest   string                 `json:"payload_digest"`
-	Preconditions   map[string]string      `json:"preconditions,omitempty"`
-	ApprovalBinding string                 `json:"approval_binding,omitempty"`
-	Deadline        *time.Time             `json:"deadline,omitempty"`
+	Identity           OperationExecutionMeta `json:"identity"`
+	Tool               string                 `json:"tool"`
+	Authority          string                 `json:"authority"`
+	Effects            []EffectKind           `json:"effects"`
+	Targets            []string               `json:"targets,omitempty"`
+	PayloadDigest      string                 `json:"payload_digest"`
+	SchemaSHA256       string                 `json:"schema_sha256,omitempty"`
+	ResultSchemaSHA256 string                 `json:"result_schema_sha256,omitempty"`
+	DependencySHA256   string                 `json:"dependency_sha256,omitempty"`
+	RegistryRevision   uint64                 `json:"registry_revision,omitempty"`
+	Preconditions      map[string]string      `json:"preconditions,omitempty"`
+	ApprovalBinding    string                 `json:"approval_binding,omitempty"`
+	Deadline           *time.Time             `json:"deadline,omitempty"`
 }
 
 type EffectOutcome string

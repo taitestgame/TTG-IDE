@@ -22,16 +22,14 @@ func DecodeToolArgumentObject(raw string) (map[string]any, error) {
 	}
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
-	if err := validateArgumentValue(dec, 0); err != nil {
+	value, err := decodeArgumentValue(dec, 0)
+	if err != nil {
 		return nil, err
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, fmt.Errorf("trailing content in tool arguments")
 	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(raw), &args); err != nil {
-		return nil, err
-	}
+	args, _ := value.(map[string]any)
 	if args == nil {
 		return nil, fmt.Errorf("tool arguments must be a JSON object")
 	}
@@ -75,63 +73,72 @@ func validateArgumentUnicodeEscapes(raw string) error {
 	return nil
 }
 
-func validateArgumentValue(dec *json.Decoder, depth int) error {
+// Decode values during the duplicate-key and precision checks, so validation
+// does not build a second token stream or unmarshal the object a second time.
+func decodeArgumentValue(dec *json.Decoder, depth int) (any, error) {
 	if depth > 128 {
-		return fmt.Errorf("tool arguments exceed maximum nesting depth")
+		return nil, fmt.Errorf("tool arguments exceed maximum nesting depth")
 	}
 	token, err := dec.Token()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if number, ok := token.(json.Number); ok {
-		value, err := number.Float64()
+	switch value := token.(type) {
+	case json.Number:
+		num, err := value.Float64()
 		if err != nil {
-			return fmt.Errorf("unrepresentable tool argument number")
+			return nil, fmt.Errorf("unrepresentable tool argument number")
 		}
-		if math.Trunc(value) == value && math.Abs(value) > 9007199254740991 {
-			if len(number.String()) > 1024 {
-				return fmt.Errorf("numeric argument is too long to validate exactly")
+		if math.Trunc(num) == num && math.Abs(num) > 9007199254740991 {
+			if len(value.String()) > 1024 {
+				return nil, fmt.Errorf("numeric argument is too long to validate exactly")
 			}
-			exact, ok := new(big.Rat).SetString(number.String())
-			actual := new(big.Rat).SetFloat64(value)
+			exact, ok := new(big.Rat).SetString(value.String())
+			actual := new(big.Rat).SetFloat64(num)
 			if !ok || actual == nil || exact.Cmp(actual) != 0 {
-				return fmt.Errorf("integer tool argument cannot be represented exactly by the host; use a string when the tool schema permits it")
+				return nil, fmt.Errorf("integer tool argument cannot be represented exactly by the host; use a string when the tool schema permits it")
 			}
 		}
-	}
-	delim, ok := token.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
-	case '{':
-		seen := map[string]bool{}
-		for dec.More() {
-			key, err := dec.Token()
-			if err != nil {
-				return err
+		return num, nil
+	case json.Delim:
+		switch value {
+		case '{':
+			obj := map[string]any{}
+			for dec.More() {
+				key, err := dec.Token()
+				if err != nil {
+					return nil, err
+				}
+				name, ok := key.(string)
+				if !ok {
+					return nil, fmt.Errorf("invalid object key")
+				}
+				if _, exists := obj[name]; exists {
+					return nil, fmt.Errorf("duplicate tool argument key %q", name)
+				}
+				child, err := decodeArgumentValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				obj[name] = child
 			}
-			name, ok := key.(string)
-			if !ok {
-				return fmt.Errorf("invalid object key")
+			_, err := dec.Token()
+			return obj, err
+		case '[':
+			list := []any{}
+			for dec.More() {
+				child, err := decodeArgumentValue(dec, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				list = append(list, child)
 			}
-			if seen[name] {
-				return fmt.Errorf("duplicate tool argument key %q", name)
-			}
-			seen[name] = true
-			if err := validateArgumentValue(dec, depth+1); err != nil {
-				return err
-			}
-		}
-	case '[':
-		for dec.More() {
-			if err := validateArgumentValue(dec, depth+1); err != nil {
-				return err
-			}
+			_, err := dec.Token()
+			return list, err
+		default:
+			return nil, fmt.Errorf("unexpected JSON delimiter")
 		}
 	default:
-		return fmt.Errorf("unexpected JSON delimiter")
+		return token, nil
 	}
-	_, err = dec.Token()
-	return err
 }

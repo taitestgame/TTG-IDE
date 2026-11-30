@@ -2018,8 +2018,7 @@ func savePersistedExecutedKey(workspaceRoot, sessionDir, sessionID, requestID, o
 }
 
 func shortSHA256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])[:12]
+	return capabilities.TaskDigest(s)[:12]
 }
 
 func truncateUTF8BytesSafe(s string, maxBytes int) string {
@@ -2776,7 +2775,11 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 		}
 		meta["evidence_excerpt"] = excerpt
 	} else if verified {
-		meta["result_sha256"] = shortSHA256Hex(outTrimmed)
+		if result := call.hostResult; result != nil && outTrimmed == result.output {
+			meta["result_sha256"] = result.outputDigest[:12]
+		} else {
+			meta["result_sha256"] = shortSHA256Hex(outTrimmed)
+		}
 		excerpt := strings.Join(strings.Fields(outTrimmed), " ")
 		if len(excerpt) > 120 {
 			excerpt = truncateUTF8BytesSafe(excerpt, 120) + "..."

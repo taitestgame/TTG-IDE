@@ -1027,6 +1027,11 @@ type UnifiedDecodedEnvelope struct {
 // hệ thống TUYỆT ĐỐI KHÔNG tự đoán để thực thi và KHÔNG phát lộ ra giao diện chat, mà sinh lỗi giao thức có cấu trúc
 // để Runtime yêu cầu Model phát lại đúng cú pháp ASCII chuẩn.
 type ERTBProtocolError struct {
+	CallIndex        *int   `json:"callIndex,omitempty"`
+	CallID           string `json:"callId,omitempty"`
+	ArgumentPath     string `json:"argumentPath,omitempty"`
+	ExpectedType     string `json:"expectedType,omitempty"`
+	ActualType       string `json:"actualType,omitempty"`
 	Code             string `json:"code"`
 	InvalidPrefix    string `json:"invalidPrefix"`
 	Detail           string `json:"detail,omitempty"`

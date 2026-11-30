@@ -2278,6 +2278,14 @@ func cancelTask(task *BackgroundTask) {
 	if task == nil {
 		return
 	}
+	// Shutdown also visits retained completed tasks. Their observed process has
+	// already exited: do not run taskkill against an old/reusable numeric PID.
+	task.mu.RLock()
+	done := task.Done
+	task.mu.RUnlock()
+	if done {
+		return
+	}
 	if task.cancel != nil {
 		task.cancel()
 	}

@@ -161,7 +161,11 @@ func (h *AgentRuntime) executeToolCallWithHook(ctx context.Context, eventSession
 
 // [AgentRuntime.executeToolCallWithManager] Tác dụng: Thực thi tác vụ công cụ (Tool Call) call with manager | Gọi tới: EnrichToolCallMetadata, reportProgress, h.emit, h.runtimeHooks, hook, err.Error, h.authorizeToolExecutionWithManager, manager.CanonicalToolName, ctx.Value, guard.before, checkpointBeforeToolWithProvider, attachTaskSession, h.applySessionWorkingDir, execute, guard.observe.
 func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSessionID, sessionID, checkpointDescription string, tc ToolCall, checkpoint **Checkpoint, manager *capabilities.Manager, checkpointProvider CheckpointProvider, runHook bool) (ToolCall, bool, error) {
-	if err := h.preflightExecution(ctx, sessionID, tc, manager); err != nil {
+	input := tc
+	if prepared, _ := ctx.Value(preparedOperationKey{}).(*PreparedOperation); prepared != nil {
+		input = prepared.call
+	}
+	if err := h.preflightExecution(ctx, sessionID, input, manager); err != nil {
 		tc.IsError, tc.Result = true, err.Error()
 		meta := capabilities.ExecutionProfile(ctx, sessionID, "agent")
 		tc.hostExecution = &meta
@@ -217,11 +221,12 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		}
 		return tc, false, err
 	}
-	tc = prepared.call
+	tc = prepared.displayCall()
 	tc.hostWorkspaceRoot = prepared.scope.WorkspaceRoot
 	tc.hostScratchDir = prepared.workingDir
 	tc.hostResolvedTarget = extractPathArg(prepared.dispatchArgs)
 	ctx = WithRequestID(ctx, prepared.contract.Identity.RequestID)
+	validationCtx := ctx
 	ctx = WithActionScope(ctx, prepared.scope)
 	h.emit("execution", eventSessionID, capabilities.ExecutionObservation{Identity: prepared.contract.Identity, Stage: "authorized", Authorization: "allowed", PayloadDigest: prepared.contract.PayloadDigest, Effects: prepared.contract.Effects})
 
@@ -231,7 +236,7 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	}
 	guard, _ := ctx.Value(toolFailureGuardKey{}).(*toolFailureGuard)
 	if guard != nil {
-		if reason := guard.before(toolName, tc.Arguments); reason != "" {
+		if reason := guard.before(toolName, prepared.call.Arguments); reason != "" {
 			tc.Result, tc.IsError = reason, true
 			h.emit("tool_end", eventSessionID, tc)
 			return tc, false, nil
@@ -242,7 +247,11 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		h.emit("tool_end", eventSessionID, tc)
 		return tc, false, nil
 	}
-	toolArgs := attachTaskSession(toolName, prepared.dispatchArgs, sessionID)
+	toolArgs, err := snapshotToolArguments(prepared.dispatchArgs)
+	if err != nil {
+		return tc, false, err
+	}
+	toolArgs = attachTaskSession(toolName, toolArgs, sessionID)
 	started := time.Now()
 	policy, ok := ctx.Value(runtimeTimeoutPolicyKey{}).(RuntimeTimeoutPolicy)
 	if !ok {
@@ -253,7 +262,7 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	if err := ctx.Err(); err != nil {
 		return tc, false, err
 	}
-	intentCall := tc
+	intentCall := prepared.call
 	intentCall.Arguments = prepared.dispatchArgs
 	ctx = context.WithValue(ctx, preparedToolKey{}, preparedTool{session: sessionID, request: prepared.contract.Identity.RequestID, operation: prepared.contract.Identity.OperationID, name: prepared.contract.Tool})
 	ctx, intent, replay, intentErr := h.beginToolIntent(ctx, sessionID, intentCall, manager)
@@ -264,6 +273,19 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		tc.IsError, tc.Result = true, intentErr.Error()
 		h.emit("tool_end", eventSessionID, tc)
 		return tc, false, intentErr
+	}
+	if err := prepared.validate(validationCtx); err != nil || ctx.Err() != nil {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if intent != nil && !intent.replayed {
+			if clearErr := clearPreExecutionIntent(intent.root, intent.dir, intent.session, intent.operation); clearErr != nil {
+				err = fmt.Errorf("UNKNOWN_OUTCOME: failed to persist no-effect rejection: %w", clearErr)
+			}
+		}
+		tc.IsError, tc.Result = true, err.Error()
+		h.emit("tool_end", eventSessionID, tc)
+		return tc, false, err
 	}
 	if intent != nil && intent.replayed {
 		tc.Result = replay
@@ -290,18 +312,6 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		tc.Receipt = &rec
 		h.emit("tool_end", eventSessionID, tc)
 		return tc, false, nil
-	}
-	// Approval was obtained without locks. Revalidate after live/target locks
-	// and before the handler; the existing WAL intent remains the sole journal.
-	if err := prepared.validate(ctx); err != nil {
-		if intent != nil {
-			if clearErr := clearPreExecutionIntent(intent.root, intent.dir, intent.session, intent.operation); clearErr != nil {
-				err = fmt.Errorf("UNKNOWN_OUTCOME: failed to persist no-effect rejection: %w", clearErr)
-			}
-		}
-		tc.IsError, tc.Result = true, err.Error()
-		h.emit("tool_end", eventSessionID, tc)
-		return tc, false, err
 	}
 	ctx, evidence := capabilities.WithToolEvidenceSink(ctx)
 	hostMeta := prepared.contract.Identity
@@ -353,7 +363,17 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		}
 		cmdSnaps = captureCommandSnapshots(prepared.scope, prepared.workingDir)
 	}
-	output, execErr := newToolExecutor(manager).execute(execCtx, prepared.contract.Tool, toolArgs)
+	output, admitted, execErr := manager.ExecuteBound(execCtx, prepared.contract.Tool, toolArgs, prepared.registry)
+	if !admitted {
+		if intent != nil {
+			if clearErr := clearPreExecutionIntent(intent.root, intent.dir, intent.session, intent.operation); clearErr != nil {
+				execErr = fmt.Errorf("UNKNOWN_OUTCOME: failed to persist no-effect rejection: %w", clearErr)
+			}
+		}
+		tc.IsError, tc.Result = true, execErr.Error()
+		h.emit("tool_end", eventSessionID, tc)
+		return tc, false, execErr
+	}
 	var snapshotUnknownOutcome bool
 	var snapshotCoverageStatus string
 	var cmdUnverifiedReason string
@@ -405,13 +425,28 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	if leaseErr := checkDomainAttempt(ctx); leaseErr != nil {
 		execErr = leaseErr
 	}
+	if len(prepared.resultFields) > 0 || len(prepared.dependencies) > 0 {
+		if validateErr := prepared.validate(validationCtx); validateErr != nil {
+			execErr = fmt.Errorf("DATAFLOW_RESULT_UNAVAILABLE")
+			tc.Result = ""
+			evidence = nil
+		} else if execErr == nil {
+			tc.hostResult, execErr = prepared.resultHandle(ctx, output)
+			if execErr != nil {
+				tc.Result = ""
+			}
+		}
+	}
 	if execErr != nil {
 		tc.IsError = true
 		if !strings.Contains(tc.Result, execErr.Error()) {
 			tc.Result += "\n" + execErr.Error()
 		}
 	}
-	host := evidence.Snapshot()
+	host := capabilities.ToolEvidence{}
+	if evidence != nil {
+		host = evidence.Snapshot()
+	}
 	if hasCmdReconciledFiles {
 		host.Files = cmdReconciledFiles
 	}
@@ -460,6 +495,14 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		}
 	}
 	rec := BuildExecutionReceipt(tc, manager)
+	if prepared.contract.DependencySHA256 != "" {
+		rec.Metadata["dataflow_dependencies_sha256"] = prepared.contract.DependencySHA256
+		rec.Metadata["dataflow_dependency_provenance"] = prepared.resultProvenance()
+	}
+	if tc.hostResult != nil {
+		rec.Metadata["dataflow_result_sha256"] = tc.hostResult.digest
+		rec.Metadata["dataflow_schema_sha256"] = prepared.contract.ResultSchemaSHA256
+	}
 	if intent != nil {
 		rec.Metadata["op_key"], rec.Metadata["attempt_id"] = intent.operation, intent.attempt
 	}

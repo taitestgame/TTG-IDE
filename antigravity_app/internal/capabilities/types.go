@@ -34,13 +34,14 @@ type ToolDescriptor struct {
 // ToolDefinition mô tả định nghĩa và schema của một công cụ dành cho AI Agent
 // [ToolDefinition] Cấu trúc dữ liệu (struct) biểu diễn công cụ (Tool Call) definition (internal/capabilities/types.go).
 type ToolDefinition struct {
-	Name         string         `json:"name"`
-	Description  string         `json:"description"`
-	Category     string         `json:"category"` // Phân loại: "fs", "terminal", "search", "git", "browser", "mcp"
-	Parameters   map[string]any `json:"parameters"`
-	RequiresAuth bool           `json:"requiresAuth"` // Các tác vụ can thiệp sâu đòi hỏi xác nhận từ người dùng
-	Deferred     bool           `json:"deferred,omitempty"`
-	Effects      []EffectKind   `json:"effects,omitempty"`
+	Name         string            `json:"name"`
+	Description  string            `json:"description"`
+	Category     string            `json:"category"` // Phân loại: "fs", "terminal", "search", "git", "browser", "mcp"
+	Parameters   map[string]any    `json:"parameters"`
+	ResultFields map[string]string `json:"-"`            // Optional host-only closed object schema for read-only results.
+	RequiresAuth bool              `json:"requiresAuth"` // Các tác vụ can thiệp sâu đòi hỏi xác nhận từ người dùng
+	Deferred     bool              `json:"deferred,omitempty"`
+	Effects      []EffectKind      `json:"effects,omitempty"`
 }
 
 // ToolHandler là hàm thực thi logic cho từng công cụ
