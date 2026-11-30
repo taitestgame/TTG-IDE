@@ -13,16 +13,59 @@ import (
 // ToolEvidence is host-produced result provenance, never parsed from model/tool
 // argument JSON. It grants no permission and does not own task transitions.
 type ToolEvidence struct {
-	Process         *ProcessEvidence
-	Boundary        *ExecutionBoundaryEvidence
-	Schedule        *ScheduleEvidence
-	MemoryCandidate *MemoryCandidateEvidence
-	ExternalCall    *ExternalCallEvidence
-	TaskID          string
-	TaskState       string // "completed" | "running" | "failed" (host-verified execution state; never fabricated)
-	AttemptID       string
-	WorkspaceRoot   string
-	Files           map[string]string
+	Process               *ProcessEvidence
+	Boundary              *ExecutionBoundaryEvidence
+	Schedule              *ScheduleEvidence
+	MemoryCandidate       *MemoryCandidateEvidence
+	ExternalCall          *ExternalCallEvidence
+	AuthoritativeVerdicts []AuthoritativeVerdictEvidence
+	TaskID                string
+	TaskState             string // "completed" | "running" | "failed" (host-verified execution state; never fabricated)
+	AttemptID             string
+	WorkspaceRoot         string
+	Files                 map[string]string
+}
+
+// Authoritative host verdict kinds (domain-agnostic; produced only by host tools/oracles).
+const (
+	VerdictKindVerifiedImproved   = "VERIFIED_IMPROVED"
+	VerdictKindVerifiedRegressed  = "VERIFIED_REGRESSED"
+	VerdictKindVerifiedEquivalent = "VERIFIED_EQUIVALENT"
+	VerdictKindInconclusive       = "INCONCLUSIVE"
+	VerdictKindUnverified         = "UNVERIFIED"
+)
+
+// MetricTradeoffEvidence records host-measured latency, memory (bytes/op), and allocation
+// (allocs/op) comparisons for a candidate relative to a baseline, explicitly separating raw
+// observed differences from statistically verified improvements.
+type MetricTradeoffEvidence struct {
+	Subject               string  `json:"subject"`
+	BaselineLabel         string  `json:"baseline_label,omitempty"`
+	LatencyBaselineNs     float64 `json:"latency_baseline_ns,omitempty"`
+	LatencyCandidateNs    float64 `json:"latency_candidate_ns,omitempty"`
+	ObservedSpeedupX      float64 `json:"observed_speedup_x,omitempty"`
+	BytesPerOpBaseline    int64   `json:"bytes_per_op_baseline,omitempty"`
+	BytesPerOpCandidate   int64   `json:"bytes_per_op_candidate,omitempty"`
+	AllocsPerOpBaseline   int64   `json:"allocs_per_op_baseline,omitempty"`
+	AllocsPerOpCandidate  int64   `json:"allocs_per_op_candidate,omitempty"`
+	BaselineCV            float64 `json:"baseline_cv,omitempty"`
+	CandidateCV           float64 `json:"candidate_cv,omitempty"`
+	StatisticallyVerified bool    `json:"statistically_verified"`
+}
+
+// AuthoritativeVerdictEvidence carries a host-computed authoritative outcome that final
+// user-facing reports MUST NOT contradict. It is completely domain-agnostic so AgentRuntime
+// can enforce evidence-grounded reporting without hardcoding any tool or domain names.
+type AuthoritativeVerdictEvidence struct {
+	SubjectID           string                   `json:"subject_id,omitempty"`
+	EvidenceID          string                   `json:"evidence_id,omitempty"`
+	SourceKind          string                   `json:"source_kind,omitempty"`
+	HostVerdictKind     string                   `json:"host_verdict_kind"`
+	HostVerdictLabel    string                   `json:"host_verdict_label"`
+	ProposedStatusLabel string                   `json:"proposed_status_label,omitempty"`
+	StatusDiverges      bool                     `json:"status_diverges,omitempty"`
+	Reason              string                   `json:"reason,omitempty"`
+	Tradeoffs           []MetricTradeoffEvidence `json:"tradeoffs,omitempty"`
 }
 
 // Process lifecycle state constants (host-observed; never fabricated).
@@ -172,7 +215,18 @@ func RecordToolEvidence(ctx context.Context, e ToolEvidence) {
 		if e.ExternalCall != nil {
 			s.value.ExternalCall = cloneToolEvidence(e).ExternalCall
 		}
+		if len(e.AuthoritativeVerdicts) > 0 {
+			cloned := cloneToolEvidence(e).AuthoritativeVerdicts
+			s.value.AuthoritativeVerdicts = append(s.value.AuthoritativeVerdicts, cloned...)
+		}
 	}
+}
+
+// RecordAuthoritativeVerdict records a host-computed authoritative verdict on ctx.
+func RecordAuthoritativeVerdict(ctx context.Context, v AuthoritativeVerdictEvidence) {
+	RecordToolEvidence(ctx, ToolEvidence{
+		AuthoritativeVerdicts: []AuthoritativeVerdictEvidence{v},
+	})
 }
 
 // RecordScheduleEvidence records structured host schedule readback evidence on ctx.
@@ -209,6 +263,16 @@ func cloneToolEvidence(e ToolEvidence) ToolEvidence {
 	if e.ExternalCall != nil {
 		ec := *e.ExternalCall
 		c.ExternalCall = &ec
+	}
+	if len(e.AuthoritativeVerdicts) > 0 {
+		c.AuthoritativeVerdicts = make([]AuthoritativeVerdictEvidence, len(e.AuthoritativeVerdicts))
+		for i, av := range e.AuthoritativeVerdicts {
+			cp := av
+			if len(av.Tradeoffs) > 0 {
+				cp.Tradeoffs = append([]MetricTradeoffEvidence(nil), av.Tradeoffs...)
+			}
+			c.AuthoritativeVerdicts[i] = cp
+		}
 	}
 	c.Files = make(map[string]string, len(e.Files))
 	for p, h := range e.Files {

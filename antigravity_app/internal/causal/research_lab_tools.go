@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1380,6 +1381,24 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 			if err != nil {
 				return "", err
 			}
+			learnVerdictKind := capabilities.VerdictKindUnverified
+			switch classification {
+			case "VERIFIED_POSITIVE_FINDING":
+				learnVerdictKind = capabilities.VerdictKindVerifiedImproved
+			case "VERIFIED_NEGATIVE_FINDING":
+				learnVerdictKind = capabilities.VerdictKindVerifiedRegressed
+			case "INCONCLUSIVE_RESULT":
+				learnVerdictKind = capabilities.VerdictKindInconclusive
+			}
+			learnProposed := ""
+			learnDiverges := false
+			if negFlag && learnVerdictKind != capabilities.VerdictKindVerifiedRegressed {
+				learnProposed = "NEGATIVE_OR_REFUTED"
+				learnDiverges = true
+			} else if !negFlag && !inconcFlag && learnVerdictKind == capabilities.VerdictKindInconclusive {
+				learnProposed = "POSITIVE_OR_SUPPORTED"
+				learnDiverges = true
+			}
 			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
 				WorkspaceRoot: deps.Workspace,
 				MemoryCandidate: &capabilities.MemoryCandidateEvidence{
@@ -1387,6 +1406,18 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 					Namespace:   "verified_learning",
 					Kind:        rec.SourceKind,
 					Status:      rec.Status,
+				},
+				AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{
+					{
+						SubjectID:           rec.ID,
+						EvidenceID:          expID,
+						SourceKind:          "record_classification",
+						HostVerdictKind:     learnVerdictKind,
+						HostVerdictLabel:    classification,
+						ProposedStatusLabel: learnProposed,
+						StatusDiverges:      learnDiverges,
+						Reason:              elevationBlockedReason,
+					},
 				},
 			})
 			emitResearchEvent(deps, ctx, ResearchSessionEvent{
@@ -1690,6 +1721,19 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 				if _, _, sErr := saveHypothesisLedgerAtomic(deps.Workspace, sessionID, items); sErr != nil {
 					return "", sErr
 				}
+				hypVerdictKind := capabilities.VerdictKindUnverified
+				switch items[foundIdx].HostVerifiedStatus {
+				case HostHypSupported:
+					hypVerdictKind = capabilities.VerdictKindVerifiedImproved
+				case HostHypRefuted:
+					hypVerdictKind = capabilities.VerdictKindVerifiedRegressed
+				case HostHypInconclusive:
+					hypVerdictKind = capabilities.VerdictKindInconclusive
+				}
+				propUpper := strings.ToUpper(strings.TrimSpace(items[foundIdx].ModelProposedStatus))
+				hypDiverges := (propUpper == "SUPPORTED" && hypVerdictKind != capabilities.VerdictKindVerifiedImproved) ||
+					(propUpper == "REFUTED" && hypVerdictKind != capabilities.VerdictKindVerifiedRegressed) ||
+					(propUpper == "INCONCLUSIVE" && hypVerdictKind != capabilities.VerdictKindInconclusive && hypVerdictKind != capabilities.VerdictKindUnverified)
 				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
 					WorkspaceRoot: deps.Workspace,
 					MemoryCandidate: &capabilities.MemoryCandidateEvidence{
@@ -1697,6 +1741,18 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 						Namespace:   "research_hypotheses",
 						Kind:        "hypothesis",
 						Status:      items[foundIdx].HostVerifiedStatus,
+					},
+					AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{
+						{
+							SubjectID:           items[foundIdx].ID,
+							EvidenceID:          items[foundIdx].BoundExperimentID,
+							SourceKind:          "status_binding",
+							HostVerdictKind:     hypVerdictKind,
+							HostVerdictLabel:    items[foundIdx].HostVerifiedStatus,
+							ProposedStatusLabel: items[foundIdx].ModelProposedStatus,
+							StatusDiverges:      hypDiverges,
+							Reason:              fmt.Sprintf("modelProposedStatus=%s hostVerifiedStatus=%s", items[foundIdx].ModelProposedStatus, items[foundIdx].HostVerifiedStatus),
+						},
 					},
 				})
 				emitResearchEvent(deps, ctx, ResearchSessionEvent{
@@ -1712,6 +1768,8 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 				if strings.TrimSpace(expID) == "" && items[foundIdx].HostVerifiedStatus == HostHypUnverified &&
 					(items[foundIdx].ModelProposedStatus == "SUPPORTED" || items[foundIdx].ModelProposedStatus == "REFUTED" || items[foundIdx].ModelProposedStatus == "INCONCLUSIVE") {
 					respObj["hostVerificationNote"] = "experiment_id was omitted; hostVerifiedStatus remains UNVERIFIED until update binds an authentic persisted experiment_id."
+				} else if hypDiverges {
+					respObj["hostVerificationNote"] = fmt.Sprintf("modelProposedStatus=%s diverges from authoritative hostVerifiedStatus=%s; report both separately and treat hostVerifiedStatus as authoritative.", items[foundIdx].ModelProposedStatus, items[foundIdx].HostVerifiedStatus)
 				}
 				b, _ := json.Marshal(respObj)
 				return string(b), nil
@@ -1844,14 +1902,90 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 				OracleDigest: exp.OracleDigest,
 				Winner:       exp.Decision.Winner,
 			})
-			// Record host-verified readback evidence of the sealed experiment.json on disk.
-			expFilePath := expMgr.ExperimentStatePath(exp.ID)
-			if ver, vErr := capabilities.FileVersion(expFilePath); vErr == nil && ver != "" && ver != "MISSING" {
-				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-					WorkspaceRoot: deps.Workspace,
-					Files:         map[string]string{expFilePath: ver},
+			// Build host-measured multi-dimensional trade-off evidence (latency, bytes/op, allocs/op)
+			// strictly from persisted trial benchmark samples without altering the statistical oracle.
+			outcomeStr := string(exp.Decision.Outcome)
+			expVerdictKind := capabilities.VerdictKindInconclusive
+			switch strings.ToUpper(strings.TrimSpace(outcomeStr)) {
+			case "BETTER":
+				expVerdictKind = capabilities.VerdictKindVerifiedImproved
+			case "WORSE":
+				expVerdictKind = capabilities.VerdictKindVerifiedRegressed
+			case "EQUIVALENT":
+				expVerdictKind = capabilities.VerdictKindVerifiedEquivalent
+			case "NO_DECISION":
+				expVerdictKind = capabilities.VerdictKindInconclusive
+			}
+			armDecByName := make(map[string]experiments.ArmDecision, len(exp.Decision.Arms))
+			for _, ad := range exp.Decision.Arms {
+				armDecByName[ad.Arm] = ad
+			}
+			medianInt64 := func(vals []int64) int64 {
+				if len(vals) == 0 {
+					return 0
+				}
+				cp := append([]int64(nil), vals...)
+				sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+				return cp[len(cp)/2]
+			}
+			armBytes := map[string][]int64{}
+			armAllocs := map[string][]int64{}
+			for _, tr := range exp.Trials {
+				for _, bm := range tr.Benchmarks {
+					armBytes[tr.Arm] = append(armBytes[tr.Arm], int64(bm.BytesPerOp))
+					armAllocs[tr.Arm] = append(armAllocs[tr.Arm], int64(bm.AllocsPerOp))
+				}
+			}
+			baseDec := armDecByName["baseline"]
+			baseBytesMed := medianInt64(armBytes["baseline"])
+			baseAllocsMed := medianInt64(armAllocs["baseline"])
+			var tradeoffs []capabilities.MetricTradeoffEvidence
+			for _, ad := range exp.Decision.Arms {
+				if ad.Arm == "baseline" {
+					continue
+				}
+				speedup := 0.0
+				if baseDec.Median > 0 && ad.Median > 0 {
+					speedup = baseDec.Median / ad.Median
+				}
+				tradeoffs = append(tradeoffs, capabilities.MetricTradeoffEvidence{
+					Subject:               ad.Arm,
+					BaselineLabel:         "baseline",
+					LatencyBaselineNs:     baseDec.Median,
+					LatencyCandidateNs:    ad.Median,
+					ObservedSpeedupX:      speedup,
+					BytesPerOpBaseline:    baseBytesMed,
+					BytesPerOpCandidate:   medianInt64(armBytes[ad.Arm]),
+					AllocsPerOpBaseline:   baseAllocsMed,
+					AllocsPerOpCandidate:  medianInt64(armAllocs[ad.Arm]),
+					BaselineCV:            baseDec.CoefficientVariation,
+					CandidateCV:           ad.CoefficientVariation,
+					StatisticallyVerified: strings.EqualFold(strings.TrimSpace(string(ad.Comparison)), "BETTER"),
 				})
 			}
+
+			// Record host-verified readback evidence of the sealed experiment.json on disk
+			// along with the authoritative oracle verdict and metric trade-offs.
+			expFilePath := expMgr.ExperimentStatePath(exp.ID)
+			evFiles := map[string]string{}
+			if ver, vErr := capabilities.FileVersion(expFilePath); vErr == nil && ver != "" && ver != "MISSING" {
+				evFiles[expFilePath] = ver
+			}
+			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+				WorkspaceRoot: deps.Workspace,
+				Files:         evFiles,
+				AuthoritativeVerdicts: []capabilities.AuthoritativeVerdictEvidence{
+					{
+						SubjectID:        exp.ID,
+						EvidenceID:       exp.ID,
+						SourceKind:       "oracle_decision",
+						HostVerdictKind:  expVerdictKind,
+						HostVerdictLabel: outcomeStr,
+						Reason:           exp.Decision.StatisticalLimitations,
+						Tradeoffs:        tradeoffs,
+					},
+				},
+			})
 			b, _ := json.Marshal(map[string]any{
 				"experimentId":           exp.ID,
 				"hypothesisId":           hypID,

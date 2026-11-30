@@ -86,19 +86,19 @@ const (
 // Plan đại diện cho kế hoạch thực thi tổng thể do Planner lập ra
 // [Plan] Cấu trúc dữ liệu (struct) biểu diễn kế hoạch thực thi (Plan) (internal/agent/types.go).
 type Plan struct {
-	ID                        string     `json:"id"`
-	Goal                      string     `json:"goal"`
-	Summary                   string     `json:"summary,omitempty"`
-	Assumptions               []string   `json:"assumptions,omitempty"`
-	AcceptanceCriteria        []string   `json:"acceptanceCriteria,omitempty"`
-	Steps                     []PlanStep `json:"steps"`
-	CurrentStep               int        `json:"currentStep"`
-	ApprovalStatus            string     `json:"approvalStatus,omitempty"`
-	ApprovedAt                time.Time  `json:"approvedAt,omitempty"`
-	CheckpointID              string     `json:"checkpointId,omitempty"`
-	Answer                    string     `json:"answer,omitempty"`
-	Thinking                  string     `json:"thinking,omitempty"`
-	ToolCalls                 []ToolCall `json:"toolCalls,omitempty"`
+	ID                        string              `json:"id"`
+	Goal                      string              `json:"goal"`
+	Summary                   string              `json:"summary,omitempty"`
+	Assumptions               []string            `json:"assumptions,omitempty"`
+	AcceptanceCriteria        []string            `json:"acceptanceCriteria,omitempty"`
+	Steps                     []PlanStep          `json:"steps"`
+	CurrentStep               int                 `json:"currentStep"`
+	ApprovalStatus            string              `json:"approvalStatus,omitempty"`
+	ApprovedAt                time.Time           `json:"approvedAt,omitempty"`
+	CheckpointID              string              `json:"checkpointId,omitempty"`
+	Answer                    string              `json:"answer,omitempty"`
+	Thinking                  string              `json:"thinking,omitempty"`
+	ToolCalls                 []ToolCall          `json:"toolCalls,omitempty"`
 	TaskStatus                string              `json:"taskStatus,omitempty"`
 	TaskCompleted             bool                `json:"taskCompleted"`
 	ExecutionEvidenceVerified bool                `json:"executionEvidenceVerified,omitempty"`
@@ -149,27 +149,28 @@ const (
 // ExecutionReceipt là biên nhận thực thi có cấu trúc do ResearchHarness20 / Capability Executor cấp sau khi chạy Tool.
 // Completion Verifier sử dụng ExecutionReceipt để đối chiếu kết quả thực tế với CompletionContract, không dò từ khóa cảm tính.
 type ExecutionReceipt struct {
-	Outcome         capabilities.EffectOutcome           `json:"outcome,omitempty"`
-	Operation       *capabilities.OperationExecutionMeta `json:"operation,omitempty"`
-	Evidence        []capabilities.EvidenceRecord        `json:"evidence,omitempty"`
-	CallID          string                               `json:"callId"`
-	ToolID          string                               `json:"toolId"`
-	CanonicalID     string                               `json:"canonicalId"`
-	Effects         []EffectKind                         `json:"effects"`
-	Arguments       map[string]any                       `json:"arguments,omitempty"`
-	Success         bool                                 `json:"success"`
-	Verified        bool                                 `json:"verified"`
-	TargetObject    string                               `json:"targetObject,omitempty"`
-	WorkspaceRoot   string                               `json:"workspaceRoot,omitempty"`
-	CanonicalTarget string                               `json:"canonicalTarget,omitempty"`
-	ArtifactDomain  string                               `json:"artifactDomain,omitempty"`
-	SessionID       string                               `json:"sessionId,omitempty"`
-	RootTaskID      string                               `json:"rootTaskId,omitempty"`
-	ChildTaskID     string                               `json:"childTaskId,omitempty"`
-	OperationID     string                               `json:"operationId,omitempty"`
-	PostimageSHA256 string                               `json:"postimageSha256,omitempty"`
-	Metadata        map[string]string                    `json:"metadata,omitempty"`
-	Error           string                               `json:"error,omitempty"`
+	Outcome               capabilities.EffectOutcome                  `json:"outcome,omitempty"`
+	Operation             *capabilities.OperationExecutionMeta        `json:"operation,omitempty"`
+	Evidence              []capabilities.EvidenceRecord               `json:"evidence,omitempty"`
+	CallID                string                                      `json:"callId"`
+	ToolID                string                                      `json:"toolId"`
+	CanonicalID           string                                      `json:"canonicalId"`
+	Effects               []EffectKind                                `json:"effects"`
+	Arguments             map[string]any                              `json:"arguments,omitempty"`
+	Success               bool                                        `json:"success"`
+	Verified              bool                                        `json:"verified"`
+	TargetObject          string                                      `json:"targetObject,omitempty"`
+	WorkspaceRoot         string                                      `json:"workspaceRoot,omitempty"`
+	CanonicalTarget       string                                      `json:"canonicalTarget,omitempty"`
+	ArtifactDomain        string                                      `json:"artifactDomain,omitempty"`
+	SessionID             string                                      `json:"sessionId,omitempty"`
+	RootTaskID            string                                      `json:"rootTaskId,omitempty"`
+	ChildTaskID           string                                      `json:"childTaskId,omitempty"`
+	OperationID           string                                      `json:"operationId,omitempty"`
+	PostimageSHA256       string                                      `json:"postimageSha256,omitempty"`
+	AuthoritativeVerdicts []capabilities.AuthoritativeVerdictEvidence `json:"authoritativeVerdicts,omitempty"`
+	Metadata              map[string]string                           `json:"metadata,omitempty"`
+	Error                 string                                      `json:"error,omitempty"`
 }
 
 // ToolCall đại diện cho một yêu cầu kích hoạt công cụ của AI Agent
@@ -184,16 +185,16 @@ type ToolCall struct {
 	hostWorkspaceRoot  string
 	hostScratchDir     string
 	hostResolvedTarget string
-	ID                 string                     `json:"id"`
-	Name               string                     `json:"name"`
-	ToolAction         string                     `json:"toolAction,omitempty"`
-	ToolSummary        string                     `json:"toolSummary,omitempty"`
-	Arguments          map[string]any             `json:"arguments"`
-	ExtraContent       any                        `json:"extra_content,omitempty"`
-	Result             string                     `json:"result,omitempty"`
-	IsError            bool                       `json:"isError,omitempty"`
-	DurationMs         int                        `json:"durationMs,omitempty"`
-	Receipt            *ExecutionReceipt          `json:"receipt,omitempty"`
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	ToolAction         string            `json:"toolAction,omitempty"`
+	ToolSummary        string            `json:"toolSummary,omitempty"`
+	Arguments          map[string]any    `json:"arguments"`
+	ExtraContent       any               `json:"extra_content,omitempty"`
+	Result             string            `json:"result,omitempty"`
+	IsError            bool              `json:"isError,omitempty"`
+	DurationMs         int               `json:"durationMs,omitempty"`
+	Receipt            *ExecutionReceipt `json:"receipt,omitempty"`
 }
 
 // Checkpoint đại diện cho một điểm sao lưu mã nguồn an toàn trước khi chỉnh sửa
@@ -309,21 +310,21 @@ func DefaultOutputTokenLimit(baseURL string) int {
 // AgentRuntimeConfig contains model, safety, context and session runtime settings.
 // [AgentRuntimeConfig] Cấu trúc dữ liệu (struct) biểu diễn Agent tự hành bộ thực thi AgentRuntime cấu hình hệ thống (internal/agent/types.go).
 type AgentRuntimeConfig struct {
-	LocalOnly            bool                 `json:"localOnly,omitempty"`
-	AllowedRedirectHosts []string             `json:"allowedRedirectHosts,omitempty"`
-	QuotaGroup           string               `json:"quotaGroup,omitempty"`
-	QuotaScopeMode       string               `json:"quotaScopeMode,omitempty"`
-	Timeouts             RuntimeTimeoutPolicy `json:"timeouts,omitempty"`
-	Model               string               `json:"model"`
-	ModelConfigID       string               `json:"modelConfigId,omitempty"`
-	ProviderID          string               `json:"providerId,omitempty"`
-	ProviderName        string               `json:"providerName,omitempty"`
-	ImageInputMode      string               `json:"imageInputMode,omitempty"`
-	MaxTurns            int                  `json:"maxTurns"`
-	MaxRepairs          int                  `json:"maxRepairs"`
-	SafetyMode          string               `json:"safetyMode"` // "strict", "balanced", "yolo"
-	TokenLimit          int                  `json:"tokenLimit"`
-	CompactionThreshold float64              `json:"compactionThreshold"`
+	LocalOnly                bool                 `json:"localOnly,omitempty"`
+	AllowedRedirectHosts     []string             `json:"allowedRedirectHosts,omitempty"`
+	QuotaGroup               string               `json:"quotaGroup,omitempty"`
+	QuotaScopeMode           string               `json:"quotaScopeMode,omitempty"`
+	Timeouts                 RuntimeTimeoutPolicy `json:"timeouts,omitempty"`
+	Model                    string               `json:"model"`
+	ModelConfigID            string               `json:"modelConfigId,omitempty"`
+	ProviderID               string               `json:"providerId,omitempty"`
+	ProviderName             string               `json:"providerName,omitempty"`
+	ImageInputMode           string               `json:"imageInputMode,omitempty"`
+	MaxTurns                 int                  `json:"maxTurns"`
+	MaxRepairs               int                  `json:"maxRepairs"`
+	SafetyMode               string               `json:"safetyMode"` // "strict", "balanced", "yolo"
+	TokenLimit               int                  `json:"tokenLimit"`
+	CompactionThreshold      float64              `json:"compactionThreshold"`
 	MaxOutputTokens          int                  `json:"maxOutputTokens"`
 	AdaptiveMaxOutputCeiling int                  `json:"adaptiveMaxOutputCeiling,omitempty"`
 	ReasoningEffort          string               `json:"reasoningEffort,omitempty"`
@@ -347,10 +348,10 @@ type AgentRuntimeConfig struct {
 	// ERTBCanaryEnabled controls Phase 2 Canary execution of ERTB-Ultra Unified via hanesstool Legacy Adapter (default false).
 	ERTBCanaryEnabled bool `json:"ertbCanaryEnabled,omitempty"`
 	// Native transport keeps ERTB execution/authorization while removing model-authored text framing.
-	ERTBToolTransport         string `json:"ertbToolTransport,omitempty"`
-	AssistantPromptProfile    string `json:"assistantPromptProfile,omitempty"`
-	ImageBackendConfigured    bool   `json:"imageBackendConfigured,omitempty"`
-	SchedulerConfigured       bool   `json:"schedulerConfigured,omitempty"`
+	ERTBToolTransport      string `json:"ertbToolTransport,omitempty"`
+	AssistantPromptProfile string `json:"assistantPromptProfile,omitempty"`
+	ImageBackendConfigured bool   `json:"imageBackendConfigured,omitempty"`
+	SchedulerConfigured    bool   `json:"schedulerConfigured,omitempty"`
 }
 
 // DefaultAgentRuntimeConfig returns the default AI bridge configuration.

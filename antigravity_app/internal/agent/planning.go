@@ -2880,28 +2880,40 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 	if wsRoot != "" {
 		wsCanonField = capabilities.CanonicalFileTarget(wsRoot)
 	}
+	var authVerdicts []capabilities.AuthoritativeVerdictEvidence
+	if call.hostEvidence != nil && len(call.hostEvidence.AuthoritativeVerdicts) > 0 {
+		authVerdicts = make([]capabilities.AuthoritativeVerdictEvidence, len(call.hostEvidence.AuthoritativeVerdicts))
+		for i, av := range call.hostEvidence.AuthoritativeVerdicts {
+			cp := av
+			if len(av.Tradeoffs) > 0 {
+				cp.Tradeoffs = append([]capabilities.MetricTradeoffEvidence(nil), av.Tradeoffs...)
+			}
+			authVerdicts[i] = cp
+		}
+	}
 	return ExecutionReceipt{
-		Outcome:         outcome,
-		Operation:       receiptOperationIdentity(call),
-		CallID:          call.ID,
-		ToolID:          call.Name,
-		CanonicalID:     canonical,
-		Effects:         effects,
-		Arguments:       call.Arguments,
-		Success:         success,
-		Verified:        verified,
-		TargetObject:    targetObj,
-		WorkspaceRoot:   wsCanonField,
-		CanonicalTarget: canonicalTarget,
-		ArtifactDomain:  artifactDomain,
-		SessionID:       sessionID,
-		RootTaskID:      rootTaskID,
-		ChildTaskID:     childTaskID,
-		OperationID:     operationID,
-		PostimageSHA256: postimageSHA256,
-		Metadata:        meta,
-		Error:           errStr,
-		Evidence:        assurance,
+		Outcome:               outcome,
+		Operation:             receiptOperationIdentity(call),
+		CallID:                call.ID,
+		ToolID:                call.Name,
+		CanonicalID:           canonical,
+		Effects:               effects,
+		Arguments:             call.Arguments,
+		Success:               success,
+		Verified:              verified,
+		TargetObject:          targetObj,
+		WorkspaceRoot:         wsCanonField,
+		CanonicalTarget:       canonicalTarget,
+		ArtifactDomain:        artifactDomain,
+		SessionID:             sessionID,
+		RootTaskID:            rootTaskID,
+		ChildTaskID:           childTaskID,
+		OperationID:           operationID,
+		PostimageSHA256:       postimageSHA256,
+		AuthoritativeVerdicts: authVerdicts,
+		Metadata:              meta,
+		Error:                 errStr,
+		Evidence:              assurance,
 	}
 }
 
@@ -3425,6 +3437,14 @@ func verifyCompletionContract(contract CompletionContract, scope ActionScope, re
 			"REJECTED_LEAKED_TOOL_DIRECTIVE_IN_ANSWER (ProtocolValid=false, ExecutionAuthorized=true, CompletionVerified=false, leaked_token=%q, scope=%s)",
 			leakedToken, scope.Source,
 		)
+	}
+	if strings.TrimSpace(finalAnswer) != "" {
+		if grounding := ValidateFinalReportAgainstAuthoritativeEvidence(finalAnswer, receipts); !grounding.OK {
+			return false, fmt.Sprintf(
+				"REJECTED_AUTHORITATIVE_EVIDENCE_CONTRADICTION (ProtocolValid=true, ExecutionAuthorized=true, CompletionVerified=false, violations=%s, scope=%s)",
+				strings.Join(grounding.Violations, "; "), scope.Source,
+			)
+		}
 	}
 	var haltedTool string
 	var blockedDownstream []string
