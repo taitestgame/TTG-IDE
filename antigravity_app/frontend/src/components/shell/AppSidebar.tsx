@@ -9,14 +9,16 @@ import React, { memo, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ChevronDown,
+  Code2,
+  Layers,
+  Sparkles,
+  Terminal,
   ChevronRight,
   Clock3,
-  Code2,
   Eye,
   EyeOff,
   FolderOpen,
   History,
-  Layers,
   Maximize2,
   MessageSquare,
   Monitor,
@@ -29,9 +31,7 @@ import {
   Plus,
   Search,
   Settings,
-  Sparkles,
   Sun,
-  Terminal,
   Trash2,
 } from 'lucide-react';
 import { AppMode } from '../../types';

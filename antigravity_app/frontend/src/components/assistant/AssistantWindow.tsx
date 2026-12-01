@@ -711,12 +711,12 @@ export default function AssistantWindow({
           >
             {!snapshot.messages.length && (
               <div className="ttg-conv-empty" data-testid="assistant-empty-state">
-                <div className="ttg-conv-empty-mark">
+                <div className="ttg-mode-emblem">
                   <Sparkles size={18} strokeWidth={1.75} />
                 </div>
-                <h1 style={{ fontSize: 22 }}>Tôi có thể giúp gì cho anh hôm nay?</h1>
+                <h1>Trợ lý của bạn</h1>
                 <p style={{ fontSize: 13 }}>
-                  Đính kèm tài liệu, chạy tác vụ tự động hoặc điều phối dự án trực tiếp ngay từ khung nhập bên dưới.
+                  Hỏi về tài liệu, điều phối dự án hoặc chuẩn bị một tác vụ định kỳ.
                 </p>
                 <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: 6, marginTop: 6 }}>
                   {[
@@ -751,19 +751,22 @@ export default function AssistantWindow({
               const meta = metadata(message);
               return (
                 <article
-                  className={`asst-message ${message.sender === 'user' ? 'asst-user' : ''}`}
+                  className={`asst-message${message.sender === 'user' ? ' asst-user' : ''}${message.sender === 'error' ? ' asst-message-error' : ''}`}
                   key={message.id}
                 >
                   <small>
                     {message.sender === 'user' ? 'Anh' : message.sender === 'error' ? 'Lỗi' : 'Trợ lý'}
                   </small>
-                  <MarkdownMessage
-                    content={message.content}
-                    allowRemoteImages
-                    onOpenFile={openArtifact}
-                    sender={message.sender === 'user' ? 'user' : 'agent'}
-                    preserveContent
-                  />
+                  {message.sender === 'error' && /Lỗi gọi Model AI|upstream_failed|HTTP [45]\d\d/i.test(message.content) ? (
+                    <div className="ttg-assistant-error">
+                      <strong>Mô hình chưa trả lời được</strong>
+                      <p>Nhà cung cấp trả về lỗi. Bạn có thể thử lại hoặc chọn mô hình khác.</p>
+                      <details><summary>Chi tiết kỹ thuật</summary><pre>{message.content}</pre></details>
+                    </div>
+                  ) : (
+                    <MarkdownMessage content={message.content} allowRemoteImages onOpenFile={openArtifact}
+                      sender={message.sender === 'user' ? 'user' : 'agent'} preserveContent />
+                  )}
                   {meta.images?.length > 0 && (
                     <div className="asst-images">
                       {meta.images.map((src: string, i: number) => (

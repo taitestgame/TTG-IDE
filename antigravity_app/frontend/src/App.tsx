@@ -32,7 +32,8 @@ import { FolderOpen } from 'lucide-react';
 
 import { PermissionMode } from './components/common/PermissionSelector';
 import { PendingQuestionData, extractOptionsFromText, extractQuestionPrompt } from './components/agent/QuestionCard';
-import { NotificationCenter, type NotificationEntry } from './components/common/NotificationCenter';
+import { NotificationCenter } from './components/common/NotificationCenter';
+import { addNotification, type NotificationEntry } from './services/notifications';
 import { ConfirmUndoModal } from './components/common/ConfirmUndoModal';
 import { ArenaModelItem } from './components/agent/MultiModelArenaCard';
 
@@ -319,16 +320,17 @@ export const App: React.FC = () => {
     setMode('settings');
   };
 
-  const notify = useCallback((message: string, title = 'Ứng dụng', kind: NotificationEntry['kind'] = 'info') => {
-    const entry: NotificationEntry = { id: ++notificationId.current, title, message, kind, time: new Date(), unread: true };
-    setNotifications(previous => [entry, ...previous].slice(0, 100));
+  const notify = useCallback((message: string, title = 'Ứng dụng', rotation?: NotificationEntry['rotation']) => {
+    const entry: NotificationEntry = { id: ++notificationId.current, title, message, rotation, time: new Date(), unread: true };
+    setNotifications(previous => addNotification(previous, entry));
   }, []);
 
   const markNotificationsRead = () => {
     setNotifications(previous => previous.map(entry => entry.unread ? { ...entry, unread: false } : entry));
   };
 
-  const notificationsControl = <NotificationCenter entries={notifications} onMarkRead={markNotificationsRead} />;
+  const notificationsControl = <NotificationCenter entries={notifications} onMarkRead={markNotificationsRead}
+    onDismiss={id => setNotifications(previous => previous.filter(entry => entry.id !== id))} />;
 
   // Khởi tạo và lắng nghe cập nhật chủ đề màu sắc giao diện tức thì (Đảm bảo lưu vĩnh viễn qua SQLite)
   useEffect(() => {
@@ -632,8 +634,7 @@ export const App: React.FC = () => {
         }
         const targetModel = p.toModel || nextId;
         if (targetModel) {
-          const fromModel = p.fromModel ? `Từ ${p.fromModel} sang` : 'Đã chuyển sang';
-          notify(`${fromModel} ${targetModel} để tiếp tục yêu cầu.`, 'Đã đổi mô hình AI', 'model');
+          notify('', 'Đã đổi mô hình', { session: evt.sessionId, from: p.fromModel || '', to: targetModel, count: 1 });
         }
         return;
       }

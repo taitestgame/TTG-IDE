@@ -23,7 +23,7 @@ export const ConversationEmptyState: React.FC<ConversationEmptyStateProps> = ({
 }) => {
   return (
     <div className="ttg-conv-empty" data-testid="conversation-empty-hero">
-      <div className="ttg-conv-empty-mark">
+      <div className="ttg-mode-emblem">
         <Terminal size={20} />
       </div>
       <h1>{headline}</h1>

@@ -87,10 +87,10 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
         }}
         style={{
           display: 'inline-flex', alignItems: 'center', gap: '4px', height: '24px', boxSizing: 'border-box', padding: '0 8px',
-          background: 'var(--ag-bg-surface, #18181b)', border: '1px solid var(--ag-border, #2e2e34)', borderRadius: '5px',
-          color: '#d4d4d8', fontSize: '11px', fontWeight: 500, cursor: 'pointer', transition: 'all 0.12s ease', maxWidth: '100%', minWidth: 0,
+          color: 'var(--ttg-text-primary)', fontSize: '11px', fontWeight: 500, cursor: 'pointer', maxWidth: '100%', minWidth: 0,
         }}
-        className="hover:bg-white/5"
+        className="ttg-model-trigger"
+        aria-expanded={isOpen}
         title={formatCleanModelName(currentModel.name)}
       >
         <span style={{ maxWidth: compact ? '110px' : '150px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1, minWidth: 0, textAlign: 'left' }}>
@@ -105,10 +105,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
           direction={direction}
           width={264}
           onClose={() => setIsOpen(false)}
-          style={{
-            background: 'var(--ag-bg-surface, #18181b)', border: '1px solid var(--ag-border, #2e2e34)', borderRadius: '7px',
-            boxShadow: '0 12px 28px rgba(0, 0, 0, 0.6)', padding: '5px', zIndex: 9999, display: 'flex', flexDirection: 'column', gap: '2px',
-          }}
+          className="ttg-glass-menu ttg-model-menu"
         >
           <div style={{ padding: '4px 8px 5px', fontSize: '10px', fontWeight: 600, color: '#71717a', textTransform: 'uppercase', letterSpacing: '0.05em', borderBottom: '1px solid var(--ag-border, #27272a)', marginBottom: '2px' }}>
             Mô hình AI
@@ -129,25 +126,25 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                     const isSelected = m.id === selectedModelId || m.model === selectedModelId;
                     const isFree = m.baseUrl?.includes('5050') || m.apiKey === 'free' || m.apiKey === 'dummy' || m.id.includes('free');
                     return (
-                      <div
+                      <button type="button"
                         key={m.id}
                         onClick={() => {
                           try { localStorage.setItem('ttgide_selected_model', m.id); } catch (_) {}
                           onSelectModel(m.id);
                           setIsOpen(false);
                         }}
-                        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '5px 8px', borderRadius: '5px', cursor: 'pointer', background: isSelected ? 'rgba(255, 255, 255, 0.08)' : 'transparent', color: '#f4f4f5', fontSize: '11.5px' }}
-                        className="hover:bg-white/5"
+                        className="ttg-model-option"
+                        aria-pressed={isSelected}
                       >
-                        <div style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                        <span style={{ display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                          <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
                             <span style={{ fontWeight: isSelected ? 600 : 400, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{formatCleanModelName(m.name)}</span>
                             {isFree && <span style={{ fontSize: '9px', background: 'rgba(255, 255, 255, 0.06)', color: '#a1a1aa', padding: '0 5px', borderRadius: '4px', fontWeight: 500 }}>Free</span>}
-                          </div>
-                          <span style={{ fontSize: '10px', color: '#71717a', fontFamily: 'monospace' }}>{m.model}</span>
-                        </div>
-                        {isSelected && <Check size={12} color="var(--ag-blue, #38bdf8)" />}
-                      </div>
+                          </span>
+                          <span style={{ fontSize: '10px', color: 'var(--ttg-text-secondary)', fontFamily: 'monospace' }}>{m.model}</span>
+                        </span>
+                        {isSelected && <Check size={12} />}
+                      </button>
                     );
                   })}
                 </div>

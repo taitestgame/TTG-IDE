@@ -599,8 +599,8 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
         width: `${width}px`,
         minWidth: '280px',
         height: '100%',
-        background: 'var(--ag-bg-base, #18181b)',
-        borderLeft: '1px solid var(--ag-border, #27272a)',
+        background: 'var(--ttg-glass-panel)',
+        borderLeft: '1px solid var(--ttg-glass-edge)',
         display: 'flex',
         flexDirection: 'column',
         fontSize: '12px',
@@ -1080,7 +1080,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
             onDragLeave={handleChatDragLeave}
             onDrop={handleChatDrop}
             className="chat-drop-zone"
-            style={{ padding: '0 12px 12px 12px', background: 'var(--ag-bg-base, #18181b)' }}
+            style={{ padding: '0 12px 12px 12px' }}
           >
             {/* Hộp thoại câu hỏi từ AI (ask_question hoặc trích xuất từ tin nhắn cuối) */}
             {(() => {
@@ -1124,10 +1124,8 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               onDragOver={handleChatDragOver}
               onDragLeave={handleChatDragLeave}
               onDrop={handleChatDrop}
+              className={`ttg-ide-chat-composer${isDraggingOverChat ? ' is-dragging' : ''}`}
               style={{
-                background: 'var(--ag-bg-surface, #1e1e24)',
-                border: isDraggingOverChat ? '1px solid var(--ag-blue, #38bdf8)' : '1px solid var(--ag-border, #2e2e36)',
-                borderRadius: '10px',
                 padding: '8px 12px',
                 display: 'flex',
                 flexDirection: 'column',
@@ -1636,8 +1634,8 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                           width: '28px',
                           height: '28px',
                           borderRadius: '50%',
-                          background: hasContent ? '#ffffff' : '#27272a',
-                          color: hasContent ? '#09090b' : '#52525b',
+                          background: hasContent ? 'var(--ttg-glass-accent)' : 'var(--ttg-glass-hover)',
+                          color: hasContent ? 'var(--ttg-glass-accent-ink)' : 'var(--ttg-text-muted)',
                           border: 'none',
                           display: 'flex',
                           alignItems: 'center',

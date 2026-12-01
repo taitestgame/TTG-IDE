@@ -2,37 +2,56 @@
   position: relative;
   display: inline-flex;
   flex: none;
+  --wails-draggable: no-drag;
 }
 
 .ttg-notifications-toggle {
   position: relative;
 }
 
+.ttg-notifications-toggle:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
 .ttg-notifications-badge {
   position: absolute;
   top: -3px;
-  right: -5px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 3px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
   display: grid;
   place-items: center;
-  border-radius: 999px;
+  border-radius: 10px;
   background: var(--ttg-p-red-600);
-  color: #fff;
-  box-shadow: 0 0 0 2px var(--ttg-bg-base);
-  font-size: 10px;
+  color: white;
+  box-shadow: 0 0 0 2px var(--ttg-glass-frame);
+  font-size: 9px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
+.ttg-notifications-flyout {
+  padding: 4px 7px 12px;
+  scrollbar-width: thin;
+}
+
 .ttg-notifications-panel {
-  border: 1px solid var(--ttg-border-default);
-  border-radius: 12px;
-  background: var(--ttg-bg-elevated);
+  display: grid;
+  gap: 8px;
   color: var(--ttg-text-primary);
-  box-shadow: var(--ttg-shadow-lg);
   font-size: 13px;
+  outline: none;
+}
+
+.ttg-notifications-heading,
+.ttg-notifications-empty,
+.ttg-notifications-list li {
+  border: 1px solid var(--ttg-glass-edge);
+  background: var(--ttg-glass-sheen), var(--ttg-glass-float);
+  backdrop-filter: blur(22px) saturate(145%);
+  box-shadow: var(--ttg-glass-depth);
 }
 
 .ttg-notifications-heading {
@@ -40,34 +59,58 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 47px;
-  padding: 0 14px;
-  border-bottom: 1px solid var(--ttg-border-subtle);
+  min-height: 56px;
+  padding: 9px 10px 9px 15px;
+  border-radius: 18px;
 }
 
 .ttg-notifications-heading h2 {
   margin: 0;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 650;
 }
 
-.ttg-notifications-read {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px;
-  border-radius: 5px;
-  color: var(--ttg-accent);
+.ttg-notifications-heading p {
+  margin: 1px 0 0;
+  color: var(--ttg-text-secondary);
   font-size: 11px;
 }
 
-.ttg-notifications-read:hover:not(:disabled) {
-  background: var(--ttg-bg-hover);
+.ttg-notifications-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
-.ttg-notifications-read:disabled {
-  color: var(--ttg-text-muted);
-  cursor: default;
+.ttg-notifications-read,
+.ttg-icon-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--ttg-text-secondary);
+}
+
+.ttg-notifications-read {
+  gap: 5px;
+  padding: 6px 9px;
+  border-radius: 9px;
+  color: var(--ttg-glass-accent);
+  font-size: 11px;
+}
+
+.ttg-icon-action {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  flex: none;
+}
+
+.ttg-notifications-read:hover,
+.ttg-icon-action:hover {
+  background: var(--ttg-glass-hover);
+  color: var(--ttg-text-primary);
 }
 
 .ttg-notifications-empty {
@@ -76,31 +119,33 @@
   align-items: center;
   gap: 8px;
   margin: 0;
-  padding: 26px 14px;
+  padding: 18px 14px;
+  border-radius: 16px;
   color: var(--ttg-text-secondary);
 }
 
 .ttg-notifications-list {
+  display: grid;
+  gap: 6px;
   list-style: none;
   padding: 0;
   margin: 0;
-  max-height: 360px;
+  max-height: min(380px, 54vh);
   overflow-y: auto;
+  scrollbar-width: thin;
   overscroll-behavior: contain;
 }
 
 .ttg-notifications-list li {
   display: flex;
-  gap: 10px;
-  padding: 12px 14px;
-}
-
-.ttg-notifications-list li + li {
-  border-top: 1px solid var(--ttg-border-subtle);
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 8px 10px 10px;
+  border-radius: 16px;
 }
 
 .ttg-notifications-list .is-unread {
-  background: color-mix(in srgb, var(--ttg-accent) 7%, transparent);
+  border-color: var(--ttg-glass-active-edge);
 }
 
 .ttg-notifications-entry-icon {
@@ -108,9 +153,9 @@
   place-items: center;
   flex: 0 0 28px;
   height: 28px;
-  border-radius: 7px;
-  color: var(--ttg-accent);
-  background: color-mix(in srgb, var(--ttg-accent) 12%, transparent);
+  border-radius: 10px;
+  color: var(--ttg-glass-accent);
+  background: var(--ttg-glass-active);
 }
 
 .ttg-notifications-copy {
@@ -122,24 +167,44 @@
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .ttg-notifications-entry-heading strong {
-  font-weight: 600;
+  font-weight: 620;
+  font-size: 12px;
 }
 
 .ttg-notifications-entry-heading time {
   flex: none;
-  color: var(--ttg-text-muted);
-  font-size: 11px;
+  color: var(--ttg-text-secondary);
+  font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
 
 .ttg-notifications-copy p {
-  margin: 3px 0 0;
+  margin: 4px 0 0;
   color: var(--ttg-text-secondary);
   overflow-wrap: anywhere;
   white-space: pre-line;
   line-height: 1.45;
+}
+
+.ttg-notifications-route {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.ttg-notifications-route span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ttg-notifications-route span[aria-label] {
+  flex: none;
+  color: var(--ttg-glass-accent);
 }

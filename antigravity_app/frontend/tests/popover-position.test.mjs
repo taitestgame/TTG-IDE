@@ -19,4 +19,7 @@ assert.equal(small.width, 204);
 assert.equal(small.left, 8);
 assert.equal(small.bottom, 108);
 assert.equal(small.maxHeight, 184);
+const notification = place({top: 24, bottom: 56, left: 640, right: 672}, 900, 600, 342, 'down', 'end');
+assert.equal(notification.left, 330);
+assert.equal(notification.top, 64);
 console.log('Popover stays inside viewport at clipped edges and switches direction');

@@ -564,10 +564,10 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
           </div>
 
           <div className="ttg-multiai-empty" style={{ maxWidth: 420 }}>
-            <Split size={24} strokeWidth={1.5} style={{ color: 'var(--ttg-accent)' }} />
-            <strong style={{ fontSize: 15 }}>So sánh song song {columns.length} mô hình</strong>
+            <div className="ttg-mode-emblem"><Split size={24} strokeWidth={1.5} /></div>
+            <h2>Đối chiếu {columns.length} mô hình</h2>
             <p>
-              Nhập một câu hỏi chung bên dưới để chạy đồng thời trên các mô hình đã chọn trong sandbox độc lập, đối chiếu kết quả, thời gian phản hồi và thay đổi mã nguồn.
+              Gửi một yêu cầu để so sánh câu trả lời và thay đổi mã trong các sandbox riêng.
             </p>
           </div>
         </div>

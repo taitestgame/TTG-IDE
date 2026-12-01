@@ -1,0 +1,398 @@
+/* Desktop surfaces. The editor and terminal retain their own rendering themes. */
+:root {
+  --ttg-glass-frame: #101113;
+  --ttg-glass-canvas: #17181a;
+  --ttg-glass-panel: rgba(42, 43, 46, .56);
+  --ttg-glass-float: rgba(43, 44, 48, .79);
+  --ttg-glass-edge: rgba(255, 255, 255, .12);
+  --ttg-glass-hover: rgba(255, 255, 255, .09);
+  --ttg-glass-active: rgba(255, 255, 255, .10);
+  --ttg-glass-active-edge: rgba(255, 255, 255, .25);
+  --ttg-glass-accent: #dceafa;
+  --ttg-glass-accent-ink: #18232f;
+  --ttg-glass-bloom: rgba(224, 230, 237, .065);
+  --ttg-glass-cool: rgba(156, 180, 211, .07);
+  --ttg-glass-highlight: rgba(255, 255, 255, .18);
+  --ttg-glass-depth: 0 12px 34px rgba(0, 0, 0, .25), inset 0 1px var(--ttg-glass-highlight), inset 0 -1px rgba(0, 0, 0, .10);
+  --ttg-glass-sheen: linear-gradient(145deg, var(--ttg-glass-hover), transparent 34%, transparent 72%, var(--ttg-glass-bloom));
+  --ttg-glass-backdrop: radial-gradient(ellipse at 14% 0%, var(--ttg-glass-bloom), transparent 61%),
+    radial-gradient(ellipse at 95% 100%, var(--ttg-glass-cool), transparent 54%), var(--ttg-glass-canvas);
+}
+
+html[data-theme='light'] {
+  --ttg-glass-frame: #dce0e5;
+  --ttg-glass-canvas: #eef0f3;
+  --ttg-glass-panel: rgba(255, 255, 255, .55);
+  --ttg-glass-float: rgba(255, 255, 255, .79);
+  --ttg-glass-edge: rgba(41, 51, 64, .13);
+  --ttg-glass-hover: rgba(44, 57, 74, .07);
+  --ttg-glass-active: rgba(44, 57, 74, .09);
+  --ttg-glass-active-edge: rgba(41, 51, 64, .22);
+  --ttg-glass-accent: #244d76;
+  --ttg-glass-accent-ink: #fff;
+  --ttg-glass-bloom: rgba(255, 255, 255, .72);
+  --ttg-glass-cool: rgba(131, 155, 184, .16);
+  --ttg-glass-highlight: rgba(255, 255, 255, .85);
+  --ttg-glass-depth: 0 12px 34px rgba(57, 67, 81, .13), inset 0 1px var(--ttg-glass-highlight), inset 0 -1px rgba(0, 0, 0, .05);
+}
+
+.ttg-shell-frame {
+  background: radial-gradient(ellipse at 20% 3%, var(--ttg-glass-bloom), transparent 54%), var(--ttg-glass-frame);
+}
+
+.ttg-shell-frame .ttg-shell-sidebar-col {
+  height: auto;
+  min-height: 0;
+  margin: 9px 0 9px 9px;
+  border: 1px solid var(--ttg-glass-edge);
+  border-radius: 19px;
+  background: var(--ttg-glass-sheen), var(--ttg-glass-panel);
+  backdrop-filter: blur(25px) saturate(130%);
+  box-shadow: var(--ttg-glass-depth);
+}
+
+.ttg-shell-frame[data-sidebar-collapsed='true'] .ttg-shell-sidebar-col {
+  margin-left: 5px;
+  border-radius: 14px;
+}
+
+.ttg-shell-frame[data-focus-mode='true'] .ttg-shell-sidebar-col {
+  margin: 0;
+  border: 0;
+}
+
+.ttg-shell-frame .ttg-shell-center-col {
+  min-height: 0;
+  height: auto;
+  margin: 9px;
+  border: 1px solid var(--ttg-glass-edge);
+  border-radius: 17px;
+  background: var(--ttg-glass-backdrop);
+  box-shadow: inset 0 1px var(--ttg-glass-highlight);
+}
+
+.ttg-shell-frame .ttg-shell-details-col {
+  min-height: 0;
+  height: auto;
+  margin: 9px 9px 9px 0;
+  border: 1px solid var(--ttg-glass-edge);
+  border-radius: 18px;
+  background: var(--ttg-glass-panel);
+}
+
+.ttg-shell-frame[data-details-collapsed='true'] .ttg-shell-details-col {
+  margin: 0;
+  border: 0;
+}
+
+.ttg-shell-frame .ttg-sidebar,
+.ttg-shell-frame .ttg-conv-root,
+.ttg-shell-frame .ttg-multiai,
+.ttg-shell-frame .assistant-app,
+.ttg-shell-frame .asst-main {
+  background: transparent;
+}
+
+.ttg-shell-frame .ttg-sidebar {
+  --ttg-sidebar-px: 10px;
+}
+
+.ttg-shell-frame .ttg-sidebar-search,
+.ttg-shell-frame .ttg-sidebar-new-btn,
+.ttg-shell-frame .ttg-sidebar-nav-item {
+  border-radius: 11px;
+}
+
+.ttg-shell-frame .ttg-sidebar-search {
+  background: var(--ttg-glass-hover);
+  border-color: var(--ttg-glass-edge);
+}
+
+.ttg-shell-frame .ttg-sidebar-new-btn {
+  background: var(--ttg-glass-sheen), var(--ttg-glass-active);
+  border-color: var(--ttg-glass-edge);
+  box-shadow: inset 0 1px var(--ttg-glass-highlight);
+}
+
+.ttg-shell-frame .ttg-sidebar-new-btn:hover {
+  background: var(--ttg-glass-sheen), var(--ttg-glass-active);
+}
+
+.ttg-shell-frame .ttg-sidebar-nav-item[aria-current='page'],
+.ttg-shell-frame .ttg-sidebar-icon-btn.is-pinned {
+  background: var(--ttg-glass-active);
+  color: var(--ttg-glass-accent);
+}
+
+.ttg-shell-frame .ttg-sidebar-nav-item[aria-current='page'] {
+  box-shadow: inset 0 0 0 1px var(--ttg-glass-active-edge);
+}
+
+.ttg-shell-frame .ttg-sidebar-nav-item[aria-current='page'] svg {
+  color: var(--ttg-glass-accent);
+}
+
+.ttg-shell-frame .ttg-sidebar-icon-btn {
+  border-radius: 9px;
+}
+
+.ttg-shell-frame button:focus:not(:focus-visible),
+.ttg-notifications-panel button:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.ttg-shell-frame :is(button, select, summary):focus-visible,
+.ttg-notifications-panel button:focus-visible,
+.ttg-glass-menu button:focus-visible {
+  outline: 2px solid var(--ttg-glass-accent);
+  outline-offset: 2px;
+}
+
+.ttg-shell-frame :is(.ttg-conv-header, .asst-chat-head, .ttg-multiai-header, .agent-panel-header, [data-testid='ide-editor-header']) {
+  background: var(--ttg-glass-sheen), var(--ttg-glass-panel);
+  border-color: var(--ttg-glass-edge);
+}
+
+.ttg-shell-frame .ttg-conv-header::after {
+  background: var(--ttg-glass-edge);
+}
+
+.ttg-shell-frame .ttg-conv-header-actions {
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--ttg-glass-edge);
+  border-radius: 999px;
+  background: var(--ttg-glass-sheen), var(--ttg-glass-panel);
+  backdrop-filter: blur(16px);
+  box-shadow: inset 0 1px var(--ttg-glass-highlight);
+}
+
+.ttg-shell-frame .ttg-conv-empty {
+  gap: 14px;
+}
+
+.ttg-shell-frame .ttg-conv-empty h1,
+.ttg-shell-frame .ttg-workspace-welcome h2 {
+  font-size: clamp(23px, 2.1vw, 34px);
+  font-weight: 650;
+  letter-spacing: -.038em;
+  line-height: 1.15;
+}
+
+.ttg-shell-frame .ttg-conv-empty p {
+  color: var(--ttg-text-secondary);
+  max-width: 43ch;
+  text-wrap: pretty;
+}
+
+.ttg-mode-emblem {
+  width: 52px;
+  height: 52px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  margin-bottom: 5px;
+  border-radius: 17px;
+  border: 1px solid var(--ttg-glass-edge);
+  background: var(--ttg-glass-sheen), var(--ttg-glass-panel);
+  box-shadow: var(--ttg-glass-depth);
+  color: var(--ttg-accent);
+}
+
+.ttg-shell-frame :is(.vibe-composer, .asst-composer, .ttg-multiai-composer, .ttg-ide-chat-composer) {
+  background: var(--ttg-glass-sheen), var(--ttg-glass-panel);
+  border: 1px solid var(--ttg-glass-edge);
+  border-radius: 23px;
+  backdrop-filter: blur(19px) saturate(140%);
+  box-shadow: var(--ttg-glass-depth);
+}
+
+.ttg-shell-frame :is(.vibe-composer, .asst-composer, .ttg-multiai-composer, .ttg-ide-chat-composer):focus-within {
+  border-color: var(--ttg-glass-active-edge);
+}
+
+.ttg-shell-frame .ttg-composer-send:not(:disabled),
+.ttg-shell-frame .asst-send:not(:disabled),
+.ttg-shell-frame .ttg-multiai-composer .ttg-btn-primary:not(:disabled) {
+  background: var(--ttg-glass-accent);
+  color: var(--ttg-glass-accent-ink);
+}
+
+.ttg-shell-frame .ttg-model-trigger {
+  background: var(--ttg-glass-hover);
+  border: 1px solid var(--ttg-glass-edge);
+  border-radius: 10px;
+}
+
+.ttg-shell-frame .ttg-workspace-welcome {
+  background: var(--ttg-glass-backdrop);
+}
+
+.ttg-shell-frame .ttg-workspace-welcome h2 {
+  margin: 0 0 8px;
+}
+
+.ttg-shell-frame .ttg-multiai-empty {
+  gap: 12px;
+}
+
+.ttg-shell-frame .ttg-multiai-empty h2 {
+  margin: 0;
+  font-size: clamp(21px, 2vw, 32px);
+  letter-spacing: -.035em;
+  line-height: 1.18;
+}
+
+.ttg-shell-frame .ttg-multiai-empty p {
+  text-wrap: pretty;
+}
+
+.ttg-shell-frame :is(.ttg-multiai-composer-wrap, .settings-content) {
+  border-color: var(--ttg-glass-edge);
+}
+
+.ttg-shell-frame .ttg-research-entry,
+.ttg-shell-frame .ttg-multiai-col {
+  border-color: var(--ttg-glass-edge);
+  background: var(--ttg-glass-panel);
+}
+
+.ttg-glass-menu {
+  padding: 6px;
+  border: 1px solid var(--ttg-glass-edge);
+  border-radius: 16px;
+  background: var(--ttg-glass-sheen), var(--ttg-glass-float);
+  backdrop-filter: blur(22px) saturate(145%);
+  box-shadow: var(--ttg-glass-depth);
+}
+
+.ttg-shell-frame .ttg-mode-switcher-menu {
+  background: var(--ttg-glass-float);
+  border-color: var(--ttg-glass-edge);
+  border-radius: 14px;
+  box-shadow: var(--ttg-glass-depth);
+}
+
+.ttg-glass-menu > button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ttg-text-primary);
+  font-size: 12px;
+  text-align: left;
+}
+
+.ttg-glass-menu > button:hover,
+.ttg-glass-menu > button[aria-pressed='true'] {
+  background: var(--ttg-glass-active);
+}
+
+.ttg-glass-menu > button svg {
+  flex: none;
+  color: var(--ttg-glass-accent);
+}
+
+.ttg-glass-menu > button span {
+  flex: 1;
+}
+
+.ttg-glass-menu hr {
+  height: 1px;
+  margin: 4px 6px;
+  border: 0;
+  background: var(--ttg-glass-edge);
+}
+
+.ttg-assistant-error {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.ttg-assistant-error p {
+  margin: 0;
+}
+
+.ttg-assistant-error summary,
+.ttg-assistant-error pre {
+  font-size: 12px;
+  color: var(--ttg-text-secondary);
+}
+
+.ttg-assistant-error pre {
+  white-space: pre-wrap;
+}
+
+.ttg-shell-frame .ttg-sidebar-brand-mark {
+  border-color: var(--ttg-glass-active-edge);
+  border-radius: 11px;
+  background: var(--ttg-glass-active);
+  color: var(--ttg-glass-accent);
+}
+
+.ttg-shell-frame .ttg-conv-empty-meta .ttg-btn {
+  border-radius: 10px;
+  background: var(--ttg-glass-active);
+  border-color: var(--ttg-glass-edge);
+}
+
+.ttg-shell-frame :is(.vibe-composer, .ttg-ide-chat-composer).is-dragging {
+  border-color: var(--ttg-glass-accent);
+}
+
+.ttg-shell-frame .asst-message.asst-user,
+.ttg-shell-frame .user-msg-bubble {
+  border-radius: 17px;
+}
+
+.ttg-shell-frame .asst-message-error {
+  border-color: var(--ttg-glass-edge);
+  background: var(--ttg-glass-panel);
+}
+
+.ttg-model-menu {
+  display: grid;
+  gap: 5px;
+}
+
+.ttg-model-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ttg-text-primary);
+  text-align: left;
+  font-size: 12px;
+}
+
+.ttg-model-option:hover,
+.ttg-model-option[aria-pressed='true'] {
+  background: var(--ttg-glass-active);
+}
+
+.ttg-model-option svg {
+  flex: none;
+  color: var(--ttg-glass-accent);
+}
+
+@media (max-width: 750px) {
+  .ttg-shell-frame .ttg-shell-center-col {
+    margin: 5px;
+    border-radius: 13px;
+  }
+
+  .ttg-shell-frame .ttg-conv-header-actions {
+    padding: 2px;
+  }
+}

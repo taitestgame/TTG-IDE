@@ -511,13 +511,13 @@ export const IDEMode: React.FC<IDEModeProps> = ({
               }
             />
           ) : (
-            <div style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'var(--ttg-text-muted)', gap: '14px', userSelect: 'none', padding: '24px' }}>
+            <div className="ttg-workspace-welcome" style={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'var(--ttg-text-muted)', gap: '14px', userSelect: 'none', padding: '24px' }}>
               <div style={{ textAlign: 'center', maxWidth: 440 }}>
                 <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '0.06em', textTransform: 'uppercase', color: 'var(--ttg-text-muted)' }}>
                   {workspace?.split(/[/\\]/).filter(Boolean).pop() || 'KHÔNG GIAN LÀM VIỆC'}
                 </div>
-                <h2 style={{ margin: '6px 0 4px', fontSize: 16, fontWeight: 600, color: 'var(--ttg-text-primary)' }}>
-                  Chọn tệp để bắt đầu chỉnh sửa
+                <h2 style={{ color: 'var(--ttg-text-primary)' }}>
+                  Mở tệp để bắt đầu
                 </h2>
                 <p style={{ margin: 0, fontSize: 12.5, color: 'var(--ttg-text-tertiary)' }}>
                   Mở tệp từ cây thư mục bên trái hoặc chọn nhanh bên dưới.

@@ -20,6 +20,7 @@ import {
   Mic,
   ArrowRight,
   Square,
+  Split,
   Sparkles,
   SlidersHorizontal,
   FolderOpen,
@@ -48,7 +49,6 @@ import {
   Send,
   Smartphone,
   MessageCircle,
-  Split,
 } from 'lucide-react';
 import { MultiModelArenaCard } from '../agent/MultiModelArenaCard';
 import { SoloAgentCard } from '../agent/SoloAgentCard';
@@ -923,8 +923,8 @@ export const VibeMode: React.FC<VibeModeProps> = ({
           >
             {conversationMessages.length === 0 && !loading ? (
               <ConversationEmptyState
-                headline="TTG IDE"
-                subtitle="Mô tả điều bạn muốn xây dựng, phân tích hoặc sửa lỗi trong workspace. Dùng @ để đính kèm tệp hoặc / để mở lệnh."
+                headline="Bạn muốn làm gì hôm nay?"
+                subtitle="Mô tả điều bạn muốn xây dựng, phân tích hoặc sửa. Dùng @ để thêm tệp."
                 workspaceName={currentProjectName}
                 onOpenFolder={onOpenFolder}
               />
@@ -1328,17 +1328,13 @@ export const VibeMode: React.FC<VibeModeProps> = ({
 
           {/* Floating Prompt Box with drop zone */}
           <div
-            className="chat-drop-zone vibe-composer"
+            className={`chat-drop-zone vibe-composer${isDraggingOverChat ? " is-dragging" : ""}`}
             onDragOver={handleChatDragOver}
             onDragLeave={handleChatDragLeave}
             onDrop={handleChatDrop}
             style={{
               width: '100%',
-              background: 'var(--ag-bg-surface, #1c1c1f)',
-              border: isDraggingOverChat ? '1px solid var(--ag-blue, #52525b)' : '1px solid var(--ag-border, #27272a)',
-              borderRadius: '12px',
               padding: '12px 14px',
-              boxShadow: isDraggingOverChat ? '0 4px 20px rgba(0, 0, 0, 0.5)' : '0 4px 16px rgba(0, 0, 0, 0.3)',
               display: 'flex',
               flexDirection: 'column',
               gap: '8px',
@@ -1718,143 +1714,27 @@ export const VibeMode: React.FC<VibeModeProps> = ({
                     <Plus size={14} />
                   </button>
 
-                  {/* Menu tùy chọn bật lên ngay khi bấm dấu + */}
                   {isPlusMenuOpen && (
-                    <AnchoredPopover anchorRef={plusMenuRef} width={230} onClose={() => setIsPlusMenuOpen(false)}
-                      style={{
-                        background: 'var(--ag-bg-surface, #18181b)',
-                        border: '1px solid var(--ag-border, #27272a)',
-                        borderRadius: '10px',
-                        boxShadow: '0 12px 30px -4px rgba(0, 0, 0, 0.7)',
-                        padding: '6px',
-                        zIndex: 60,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: '2px',
-                      }}
-                    >
-                      {/* 1. Đính kèm tệp tin */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsPlusMenuOpen(false);
-                          fileInputRef.current?.click();
-                        }}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          padding: '7px 10px',
-                          borderRadius: '6px',
-                          background: 'transparent',
-                          border: 'none',
-                          color: '#e4e4e7',
-                          fontSize: '12px',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          transition: 'all 0.12s ease',
-                        }}
-                        className="hover:bg-zinc-800 hover:text-white"
-                      >
-                        <Paperclip size={14} color="#a1a1aa" />
-                        <span>Đính kèm tệp tin</span>
+                    <AnchoredPopover anchorRef={plusMenuRef} width={238} onClose={() => setIsPlusMenuOpen(false)} className="ttg-glass-menu">
+                      <button type="button" onClick={() => { setIsPlusMenuOpen(false); fileInputRef.current?.click(); }}>
+                        <Paperclip size={15} /><span>Đính kèm tệp</span>
                       </button>
-
-                      {/* 2. Tải lên hình ảnh */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsPlusMenuOpen(false);
-                          imageInputRef.current?.click();
-                        }}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
-                          padding: '7px 10px',
-                          borderRadius: '6px',
-                          background: 'transparent',
-                          border: 'none',
-                          color: '#e4e4e7',
-                          fontSize: '12px',
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          transition: 'all 0.12s ease',
-                        }}
-                        className="hover:bg-zinc-800 hover:text-white"
-                      >
-                        <ImageIcon size={14} color="#a1a1aa" />
-                        <span>Tải lên hình ảnh</span>
+                      <button type="button" onClick={() => { setIsPlusMenuOpen(false); imageInputRef.current?.click(); }}>
+                        <ImageIcon size={15} /><span>Thêm hình ảnh</span>
                       </button>
-
-                      {/* 3. Bật / Tắt Multi-AI Arena */}
-                      <div style={{ height: '1px', background: 'var(--ag-border, #27272a)', margin: '2px 0' }} />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsPlusMenuOpen(false);
-                          toggleArena();
-                        }}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '8px',
-                          padding: '7px 10px',
-                          borderRadius: '6px',
-                          background: isArenaActive ? 'rgba(56, 189, 248, 0.12)' : 'transparent',
-                          border: 'none',
-                          color: isArenaActive ? 'var(--ag-blue, #38bdf8)' : '#e4e4e7',
-                          fontSize: '12px',
-                          fontWeight: isArenaActive ? 600 : 400,
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          transition: 'all 0.12s ease',
-                        }}
-                        className="hover:bg-zinc-800 hover:text-white"
-                      >
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                          <Split size={14} color={isArenaActive ? 'var(--ag-blue, #38bdf8)' : '#a1a1aa'} />
-                          <span>Chế độ Multi-AI Arena</span>
-                        </span>
-                        {isArenaActive && <Check size={13} />}
+                      <hr />
+                      <button type="button" aria-pressed={isArenaActive} onClick={() => { setIsPlusMenuOpen(false); toggleArena(); }}>
+                        <Split size={14} /><span>Đối chiếu mô hình</span>
+                        {isArenaActive && <Check size={14} />}
                       </button>
-
-                      {/* 4. Bật / Tắt Chế độ Vanguard Team (Lập kế hoạch & Phản biện) */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsPlusMenuOpen(false);
-                          toggleQuantum();
-                        }}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '8px',
-                          padding: '7px 10px',
-                          borderRadius: '6px',
-                          background: isQuantumActive ? 'rgba(255, 255, 255, 0.08)' : 'transparent',
-                          border: isQuantumActive ? '1px solid #3f3f46' : 'none',
-                          color: isQuantumActive ? '#f4f4f5' : '#e4e4e7',
-                          fontSize: '12px',
-                          fontWeight: isQuantumActive ? 600 : 400,
-                          cursor: 'pointer',
-                          textAlign: 'left',
-                          transition: 'all 0.12s ease',
-                        }}
-                        className="hover:bg-zinc-800 hover:text-white"
-                      >
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={isQuantumActive ? '#f4f4f5' : '#a1a1aa'} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <button type="button" aria-pressed={isQuantumActive} onClick={() => { setIsPlusMenuOpen(false); toggleQuantum(); }}>
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                             <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
                             <circle cx="9" cy="7" r="4" />
                             <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
                             <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                          </svg>
-                          <span>Chế độ Vanguard Team (Lập kế hoạch & Đối chọi)</span>
-                        </span>
-                        {isQuantumActive && <Check size={13} color="#e4e4e7" />}
+                          </svg><span>Vanguard Team</span>
+                        {isQuantumActive && <Check size={14} />}
                       </button>
                     </AnchoredPopover>
                   )}
@@ -2077,13 +1957,14 @@ export const VibeMode: React.FC<VibeModeProps> = ({
                       type="button"
                       onClick={() => handleStart()}
                       disabled={!hasContent}
+                      className="ttg-composer-send"
                       title={loading ? 'Gửi chỉ dẫn bổ sung vào phiên đang chạy (Enter)' : (hasContent ? 'Gửi yêu cầu (Enter)' : 'Nhập yêu cầu để gửi')}
                       style={{
                         width: '30px',
                         height: '30px',
                         borderRadius: '9999px',
-                        background: hasContent ? 'var(--ttg-btn-primary-bg)' : 'var(--ttg-bg-hover)',
-                        color: hasContent ? 'var(--ttg-btn-primary-fg)' : 'var(--ttg-text-muted)',
+                        background: hasContent ? 'var(--ttg-glass-accent)' : 'var(--ttg-glass-hover)',
+                        color: hasContent ? 'var(--ttg-glass-accent-ink)' : 'var(--ttg-text-muted)',
                         border: '1px solid transparent',
                         display: 'flex',
                         alignItems: 'center',

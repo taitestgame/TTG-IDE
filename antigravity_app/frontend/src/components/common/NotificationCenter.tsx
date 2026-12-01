@@ -1,32 +1,26 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { Bell, CheckCheck, Info, RefreshCw } from 'lucide-react';
+import { Bell, CheckCheck, Info, RefreshCw, X } from 'lucide-react';
 import AnchoredPopover from './AnchoredPopover';
+import type { NotificationEntry } from '../../services/notifications';
 import './NotificationCenter.css';
-
-export interface NotificationEntry {
-  id: number;
-  title: string;
-  message: string;
-  time: Date;
-  kind: 'info' | 'model';
-  unread: boolean;
-}
 
 const timeFormat = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit' });
 
-export function NotificationCenter({ entries, onMarkRead }: {
+export function NotificationCenter({ entries, onMarkRead, onDismiss }: {
   entries: NotificationEntry[];
   onMarkRead: () => void;
+  onDismiss: (id: number) => void;
 }) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLDivElement>(null);
+  const keyboardOpen = useRef(false);
   const panel = useRef<HTMLElement>(null);
   const panelId = useId();
   const close = useCallback(() => setOpen(false), []);
   const unread = entries.filter(entry => entry.unread).length;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !keyboardOpen.current) return;
     const frame = requestAnimationFrame(() => panel.current?.focus());
     return () => cancelAnimationFrame(frame);
   }, [open]);
@@ -40,22 +34,33 @@ export function NotificationCenter({ entries, onMarkRead }: {
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
         title="Thông báo"
-        onClick={() => setOpen(!open)}
+        onClick={event => {
+          keyboardOpen.current = event.detail === 0;
+          setOpen(value => !value);
+        }}
       >
         <Bell size={16} strokeWidth={1.75} />
         {unread > 0 && <span className="ttg-notifications-badge" aria-hidden="true">{unread > 99 ? '99+' : unread}</span>}
       </button>
       {open && (
-        <AnchoredPopover anchorRef={anchor} direction="down" width={360} onClose={close} style={{ borderRadius: 12 }}>
+        <AnchoredPopover anchorRef={anchor} direction="down" align="end" width={342} onClose={close} className="ttg-notifications-flyout">
           <section id={panelId} ref={panel} tabIndex={-1} className="ttg-notifications-panel" aria-label="Thông báo">
             <header className="ttg-notifications-heading">
-              <h2>Thông báo</h2>
-              {entries.length > 0 && (
-                <button type="button" className="ttg-notifications-read" onClick={onMarkRead} disabled={!unread}>
-                  <CheckCheck size={14} />
-                  Đánh dấu đã đọc
-                </button>
-              )}
+              <div>
+                <h2>Thông báo</h2>
+                {unread > 0 && <p>{unread} chưa đọc</p>}
+              </div>
+              <div className="ttg-notifications-actions">
+                {unread > 0 && (
+                  <button type="button" className="ttg-notifications-read" onClick={onMarkRead}>
+                    <CheckCheck size={14} aria-hidden="true" /> Đọc hết
+                  </button>
+                )}
+                <button type="button" className="ttg-icon-action" aria-label="Đóng thông báo" onClick={() => {
+                  close();
+                  if (keyboardOpen.current) anchor.current?.querySelector('button')?.focus();
+                }}><X size={15} aria-hidden="true" /></button>
+              </div>
             </header>
             {entries.length === 0 ? (
               <p className="ttg-notifications-empty"><Bell size={18} aria-hidden="true" />Chưa có thông báo</p>
@@ -64,15 +69,21 @@ export function NotificationCenter({ entries, onMarkRead }: {
                 {entries.map(entry => (
                   <li key={entry.id} className={entry.unread ? 'is-unread' : undefined}>
                     <span className="ttg-notifications-entry-icon" aria-hidden="true">
-                      {entry.kind === 'model' ? <RefreshCw size={15} /> : <Info size={15} />}
+                      {entry.rotation ? <RefreshCw size={15} /> : <Info size={15} />}
                     </span>
                     <div className="ttg-notifications-copy">
                       <div className="ttg-notifications-entry-heading">
-                        <strong>{entry.title}</strong>
+                        <strong>{entry.rotation && entry.rotation.count > 1 ? `Đã thử đổi mô hình · ${entry.rotation.count} lần` : entry.title}</strong>
                         <time dateTime={entry.time.toISOString()}>{timeFormat.format(entry.time)}</time>
                       </div>
-                      <p>{entry.message}</p>
+                      {entry.rotation ? (
+                        <p className="ttg-notifications-route" title={[entry.rotation.from, entry.rotation.to].filter(Boolean).join(' → ')}>
+                          {entry.rotation.from && <><span>{entry.rotation.from}</span><span aria-label="sang">→</span></>}
+                          <span>{entry.rotation.to}</span>
+                        </p>
+                      ) : <p>{entry.message}</p>}
                     </div>
+                    <button type="button" className="ttg-icon-action ttg-notifications-dismiss" title="Xóa mục" aria-label={`Xóa thông báo: ${entry.title}`} onClick={() => onDismiss(entry.id)}><X size={13} aria-hidden="true" /></button>
                   </li>
                 ))}
               </ul>
