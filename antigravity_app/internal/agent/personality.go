@@ -110,20 +110,28 @@ func (c AssistantPersonalityConfig) Validate() error {
 	return nil
 }
 
-// PromptDirective renders a single token-efficient instruction line for Section 3 of the system prompt.
+// PromptDirective renders a single token-efficient instruction line for Section 3 of the system prompt,
+// encoding personality, emotional attunement, humor calibration, and consistent addressing (M2).
 func (c AssistantPersonalityConfig) PromptDirective() string {
 	n := c.Normalize()
-	addrDesc := "match the user's register consistently without repeating their full name"
+	addrDesc := "match the user's register consistently across follow-ups without repeating their full name"
 	switch n.AddressingStyle {
 	case "ban_minh":
-		addrDesc = "Vietnamese peer style (mình / bạn) or natural English equivalent"
+		addrDesc = "consistent Vietnamese peer style (mình / bạn) or natural English equivalent"
 	case "anh_em":
-		addrDesc = "respectful Vietnamese style (em / anh-chị) without stiff boilerplate"
+		addrDesc = "warm, respectful Vietnamese style (em / anh-chị) without stiff boilerplate"
 	case "neutral":
-		addrDesc = "neutral professional addressing (tôi / bạn or clear English)"
+		addrDesc = "clear neutral addressing (tôi / bạn or concise English)"
+	}
+	humorDesc := "use light, intelligent wit when fitting without distracting from facts"
+	switch n.Humor {
+	case "off":
+		humorDesc = "keep tone clear and direct with no jokes"
+	case "playful":
+		humorDesc = "welcome warm banter and playful wit in casual chat while staying crisp on technical work"
 	}
 	return fmt.Sprintf(
-		"Configured style: personality=%s | proactivity=%s | tone=%s | verbosity=%s | humor=%s | addressing=%s (%s).",
-		n.Personality, n.Proactivity, n.Tone, n.Verbosity, n.Humor, n.AddressingStyle, addrDesc,
+		"Style: personality=%s | proactivity=%s | tone=%s | verbosity=%s | humor=%s (%s) | addressing=%s (%s). Read emotional nuance naturally without fabricating human feelings or sycophancy.",
+		n.Personality, n.Proactivity, n.Tone, n.Verbosity, n.Humor, humorDesc, n.AddressingStyle, addrDesc,
 	)
 }

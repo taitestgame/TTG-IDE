@@ -1674,6 +1674,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 	isCompactProfile := strings.EqualFold(strings.TrimSpace(runConfig.AssistantPromptProfile), "compact")
+	includeContractBlock := !assistantSession || contract.RequiresAction || contract.RequestedPatch != nil || contract.requireIDEDelegation
+	useLeanProjection := isCompactProfile ||
+		(!planExecutionRequest && !planningRequest && !hasExplicitTaskAuth && !contract.RequiresAction && !includeContractBlock && promptRole != PromptRoleSubagent && !strings.EqualFold(strings.TrimSpace(runConfig.AssistantPromptProfile), "full_verbose"))
 	cmdSummary := ""
 	if cleanGoal != currentPromptText(userGoal) {
 		cmdSummary = cleanGoal
@@ -1683,12 +1686,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if sessionCompaction != nil && (sessionCompaction.CompactionCount > 0 || sessionCompaction.Revision > 0) {
 		sessionCompaction.SyncStructuredTaskState(h.sessions.todoItems(sessionID), h.sessions.plan(sessionID))
 		compactedBudget := defaultCompactionMaxByte
-		if isCompactProfile {
+		if isCompactProfile || useLeanProjection {
 			compactedBudget = 4096
 		}
 		compactedContext = sessionCompaction.RenderForContext(compactedBudget)
 	}
-	systemPrompt := ComposeUnifiedSystemPrompt(PromptComposeInput{
+	promptProjection := ProjectPrompt(PromptComposeInput{
 		Role:                  promptRole,
 		Profile:               runConfig.AssistantPromptProfile,
 		TransportERTB:         usesERTBTextTransport(runConfig),
@@ -1698,7 +1701,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		HostCeiling:           taskAuth.HostCeiling,
 		HasExplicitTaskScope:  hasExplicitTaskAuth,
 		Contract:              contract,
-		IncludeContractBlock:  !assistantSession || contract.RequiresAction || contract.RequestedPatch != nil || contract.requireIDEDelegation,
+		IncludeContractBlock:  includeContractBlock,
 		CapabilitySummary:     h.BuildCapabilityTruthSummary(runConfig, actionScope, isCompactProfile),
 		DynamicContext:        contextData,
 		CompactedContext:      compactedContext,
@@ -1709,6 +1712,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		PlanningRequest:       planningRequest,
 		AssistantPersonality:  runConfig.AssistantPersonality,
 	})
+	systemPrompt := promptProjection.SystemMessageContent()
+	userContentForTurn := WrapUserTurnWithEnvelope(userContent, promptProjection.DynamicTurnEnvelope)
 
 	var initMsgs []map[string]any
 	if len(existing) > 0 {
@@ -1804,12 +1809,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 		initMsgs = append(initMsgs, map[string]any{
 			"role":    "user",
-			"content": userContent,
+			"content": userContentForTurn,
 		})
 	} else {
 		initMsgs = []map[string]any{
 			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userContent},
+			{"role": "user", "content": userContentForTurn},
 		}
 	}
 	history = &ContextHistory{messages: initMsgs}
@@ -1926,6 +1931,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	lastTurn := 0
 	turnBudgetExhausted := false
 	incompleteRecoveryReason := ""
+	var turn1Proposal *TurnExecutionProposal
+	conversationalFastPath := false
+	consecutivePromiseRetries := 0
 	iterationBudget := NewIterationBudget(runConfig.MaxTurns)
 	terminalToolFailure := false
 	iterationWarningInjected := false
@@ -2453,6 +2461,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					scopeLocked = true
 				}
 			}
+		}
+		if parsedOutput != nil && parsedOutput.TurnProposal != nil && turn1Proposal == nil {
+			propCopy := *parsedOutput.TurnProposal
+			turn1Proposal = &propCopy
 		}
 		// Phát hiện và stream suy nghĩ (<think>...)
 		if parsedOutput != nil && parsedOutput.ThinkingText != "" {
@@ -3049,6 +3061,45 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			if finalAnswer == "" {
 				finalAnswer = parsedOutput.ContentText
 			}
+
+			// Option B M2: Conversational Fast-Path & Unfulfilled Promise Guard.
+			// Zero keyword routing on user input — verify zero-tool replies never mark an
+			// unfulfilled execution promise as COMPLETED, while allowing genuine direct replies
+			// to exit cleanly on Turn 1 without unnecessary background reflection.
+			if len(executedToolCalls) == 0 && !actionRequired && !planExecutionRequest && !planningRequest {
+				fpDecision := EvaluateConversationalFastPath(ConversationalFastPathInput{
+					TurnCount:            turn,
+					ExecutedToolCount:    len(executedToolCalls),
+					Answer:               finalAnswer,
+					Contract:             contract,
+					TurnProposal:         turn1Proposal,
+					PlanExecutionRequest: planExecutionRequest,
+					PlanningRequest:      planningRequest,
+					ActionRequired:       actionRequired,
+				})
+				if fpDecision.UnfulfilledPromise {
+					if consecutivePromiseRetries < 1 && turn < runConfig.MaxTurns {
+						consecutivePromiseRetries++
+						finalAnswer = ""
+						latestAssistantText = ""
+						truncatedResponseParts = nil
+						h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "unfulfilled_execution_promise"})
+						if strings.TrimSpace(parsedOutput.ContentText) != "" {
+							history.Add(map[string]any{"role": "assistant", "content": parsedOutput.ContentText, "_transient_nudge": true})
+						}
+						history.Add(map[string]any{
+							"role":             "user",
+							"content":          fmt.Sprintf("[EXECUTION_CHECK] You promised to perform an action or declared an action obligation (%s) without invoking any tool. Call the authorized tool now, or provide your concrete grounded answer / exact blocker directly — do not promise future execution without acting.", fpDecision.Reason),
+							"_transient_nudge": true,
+						})
+						continue
+					}
+					incompleteRecoveryReason = fpDecision.Reason
+				} else if fpDecision.Eligible {
+					conversationalFastPath = true
+				}
+			}
+
 			finalReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 			_, finalReason := VerifyCompletionAgainstContract(contract, actionScope, finalReceipts, finalAnswer)
 			finalVerdictLog := fmt.Sprintf("ACCEPTED (actionRequired=%v, %s)", actionRequired, finalReason)
@@ -4293,6 +4344,18 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		if cStr, _ := m["content"].(string); strings.HasPrefix(strings.TrimSpace(cStr), "Action protocol (continuation ") || strings.HasPrefix(strings.TrimSpace(cStr), "[System: Your previous message was a confused") {
 			continue
 		}
+		// Strip ephemeral [TURN DYNAMIC CONTEXT] envelope before saving history so prior
+		// turns stay concise and cache-stable on subsequent turns (M2).
+		if role, _ := m["role"].(string); role == "user" {
+			cleanedContent := StripTurnEnvelopeFromContent(m["content"])
+			cloned := make(map[string]any, len(m))
+			for k, v := range m {
+				cloned[k] = v
+			}
+			cloned["content"] = cleanedContent
+			persistedMsgs = append(persistedMsgs, cloned)
+			continue
+		}
 		persistedMsgs = append(persistedMsgs, m)
 	}
 	h.sessions.saveHistory(sessionID, persistedMsgs)
@@ -4316,7 +4379,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	structuredLedger := BuildHostStructuredEvidenceLedger(turnReceipts)
 	if structuredLedger != nil {
 		plan.StructuredEvidence = structuredLedger
-		if hostReport == nil && structuredLedger.NeedsHostEvidenceDisclosure() {
+		// Keep evidence structured for the Inspector; only append anti-fabrication notice
+		// when host receipts detect an actual truncation/count shortfall (never on casual chat).
+		if !conversationalFastPath && hostReport == nil && structuredLedger.NeedsHostEvidenceDisclosure() {
 			if disclosure := RenderHostStructuredEvidenceDisclosure(structuredLedger, userGoal, finalAnswer); disclosure != "" {
 				finalAnswer = strings.TrimRight(finalAnswer, "\n") + disclosure
 			}
@@ -4387,19 +4452,28 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	case adaptiveTokenScaled || lastTurn > 1:
 		effectivenessAttribution = "harness_adaptive_recovery"
 	}
+	executionPath := effectivenessAttribution
+	if conversationalFastPath {
+		executionPath = "conversational_fast_path"
+	}
 	reasoningTel := map[string]any{
-		"initial_model":             initialModelID,
-		"final_model":               runConfig.Model,
-		"model_escalated":           modelEscalated,
-		"escalation_reason":         escalationReason,
-		"adaptive_token_scaled":     adaptiveTokenScaled,
-		"final_max_output_tokens":   runConfig.MaxOutputTokens,
-		"model_turns":               lastTurn,
-		"total_tool_calls":          len(executedToolCalls),
-		"pure_compute_calls":        pureComputeCalls,
-		"subagent_calls":            subagentCalls,
-		"effectiveness_attribution": effectivenessAttribution,
-		"task_status":               plan.TaskStatus,
+		"initial_model":              initialModelID,
+		"final_model":                runConfig.Model,
+		"model_escalated":            modelEscalated,
+		"escalation_reason":          escalationReason,
+		"adaptive_token_scaled":      adaptiveTokenScaled,
+		"final_max_output_tokens":    runConfig.MaxOutputTokens,
+		"model_turns":                lastTurn,
+		"total_tool_calls":           len(executedToolCalls),
+		"pure_compute_calls":         pureComputeCalls,
+		"subagent_calls":             subagentCalls,
+		"effectiveness_attribution":  effectivenessAttribution,
+		"execution_path":             executionPath,
+		"task_status":                plan.TaskStatus,
+		"fast_path":                  conversationalFastPath,
+		"prompt_projection_mode":     promptProjection.ProjectionMode,
+		"prompt_cache_prefix_sha256": promptProjection.CachePrefixSHA256,
+		"prompt_prefix_tokens":       promptProjection.EstimatedPrefixTokens,
 	}
 	plan.ReasoningTelemetry = reasoningTel
 	h.emit("assistant_reasoning_telemetry", sessionID, reasoningTel)
@@ -4423,11 +4497,13 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"toolCalls":                 executedToolCalls,
 		"completed":                 plan.TaskCompleted,
 		"taskStatus":                plan.TaskStatus,
+		"fastPath":                  conversationalFastPath,
 		"executionEvidenceVerified": plan.ExecutionEvidenceVerified,
 		"semanticQuality":           plan.SemanticQuality,
 		"verificationCoverage":      plan.VerificationCoverage,
 		"unknownOutcome":            plan.UnknownOutcome,
 		"authoritativeReport":       plan.AuthoritativeReport,
+		"structuredEvidence":        plan.StructuredEvidence,
 		"partialText":               partialText,
 	})
 
