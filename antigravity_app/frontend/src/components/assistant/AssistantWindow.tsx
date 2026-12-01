@@ -858,7 +858,7 @@ export default function AssistantWindow({
           </section>
 
           <div className="asst-composer-area">
-            <div className="asst-composer">
+            <div className="asst-composer ttg-liquid-glass">
               {files.length > 0 && (
                 <div className="asst-attached">
                   {files.map(path => (

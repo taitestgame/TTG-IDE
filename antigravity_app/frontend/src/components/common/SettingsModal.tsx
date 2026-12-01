@@ -5,6 +5,8 @@
 // ============================================================================
 
 import NotchSettings from './NotchSettings';
+import { WallpaperSettings } from './WallpaperSettings';
+import type { WallpaperControls } from '../../services/wallpaper';
 import { THEME_PRESETS } from '../../services/themes';
 import React, { useState, useEffect, useRef } from 'react';
 const DeveloperResearchTools = React.lazy(() => import('../experiments/DeveloperResearchTools'));
@@ -64,6 +66,7 @@ interface SettingsModalProps {
   onSelectModel?: (modelId: string) => void;
   initialTab?: string;
   asWorkspace?: boolean;
+  wallpaper?: WallpaperControls;
 }
 
 type SettingsTab =
@@ -376,6 +379,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSelectModel,
   initialTab = 'providers',
   asWorkspace = false,
+  wallpaper,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(
     (initialTab === 'vibe' ? 'appearance' : initialTab as SettingsTab) || 'providers'
@@ -2104,6 +2108,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {/* TAB: GENERAL */}
             {(activeTab === 'appearance' || (activeTab as any) === 'vibe') && (
               <div className="settings-page" style={{ padding: '20px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+                {wallpaper && <WallpaperSettings wallpaper={wallpaper} />}
                 <NotchSettings />
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px' }}>

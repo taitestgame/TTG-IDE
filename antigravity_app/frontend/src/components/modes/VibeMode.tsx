@@ -1328,7 +1328,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
 
           {/* Floating Prompt Box with drop zone */}
           <div
-            className={`chat-drop-zone vibe-composer${isDraggingOverChat ? " is-dragging" : ""}`}
+            className={`chat-drop-zone vibe-composer ttg-liquid-glass${isDraggingOverChat ? " is-dragging" : ""}`}
             onDragOver={handleChatDragOver}
             onDragLeave={handleChatDragLeave}
             onDrop={handleChatDrop}

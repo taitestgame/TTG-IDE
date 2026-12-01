@@ -763,7 +763,7 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
 
       {/* 3. Shared Prompt Composer Dock */}
       <div className="ttg-multiai-composer-wrap">
-        <div className="ttg-multiai-composer">
+        <div className="ttg-multiai-composer ttg-liquid-glass">
           <div className="ttg-multiai-composer-top">
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span style={{ fontWeight: 600, color: 'var(--ttg-text-secondary)' }}>{VI.multiAi.sharedPromptLabel}</span>

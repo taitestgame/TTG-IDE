@@ -1124,7 +1124,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               onDragOver={handleChatDragOver}
               onDragLeave={handleChatDragLeave}
               onDrop={handleChatDrop}
-              className={`ttg-ide-chat-composer${isDraggingOverChat ? ' is-dragging' : ''}`}
+              className={`ttg-ide-chat-composer ttg-liquid-glass${isDraggingOverChat ? ' is-dragging' : ''}`}
               style={{
                 padding: '8px 12px',
                 display: 'flex',

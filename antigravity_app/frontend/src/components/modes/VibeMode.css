@@ -18,7 +18,7 @@
   --vibe-accent-soft: var(--ttg-accent-soft);
   --vibe-ok: var(--ttg-success);
   --vibe-danger: var(--ttg-danger);
-  background: var(--ttg-bg-base) !important;
+  background: transparent;
   color: var(--ttg-text-primary) !important;
   font-family: var(--ttg-font-sans);
 }
@@ -120,20 +120,10 @@
   line-height: 1.6;
 }
 
-/* Halyard Rounded Elevated Composer */
 .vibe-composer {
-  background: var(--ttg-bg-surface) !important;
-  border: 1px solid var(--ttg-border-default) !important;
-  border-radius: var(--ttg-radius-xl) !important;
-  padding: 12px 14px !important;
-  box-shadow: var(--ttg-shadow-sm) !important;
+  padding: 12px 14px;
   transition: border-color var(--ttg-duration-fast) var(--ttg-ease),
-              box-shadow var(--ttg-duration-fast) var(--ttg-ease) !important;
-}
-
-.vibe-composer:focus-within {
-  border-color: var(--ttg-border-focus) !important;
-  box-shadow: 0 0 0 2px var(--ttg-accent-soft) !important;
+              box-shadow var(--ttg-duration-fast) var(--ttg-ease);
 }
 
 .vibe-composer textarea {

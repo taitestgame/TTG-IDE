@@ -292,10 +292,10 @@ export const IDEMode: React.FC<IDEModeProps> = ({
   };
 
   return (
-    <div className="ide-workbench" data-testid="ide-workbench" style={{ display: 'flex', flex: 1, minHeight: 0, height: '100%', width: '100%', overflow: 'hidden', background: 'var(--ttg-bg-base)' }}>
+    <div className="ide-workbench" data-testid="ide-workbench" style={{ display: 'flex', flex: 1, minHeight: 0, height: '100%', width: '100%', overflow: 'hidden', background: 'var(--ttg-ide-canvas, var(--ttg-bg-base))' }}>
 
       {/* CENTER: Editor + Terminal (Single Left Sidebar lives in WorkbenchShell) */}
-      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: 'var(--ttg-bg-base)' }}>
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden', background: 'var(--ttg-ide-canvas, var(--ttg-bg-base))' }}>
 
         {/* Unified Single-Row Editor Bar (Tabs + Single Layout Toolbar) */}
         <div

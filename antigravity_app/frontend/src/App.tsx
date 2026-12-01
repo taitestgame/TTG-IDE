@@ -10,6 +10,7 @@ import { extractFileMentions } from './services/fileMentions';
 import { isBinaryFile } from './services/fileKinds';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { WorkbenchShell } from './components/shell/WorkbenchShell';
+import { useWallpaper } from './services/wallpaper';
 import { AppSidebar, SidebarSessionItem } from './components/shell/AppSidebar';
 import { DetailsDrawer, DetailsDrawerPayload } from './components/shell/DetailsDrawer';
 import { TimelineActivityEntry } from './components/conversation/ConversationTimeline';
@@ -40,6 +41,7 @@ import { ArenaModelItem } from './components/agent/MultiModelArenaCard';
 // [App] Tác dụng: Component/Hàm giao diện xử lý app | Liên kết: frontend/src/App.tsx.
 export const App: React.FC = () => {
   const [mode, setMode] = useState<AppMode>('vibe');
+  const wallpaper = useWallpaper();
   useEffect(() => { const off = (window as any).runtime?.EventsOn?.('assistant:open', () => setMode('assistant')); return () => off?.(); }, []);
   const [workspace, setWorkspace] = useState('c:/code/python/Anchuyennganh');
   const [files, setFiles] = useState<string[]>([]);
@@ -2528,6 +2530,9 @@ export const App: React.FC = () => {
     >
       <WorkbenchShell
         modeKey={mode}
+        wallpaperUrl={wallpaper.imageUrl}
+        wallpaperDim={wallpaper.preferences.dim}
+        glassBlur={wallpaper.preferences.blur}
         sidebarCollapsed={sidebarCollapsed}
         focusMode={focusMode}
         onSidebarCollapsedChange={handleSidebarCollapsedChange}
@@ -2873,6 +2878,7 @@ export const App: React.FC = () => {
         {mode === 'settings' && (
           <SettingsModal
             asWorkspace
+            wallpaper={wallpaper}
             isOpen={true}
             initialTab={settingsTab}
             onClose={() => setMode(previousMode === 'settings' ? 'vibe' : previousMode)}

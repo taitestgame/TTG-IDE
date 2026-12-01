@@ -54,6 +54,9 @@ interface WorkbenchShellProps {
   children: React.ReactNode;
   details?: React.ReactNode;
   overlays?: React.ReactNode;
+  wallpaperUrl?: string;
+  wallpaperDim?: number;
+  glassBlur?: number;
 }
 
 export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
@@ -66,6 +69,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   children,
   details,
   overlays,
+  wallpaperUrl,
+  wallpaperDim = 48,
+  glassBlur = 14,
 }) => {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440
@@ -163,12 +169,25 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       className="ttg-shell-frame workbench-shell"
       data-shell="halyard-workbench"
       data-mode={modeKey}
+      data-wallpaper={Boolean(wallpaperUrl)}
       data-focus-mode={focusMode ? 'true' : 'false'}
       data-sidebar-collapsed={sidebarCollapsed ? 'true' : 'false'}
       data-details-collapsed={cols.details === 0 ? 'true' : 'false'}
       data-dragging={draggingSide ? 'true' : 'false'}
       style={{
         gridTemplateColumns: `${cols.sidebar}px minmax(0, 1fr) ${cols.details}px`,
+        '--ttg-wallpaper': wallpaperUrl ? `url("${wallpaperUrl}")` : 'none',
+        '--ttg-wallpaper-dim': `${wallpaperDim}%`,
+        '--ttg-glass-blur': `${glassBlur}px`,
+      } as React.CSSProperties}
+      onPointerMove={event => {
+        if (event.pointerType !== 'mouse' || !(event.target instanceof Element)) return;
+        const glass = event.target.closest<HTMLElement>('.ttg-liquid-glass');
+        if (!glass) return;
+        const bounds = glass.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return;
+        glass.style.setProperty('--ttg-lens-x', `${(event.clientX - bounds.left) * 100 / bounds.width}%`);
+        glass.style.setProperty('--ttg-lens-y', `${(event.clientY - bounds.top) * 100 / bounds.height}%`);
       }}
     >
       <aside className="ttg-shell-sidebar-col" aria-label="Thanh điều hướng chính" aria-hidden={focusMode}>
