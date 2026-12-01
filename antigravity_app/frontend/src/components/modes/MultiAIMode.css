@@ -291,20 +291,6 @@
   color: var(--ttg-text-muted);
 }
 
-.ttg-multiai-toast {
-  position: absolute;
-  top: 14px;
-  right: 20px;
-  z-index: 50;
-  padding: 7px 12px;
-  border-radius: 8px;
-  background: var(--ttg-bg-elevated);
-  border: 1px solid var(--ttg-border-default);
-  color: var(--ttg-text-primary);
-  font-size: 12px;
-  box-shadow: var(--ttg-shadow-md);
-}
-
 .ttg-status-dot {
   width: 6px;
   height: 6px;

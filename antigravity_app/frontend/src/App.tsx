@@ -20,17 +20,19 @@ import { VibeMode } from './components/modes/VibeMode';
 import AssistantWindow from './components/assistant/AssistantWindow';
 import { IDEMode } from './components/modes/IDEMode';
 import { MultiAIMode } from './components/modes/MultiAIMode';
-import { ExperimentLab } from './components/experiments/ExperimentLab';
+import { ResearchConversation } from './components/conversation/ResearchConversation';
+import { researchToolLabels, useResearchConversation } from './services/researchConversation';
 import { CommandPalette } from './components/common/CommandPalette';
 import { SettingsModal } from './components/common/SettingsModal';
 import { AppMode, Plan, Checkpoint, ToolDefinition, Skill, AgentEvent, ToolCall, UnifiedMessage, TrajectoryItem, MultiAIConfig } from './types';
 import { WailsService } from './services/wailsBridge';
 import { EditorBufferClient } from './services/editorBuffers';
 import { editorDiagnostic } from './services/editorDiagnostics';
-import { FolderOpen, ArrowDownCircle } from 'lucide-react';
+import { FolderOpen } from 'lucide-react';
 
 import { PermissionMode } from './components/common/PermissionSelector';
 import { PendingQuestionData, extractOptionsFromText, extractQuestionPrompt } from './components/agent/QuestionCard';
+import { NotificationCenter, type NotificationEntry } from './components/common/NotificationCenter';
 import { ConfirmUndoModal } from './components/common/ConfirmUndoModal';
 import { ArenaModelItem } from './components/agent/MultiModelArenaCard';
 
@@ -55,7 +57,8 @@ export const App: React.FC = () => {
   const [tools, setTools] = useState<ToolDefinition[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
-  const [notification, setNotification] = useState<string | null>(null);
+  const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
+  const notificationId = useRef(0);
 
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(() => {
     return (localStorage.getItem('ttgide_permission_mode') as PermissionMode) || 'full';
@@ -66,7 +69,6 @@ export const App: React.FC = () => {
     localStorage.setItem('ttgide_permission_mode', newMode);
     try {
       await WailsService.setPermissionMode(newMode);
-      // Permission updated quietly without toast banner
     } catch (e) {
       console.error('Lỗi lưu permissionMode:', e);
     }
@@ -124,7 +126,7 @@ export const App: React.FC = () => {
     setChatMessages((prev) =>
       prev.map((m) => (m.plan ? { ...m, plan: undefined } : m))
     );
-    showToast('Đã xóa kế hoạch.');
+    notify('Đã xóa kế hoạch.');
   };
   const [liveSeconds, setLiveSeconds] = useState<number>(0);
   const [selectedModel, setSelectedModel] = useState<string>(() => {
@@ -233,13 +235,6 @@ export const App: React.FC = () => {
     setCurrentAssistantSessionId(activeId);
   }, []);
 
-  const [researchSubLab, setResearchSubLab] = useState<'experiments' | 'living' | 'causal' | 'resumable'>('experiments');
-  const [focusedExperimentId, setFocusedExperimentId] = useState<string>('');
-  const [researchSessionsByChat, setResearchSessionsByChat] = useState<Record<string, any>>({});
-  const [autoOpenResearchLab, setAutoOpenResearchLab] = useState<boolean>(() => {
-    try { return localStorage.getItem('ttg_auto_open_research_lab') === 'true'; } catch { return false; }
-  });
-
   // BLK-01 + Phase 9 Pre-Gate: Scoped pending tool approval queue bound to requestId, sessionId,
   // workspace path, AND monotonic workspace generation (prevents A -> B -> A stale approval reuse).
   type ScopedApprovalRequest = {
@@ -296,60 +291,11 @@ export const App: React.FC = () => {
     }
   }, [pendingApprovals, currentSessionId, workspace, workspaceGen]);
 
-  // Subscribe to real Go backend research:session_event (Vibe <-> Research Lab live sync)
-  useEffect(() => {
-    const runtime = (window as any).runtime;
-    const off = runtime?.EventsOn?.('research:session_event', (ev: any) => {
-      if (!ev || !ev.researchId) return;
-      const chatId = ev.chatSessionId || currentSessionIdRef.current;
-      if (chatId) {
-        setResearchSessionsByChat((prev) => ({ ...prev, [chatId]: ev }));
-      }
-      if (ev.experimentId) {
-        setFocusedExperimentId(ev.experimentId);
-      }
-      if (ev.status === 'RUNNING' && autoOpenResearchLab) {
-        const labMap: Record<string, 'experiments' | 'living' | 'causal' | 'resumable'> = {
-          living: 'living',
-          causal: 'causal',
-          experiments: 'experiments',
-          learning: 'resumable',
-        };
-        if (labMap[ev.lab]) setResearchSubLab(labMap[ev.lab]);
-        setMode('research');
-      }
-    });
-    return () => off?.();
-  }, [autoOpenResearchLab]);
+  const researchLinks = useResearchConversation(workspace, workspaceGen, currentSessionId);
+  const researchActivity = researchLinks.length ? (
+    <ResearchConversation key={JSON.stringify([workspace, workspaceGen, currentSessionId])} links={researchLinks} />
+  ) : undefined;
 
-  // Hydrate persisted research session link for active Vibe session from SQLite backend
-  useEffect(() => {
-    const listFn = (window as any).go?.main?.App?.ListResearchSessions;
-    if (typeof listFn !== 'function' || !currentSessionId) return;
-    let alive = true;
-    listFn(currentSessionId)
-      .then((rows: any[]) => {
-        if (!alive || !Array.isArray(rows) || rows.length === 0) return;
-        setResearchSessionsByChat((prev) => ({ ...prev, [currentSessionId]: rows[0] }));
-      })
-      .catch(() => {});
-    return () => { alive = false; };
-  }, [currentSessionId]);
-
-  const activeResearchSession = researchSessionsByChat[currentSessionId] || null;
-
-  const handleOpenResearchFromVibe = useCallback((ev: any) => {
-    const labMap: Record<string, 'experiments' | 'living' | 'causal' | 'resumable'> = {
-      living: 'living',
-      causal: 'causal',
-      experiments: 'experiments',
-      learning: 'resumable',
-    };
-    if (ev?.lab && labMap[ev.lab]) setResearchSubLab(labMap[ev.lab]);
-    if (ev?.experimentId) setFocusedExperimentId(ev.experimentId);
-    setPreviousMode('vibe');
-    setMode('research');
-  }, []);
   const [showLeftSidebar, setShowLeftSidebar] = useState(true);
   const [showTerminal, setShowTerminal] = useState(true);
   const [showRightChat, setShowRightChat] = useState(false);
@@ -373,11 +319,16 @@ export const App: React.FC = () => {
     setMode('settings');
   };
 
-  // Hiển thị thông báo toast tạm thời
-  const showToast = (msg: string) => {
-    setNotification(msg);
-    setTimeout(() => setNotification(null), 4000);
+  const notify = useCallback((message: string, title = 'Ứng dụng', kind: NotificationEntry['kind'] = 'info') => {
+    const entry: NotificationEntry = { id: ++notificationId.current, title, message, kind, time: new Date(), unread: true };
+    setNotifications(previous => [entry, ...previous].slice(0, 100));
+  }, []);
+
+  const markNotificationsRead = () => {
+    setNotifications(previous => previous.map(entry => entry.unread ? { ...entry, unread: false } : entry));
   };
+
+  const notificationsControl = <NotificationCenter entries={notifications} onMarkRead={markNotificationsRead} />;
 
   // Khởi tạo và lắng nghe cập nhật chủ đề màu sắc giao diện tức thì (Đảm bảo lưu vĩnh viễn qua SQLite)
   useEffect(() => {
@@ -549,7 +500,7 @@ export const App: React.FC = () => {
       setCheckpoints(cps);
     } catch (err) {
       console.error('Lỗi khi chuyển workspace:', err);
-      showToast(`Lỗi khi mở thư mục: ${err}`);
+      notify(`Lỗi khi mở thư mục: ${err}`);
     }
   }, [workspace]);
 
@@ -560,7 +511,7 @@ export const App: React.FC = () => {
       if (selected) {
         await switchWorkspace(selected);
         const folderName = selected.split(/[/\\]/).pop() || selected;
-        showToast(`Đã mở dự án: ${folderName}`);
+        notify(`Đã mở dự án: ${folderName}`);
       }
     } catch (err) {
       console.error('Lỗi khi mở hộp thoại:', err);
@@ -624,7 +575,7 @@ export const App: React.FC = () => {
         const cps = await WailsService.listCheckpoints();
         setCheckpoints(cps);
         const folderName = clean.split(/[/\\]/).pop() || clean;
-        showToast(`Đã mở thư mục: ${folderName}`);
+        notify(`Đã mở thư mục: ${folderName}`);
       } catch (e) {
         console.error('Lỗi khi nạp lại workspace sau khi kéo thả:', e);
       }
@@ -647,14 +598,14 @@ export const App: React.FC = () => {
         if (singleFileExts.includes(ext)) {
           handleSelectFile(target);
           setMode('ide');
-          showToast(`Đã mở tệp: ${target.split(/[/\\]/).pop()}`);
+          notify(`Đã mở tệp: ${target.split(/[/\\]/).pop()}`);
           return;
         }
 
         // 3. Nếu là thư mục dự án -> Chuyển workspace
         await switchWorkspace(target);
         const folderName = target.split(/[/\\]/).pop() || target;
-        showToast(`Đã mở thư mục: ${folderName}`);
+        notify(`Đã mở thư mục: ${folderName}`);
       }
     };
 
@@ -679,9 +630,11 @@ export const App: React.FC = () => {
             localStorage.setItem('ttgide_selected_model', nextId);
           } catch {}
         }
-        const msg = `🔄 Model ${p.fromModel || 'cũ'} bị giới hạn/lỗi (${p.reason || 'limit'}) → Đã tự xoay sang ${p.toModel || nextId} và tiếp tục chat!`;
-        setLiveStatus(msg);
-        showToast(msg);
+        const targetModel = p.toModel || nextId;
+        if (targetModel) {
+          const fromModel = p.fromModel ? `Từ ${p.fromModel} sang` : 'Đã chuyển sang';
+          notify(`${fromModel} ${targetModel} để tiếp tục yêu cầu.`, 'Đã đổi mô hình AI', 'model');
+        }
         return;
       }
       if (!evt?.sessionId || evt.sessionId.startsWith('tg_chat_') || evt.sessionId.startsWith('cron_')) return;
@@ -773,11 +726,6 @@ export const App: React.FC = () => {
         e.preventDefault();
         handleModeChange('multi-ai');
       }
-      // Ctrl+4: Research Lab
-      else if ((e.ctrlKey || e.metaKey) && e.key === '4') {
-        e.preventDefault();
-        handleModeChange('research');
-      }
       // Ctrl+M: Cycle Modes (IDE -> AI -> Multi-AI -> IDE)
       else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'm') {
         e.preventDefault();
@@ -860,12 +808,12 @@ export const App: React.FC = () => {
       if (singleFileExts.includes(ext)) {
         handleSelectFile(target);
         setMode('ide');
-        showToast(`Đã mở tệp: ${target.split(/[/\\]/).pop()}`);
+        notify(`Đã mở tệp: ${target.split(/[/\\]/).pop()}`);
         return;
       }
       await switchWorkspace(target);
       const folderName = target.split(/[/\\]/).pop() || target;
-      showToast(`Đã mở thư mục dự án: ${folderName}`);
+      notify(`Đã mở thư mục dự án: ${folderName}`);
     };
 
     try {
@@ -909,7 +857,7 @@ export const App: React.FC = () => {
       editorDiagnostic('FILE_LOAD_FAILED', { error: String(error) });
       if (selection !== editorSelection.current) return;
       setFileContent(editorClient.current.draft(filePath) ?? await WailsService.readFile(filePath).catch(() => ''));
-      showToast(`Không thể cấp quyền sửa tệp: ${String(error)}`);
+      notify(`Không thể cấp quyền sửa tệp: ${String(error)}`);
     }
   };
 
@@ -969,10 +917,10 @@ export const App: React.FC = () => {
       if(!buffer.dirty) setEditorConflict(null);
       if (activeFileRef.current === path) setFileContent(buffer.content);
       await loadFiles(path);
-      showToast(`Đã lưu tệp: ${path.split(/[/\\]/).pop()}`);
+      notify(`Đã lưu tệp: ${path.split(/[/\\]/).pop()}`);
     } catch (error) {
       setEditorConflict(String(error));
-      showToast(`Xung đột khi lưu; bản chưa lưu được giữ lại: ${String(error)}`);
+      notify(`Xung đột khi lưu; bản chưa lưu được giữ lại: ${String(error)}`);
       throw error;
     }
   };
@@ -1028,7 +976,7 @@ export const App: React.FC = () => {
         await WailsService.saveFile(clean, '');
         await loadFiles(clean);
         await handleSelectFile(clean);
-        showToast(`Đã tạo tệp: ${clean}`);
+        notify(`Đã tạo tệp: ${clean}`);
       } catch (e) {
         console.error('Lỗi tạo tệp:', e);
       }
@@ -1037,9 +985,9 @@ export const App: React.FC = () => {
 
   const handleRunTests = async () => {
     try {
-      showToast('Đang chạy kiểm thử tự động (go test ./...)...');
+      notify('Đang chạy kiểm thử tự động (go test ./...)...');
       const out = await WailsService.runCommand('go test ./...');
-      showToast(`Kiểm thử: ${out ? out.slice(0, 40) : 'Hoàn thành'}`);
+      notify(`Kiểm thử: ${out ? out.slice(0, 40) : 'Hoàn thành'}`);
     } catch (e) {
       console.error(e);
     }
@@ -1175,7 +1123,6 @@ export const App: React.FC = () => {
     if (activeFile) {
       await handleSelectFile(activeFile);
     }
-    showToast('Đã hoàn tác tin nhắn và khôi phục toàn bộ mã nguồn.');
   };
 
   const handleRollback = (id?: string) => {
@@ -1202,7 +1149,7 @@ export const App: React.FC = () => {
     if (activeFile) {
       await handleSelectFile(activeFile);
     }
-    showToast('Đã khôi phục toàn bộ file về trạng thái trước đó.');
+    notify('Đã khôi phục toàn bộ file về trạng thái trước đó.');
   };
 
   // 1-Click Apply solution from Multi-AI directly into Monaco Editor
@@ -1212,7 +1159,7 @@ export const App: React.FC = () => {
     if (activeFile) {
       try {
         await WailsService.saveFile(activeFile, solutionText);
-        showToast(`Đã lưu và áp dụng giải pháp Multi-AI vào: ${activeFile}`);
+        notify(`Đã lưu và áp dụng giải pháp Multi-AI vào: ${activeFile}`);
       } catch (err) {
         console.error('Lỗi khi lưu giải pháp:', err);
       }
@@ -1348,9 +1295,9 @@ export const App: React.FC = () => {
       const next = await WailsService.summarizeSessionForNewChat(id);
       await loadSessions();
       await handleSelectSession({ id: next.id, title: next.title });
-      showToast('Đã tạo session mới với bản tóm tắt tiếng Anh để tiếp tục công việc.');
+      notify('Đã tạo session mới với bản tóm tắt tiếng Anh để tiếp tục công việc.');
     } catch (err: any) {
-      showToast(`Không thể tóm tắt session: ${err?.message || err}`);
+      notify(`Không thể tóm tắt session: ${err?.message || err}`);
     }
   };
 
@@ -1890,7 +1837,7 @@ export const App: React.FC = () => {
         };
       })
     );
-    showToast('Đã áp dụng câu trả lời vào phiên chat.');
+    notify('Đã áp dụng câu trả lời vào phiên chat.');
     if (currentSessionId && updatedMultiArena) {
       await WailsService.saveMessage(
         msgId,
@@ -2448,7 +2395,7 @@ export const App: React.FC = () => {
     if (commandTabs[command]) { handleOpenSettings(commandTabs[command]); return; }
     // Nếu có session khác đang chạy, thông báo rõ ràng cho người dùng thay vì chèn nhầm
     if (chatLoading && runningSessionId && runningSessionId !== currentSessionId) {
-      showToast('⚠️ Phiên khác đang chạy. Vui lòng dừng hoặc chờ phiên hiện tại hoàn thành.');
+      notify('Phiên khác đang chạy. Vui lòng dừng hoặc chờ phiên hiện tại hoàn thành.');
       return;
     }
 
@@ -2496,7 +2443,7 @@ export const App: React.FC = () => {
       setChatMessages((prev) => [...prev, steerMsg]);
       WailsService.saveMessage(steerMsgId, thisSessionId, 'user', text, JSON.stringify({ files, images })).catch(() => {});
       WailsService.steerAgent(thisSessionId, promptWithImages || text);
-      showToast('⚡ Đã gửi chỉ dẫn bổ sung vào phiên đang chạy!');
+      notify('Đã gửi chỉ dẫn bổ sung vào phiên đang chạy!');
       return;
     }
 
@@ -2611,8 +2558,6 @@ export const App: React.FC = () => {
             onSummarizeSession={handleSummarizeSession}
             onOpenCommandPalette={() => setShowCommandPalette(true)}
             onOpenSettings={(tab?: string) => handleOpenSettings(tab || 'providers')}
-            researchSubLab={researchSubLab}
-            onSelectResearchSubLab={setResearchSubLab}
             assistantSessions={assistantSessions}
             currentAssistantSessionId={currentAssistantSessionId}
             onSelectAssistantSession={(sessId) => {
@@ -2664,14 +2609,18 @@ export const App: React.FC = () => {
                 onJumpToEntry={handleJumpToTimelineEntry}
                 onInspectEntry={(entry) => {
                   if (entry.toolCall) {
+                    const call = entry.toolCall;
+                    const isResearch = Object.prototype.hasOwnProperty.call(researchToolLabels, call.name);
+                    const isDiscovery = call.name === 'tool_search' || call.name === 'tool_describe';
+                    const summary = isResearch
+                      ? 'Mở mục Nghiên cứu trong hội thoại để xem kết quả và bằng chứng đã ghi nhận.'
+                      : isDiscovery ? 'Công cụ dùng để tìm hoặc đọc mô tả khả năng cần cho yêu cầu.' : undefined;
                     setScopedDetailsPayload({
                       kind: 'tool',
-                      title: entry.title,
+                      title: isResearch ? researchToolLabels[call.name] : entry.title,
                       subtitle: entry.detail,
-                      content:
-                        typeof entry.toolCall.result === 'string'
-                          ? entry.toolCall.result
-                          : JSON.stringify(entry.toolCall.arguments || entry.toolCall, null, 2),
+                      content: summary ?? (typeof call.result === 'string'
+                        ? call.result : JSON.stringify(call.arguments || call, null, 2)),
                       meta: {
                         'Công cụ': entry.toolCall.name,
                         'Lượt': entry.turnIndex,
@@ -2730,34 +2679,8 @@ export const App: React.FC = () => {
                   Thả thư mục dự án vào đây để mở (Open Workspace)
                 </div>
                 <div style={{ fontSize: '13px', color: 'var(--ttg-text-secondary)' }}>
-                  Toàn bộ giao diện Vibe, Code, Assistant & Research Lab sẽ chuyển sang dự án mới
+                  Các hội thoại và công cụ sẽ chuyển sang dự án mới
                 </div>
-              </div>
-            )}
-
-            {notification && (
-              <div
-                role="status"
-                style={{
-                  position: 'fixed',
-                  bottom: '20px',
-                  right: '20px',
-                  background: 'var(--ttg-bg-elevated)',
-                  border: '1px solid var(--ttg-border-default)',
-                  boxShadow: 'var(--ttg-shadow-lg)',
-                  borderRadius: '10px',
-                  padding: '9px 14px',
-                  color: 'var(--ttg-text-primary)',
-                  fontSize: '12.5px',
-                  fontWeight: 500,
-                  zIndex: 9999,
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                }}
-              >
-                <ArrowDownCircle size={15} style={{ color: 'var(--ttg-accent)' }} />
-                <span>{notification}</span>
               </div>
             )}
 
@@ -2775,12 +2698,14 @@ export const App: React.FC = () => {
           <AssistantWindow
             key={workspace}
             embeddedInShell
+            notificationControl={notificationsControl}
             onSessionsSync={handleAssistantSessionsSync}
             onBack={() => void handleModeChange('vibe')}
           />
         )}
         <div style={{ height: '100%', width: '100%', display: mode === 'vibe' ? 'flex' : 'none', flexDirection: 'column', minHeight: 0 }}>
           <VibeMode
+            notificationControl={mode === 'vibe' ? notificationsControl : undefined}
             workspace={workspace}
             toolCount={tools.length}
             skillCount={skills.length}
@@ -2831,8 +2756,7 @@ export const App: React.FC = () => {
             onRemoveArenaCol={handleRemoveArenaCol}
             onAnswerArenaQuestion={handleAnswerArenaQuestion}
             detailsOpen={hasDrawerOpen}
-            activeResearchSession={activeResearchSession}
-            onOpenResearchSession={handleOpenResearchFromVibe}
+            researchActivity={mode === 'vibe' ? researchActivity : undefined}
             onInspectDetails={setScopedDetailsPayload}
             onToggleTimeline={() => {
               if (timelineDrawerOpen) {
@@ -2859,13 +2783,15 @@ export const App: React.FC = () => {
                   content: modifiedFiles.join('\n'),
                 });
               } else {
-                showToast('Chưa có công cụ, diff hoặc tệp cần kiểm tra trong phiên này.');
+                notify('Chưa có công cụ, diff hoặc tệp cần kiểm tra trong phiên này.');
               }
             }}
           />
         </div>
         <div style={{ height: '100%', width: '100%', display: mode === 'ide' ? 'flex' : 'none', flexDirection: 'column', minHeight: 0 }}>
           <IDEMode
+            notificationControl={mode === 'ide' ? notificationsControl : undefined}
+            researchActivity={mode === 'ide' ? researchActivity : undefined}
             workspace={workspace}
             files={files}
             activeFile={activeFile}
@@ -2931,22 +2857,11 @@ export const App: React.FC = () => {
             }}
           />
         </div>
-        {mode === 'research' && (
-          <div style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }} data-testid="research-workspace">
-            <ExperimentLab
-              activeLab={researchSubLab}
-              onActiveLabChange={setResearchSubLab}
-              focusedExperimentId={focusedExperimentId}
-              onBackToVibe={() => setMode('vibe')}
-              onInspectEvidence={(title, content) =>
-                setScopedDetailsPayload({ kind: 'evidence', title, subtitle: 'Bằng chứng Phòng nghiên cứu', content })
-              }
-            />
-          </div>
-        )}
         {mode === 'multi-ai' && (
           <div style={{ height: '100%', width: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }} data-testid="multi-ai-workspace">
             <MultiAIMode
+              notificationControl={notificationsControl}
+              onNotify={message => notify(message, 'Đối chiếu mô hình')}
               workspace={workspace}
               activeFile={activeFile}
               onApplyToEditor={handleApplySolutionFromMultiAI}

@@ -4,7 +4,7 @@
 // LIÊN KẾT: Được import khắp frontend (App.tsx, wailsBridge.ts, các component modes/agent).
 // ============================================================================
 
-export type AppMode = 'ide' | 'vibe' | 'multi-ai' | 'assistant' | 'research' | 'settings';
+export type AppMode = 'ide' | 'vibe' | 'multi-ai' | 'assistant' | 'settings';
 
 export type AgentStatus =
   | 'idle'

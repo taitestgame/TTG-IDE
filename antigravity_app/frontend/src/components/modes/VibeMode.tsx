@@ -80,6 +80,7 @@ import { isBinaryFile } from '../../services/fileKinds';
 
 // [VibeModeProps] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho vibe mode props | Liên kết: frontend/src/components/modes/VibeMode.tsx.
 interface VibeModeProps {
+  notificationControl?: React.ReactNode;
   onTriggerAgent?: (prompt: string, verifyCmd?: string, sessionId?: string) => Promise<Plan>;
   onRollback: () => void;
   onAnswerQuestion?: (answer: string) => void;
@@ -136,24 +137,14 @@ interface VibeModeProps {
   onRemoveArenaCol?: (msgId: string, colId: string) => void;
   onAnswerArenaQuestion?: (msgId: string, modelId: string, questionSessionId: string, answer: string) => void;
   detailsOpen?: boolean;
-  activeResearchSession?: {
-    researchId: string;
-    chatSessionId?: string;
-    lab?: string;
-    toolName?: string;
-    status: string;
-    summary?: string;
-    experimentId?: string;
-    oracleDigest?: string;
-    winner?: string;
-  } | null;
-  onOpenResearchSession?: (ev: any) => void;
+  researchActivity?: React.ReactNode;
   onInspectDetails?: (payload: DetailsDrawerPayload | null) => void;
   onToggleDetails?: () => void;
   onToggleTimeline?: () => void;
 }
 
 export const VibeMode: React.FC<VibeModeProps> = ({
+  notificationControl,
   onTriggerAgent,
   onRollback,
   onAnswerQuestion,
@@ -207,8 +198,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
   onRemoveArenaCol,
   onAnswerArenaQuestion,
   detailsOpen = false,
-  activeResearchSession = null,
-  onOpenResearchSession,
+  researchActivity,
   onInspectDetails,
   onToggleDetails,
   onToggleTimeline,
@@ -888,6 +878,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
               >
                 <Plus size={15} />
               </button>
+              {notificationControl}
             </>
           }
           detailsOpen={detailsOpen}
@@ -901,49 +892,6 @@ export const VibeMode: React.FC<VibeModeProps> = ({
           {loading && <span className="vibe-operation-time">{liveSeconds}s</span>}
           {loading && <button type="button" onClick={onCancelChat} className="vibe-operation-stop"><Square size={10} />Dừng</button>}
         </div>}
-
-        {/* Real Backend-Driven Research Lab Sync Bar (Only appears when Agent triggers Research Lab) */}
-        {activeResearchSession && (
-          <div
-            data-testid="vibe-research-sync-bar"
-            role="status"
-            style={{
-              margin: '0 auto 6px',
-              width: 'min(748px, calc(100% - 32px))',
-              padding: '8px 12px',
-              borderRadius: '10px',
-              border: '1px solid var(--ttg-border-default)',
-              background: 'var(--ttg-bg-sidebar)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px',
-              fontSize: '12px',
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-              <span className="ttg-badge ttg-badge-accent">{activeResearchSession.status}</span>
-              <span style={{ color: 'var(--ttg-text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeResearchSession.summary || activeResearchSession.toolName}
-              </span>
-              {activeResearchSession.oracleDigest && (
-                <code style={{ fontSize: 10.5, color: 'var(--ttg-text-muted)' }}>
-                  oracle:{activeResearchSession.oracleDigest.slice(0, 8)}
-                </code>
-              )}
-            </div>
-            {onOpenResearchSession && (
-              <button
-                type="button"
-                className="ttg-btn"
-                style={{ height: 26, padding: '0 9px', fontSize: 11.5 }}
-                onClick={() => onOpenResearchSession(activeResearchSession)}
-              >
-                Xem Phòng nghiên cứu
-              </button>
-            )}
-          </div>
-        )}
 
         {/* Middle Scrollable Conversation Stream (Halyard 748px content width) */}
         <div style={{ flex: 1, width: '100%', display: 'flex', position: 'relative', overflow: 'hidden', minHeight: 0 }}>
@@ -1246,6 +1194,8 @@ export const VibeMode: React.FC<VibeModeProps> = ({
                 );
               })
             )}
+
+            {researchActivity}
 
             {/* Antigravity Live Trajectory Stream (Khung AI Solo Live) */}
             {loading && !isArenaActive && !conversationMessages[conversationMessages.length - 1]?.multiArena && (

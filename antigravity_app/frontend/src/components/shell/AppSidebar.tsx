@@ -2,23 +2,19 @@
 // TỆP: frontend/src/components/shell/AppSidebar.tsx
 // MỤC ĐÍCH: Single Left Sidebar theo ngữ cảnh V3:
 //           - Code Mode: Mode Switcher nhỏ gọn (TTG · Lập trình ▼) + CodeSidebarContent (Tệp|Tìm|Git)
-//           - Research Lab: Danh mục Lab duy nhất với icon riêng biệt từng chức năng
 //           - Vibe / Trợ lý / Đa mô hình: Điều hướng Halyard + nội dung ngữ cảnh
 // ============================================================================
 
 import React, { memo, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
-  Bug,
   ChevronDown,
   ChevronRight,
   Clock3,
   Code2,
   Eye,
   EyeOff,
-  FlaskConical,
   FolderOpen,
-  GitBranch,
   History,
   Layers,
   Maximize2,
@@ -41,7 +37,7 @@ import {
 import { AppMode } from '../../types';
 import { WailsService } from '../../services/wailsBridge';
 import { VI } from '../../services/i18n';
-import { RESEARCH_SUB_LABS, ResearchSubLabId, WORKSPACE_ROUTES } from '../../services/navigation';
+import { WORKSPACE_ROUTES } from '../../services/navigation';
 import { CodeSidebarContent } from '../filetree/CodeSidebarContent';
 
 export interface SidebarSessionItem {
@@ -74,8 +70,6 @@ export interface AppSidebarProps {
   onSummarizeSession?: (id: string) => void | Promise<void>;
   onOpenCommandPalette: () => void;
   onOpenSettings: (tab?: string) => void;
-  researchSubLab?: ResearchSubLabId;
-  onSelectResearchSubLab?: (sub: ResearchSubLabId) => void;
   assistantSessions?: SidebarSessionItem[];
   currentAssistantSessionId?: string;
   onSelectAssistantSession?: (id: string) => void;
@@ -106,8 +100,6 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
   onSummarizeSession,
   onOpenCommandPalette,
   onOpenSettings,
-  researchSubLab = 'experiments',
-  onSelectResearchSubLab,
   assistantSessions = [],
   currentAssistantSessionId = '',
   onSelectAssistantSession,
@@ -209,18 +201,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
     { id: 'vibe', label: WORKSPACE_ROUTES.vibe.label, icon: <Terminal size={15} strokeWidth={1.75} />, shortcut: WORKSPACE_ROUTES.vibe.shortcut },
     { id: 'ide', label: WORKSPACE_ROUTES.ide.label, icon: <Code2 size={15} strokeWidth={1.75} />, shortcut: WORKSPACE_ROUTES.ide.shortcut },
     { id: 'assistant', label: WORKSPACE_ROUTES.assistant.label, icon: <Sparkles size={15} strokeWidth={1.75} />, shortcut: WORKSPACE_ROUTES.assistant.shortcut },
-    { id: 'research', label: WORKSPACE_ROUTES.research.label, icon: <FlaskConical size={15} strokeWidth={1.75} />, shortcut: WORKSPACE_ROUTES.research.shortcut },
     { id: 'multi-ai', label: WORKSPACE_ROUTES['multi-ai'].label, icon: <Layers size={15} strokeWidth={1.75} />, shortcut: WORKSPACE_ROUTES['multi-ai'].shortcut },
   ];
-
-  const researchIcon = (key: ResearchSubLabId) => {
-    switch (key) {
-      case 'living': return <Network size={14} strokeWidth={1.75} />;
-      case 'causal': return <Bug size={14} strokeWidth={1.75} />;
-      case 'resumable': return <History size={14} strokeWidth={1.75} />;
-      default: return <FlaskConical size={14} strokeWidth={1.75} />;
-    }
-  };
 
   const themeTitle =
     themePreset === 'halyard-light'
@@ -395,35 +377,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
           {/* 5. Contextual Scrollable Region */}
           {!collapsed && (
             <div className="ttg-sidebar-region">
-              {mode === 'research' && onSelectResearchSubLab ? (
-                <div className="ttg-workspace-group" aria-label="Danh mục Phòng nghiên cứu" data-testid="research-sidebar-nav">
-                  <div className="ttg-sidebar-section-label">
-                    <span>Danh mục nghiên cứu</span>
-                  </div>
-                  {RESEARCH_SUB_LABS.map((sub) => (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      className="ttg-sidebar-nav-item ttg-sidebar-sub-item"
-                      aria-current={researchSubLab === sub.id ? 'page' : undefined}
-                      onClick={() => onSelectResearchSubLab(sub.id)}
-                      title={sub.shortDesc}
-                    >
-                      {researchIcon(sub.id)}
-                      <span className="ttg-sidebar-nav-label">{sub.label}</span>
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="ttg-sidebar-nav-item ttg-sidebar-sub-item"
-                    onClick={() => onModeChange('ide')}
-                    title="Phân tích tác động tích hợp trực tiếp trong trình soạn thảo Lập trình"
-                  >
-                    <GitBranch size={14} strokeWidth={1.75} />
-                    <span className="ttg-sidebar-nav-label">{VI.research.labs.impact}</span>
-                  </button>
-                </div>
-              ) : mode === 'assistant' ? (
+              {mode === 'assistant' ? (
                 <div className="ttg-workspace-group" data-testid="assistant-sidebar-context">
                   <div className="ttg-sidebar-section-label">
                     <span>Quản lý Trợ lý</span>

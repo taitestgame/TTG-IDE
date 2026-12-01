@@ -1,0 +1,127 @@
+.ttg-research-conversation {
+  min-width: 0;
+  margin: 12px 0;
+  color: var(--ttg-text-primary);
+}
+
+.ttg-research-conversation > h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ttg-research-conversation > h3 svg {
+  color: var(--ttg-accent);
+}
+
+.ttg-research-entry {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 9px;
+  background: var(--ttg-bg-surface);
+  overflow-wrap: anywhere;
+}
+
+.ttg-research-entry-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+
+.ttg-research-entry h4,
+.ttg-research-entry p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ttg-research-entry p {
+  margin-top: 6px;
+  color: var(--ttg-text-secondary);
+}
+
+.ttg-research-status,
+.ttg-research-conversation summary {
+  color: var(--ttg-text-secondary);
+  font-size: 11px;
+}
+
+.ttg-research-status[data-status='RUNNING'] {
+  color: var(--ttg-accent);
+}
+
+.ttg-research-status[data-status='FAILED'] {
+  color: var(--ttg-danger);
+}
+
+.ttg-research-conversation summary {
+  cursor: pointer;
+  width: fit-content;
+  margin-top: 8px;
+}
+
+.ttg-research-conversation summary:hover {
+  color: var(--ttg-text-primary);
+}
+
+.ttg-research-detail {
+  margin-top: 8px;
+  border-top: 1px solid var(--ttg-border-subtle);
+}
+
+.ttg-research-detail dl {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--ttg-text-secondary);
+}
+
+.ttg-research-detail dl div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+}
+
+.ttg-research-detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ttg-research-trials {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+
+.ttg-research-trials li {
+  display: grid;
+  gap: 3px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--ttg-border-subtle);
+  font-size: 11px;
+}
+
+.ttg-research-digest {
+  color: var(--ttg-text-muted);
+}
+
+.ttg-research-diff {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 11px;
+  white-space: pre;
+}
+
+.ttg-research-earlier .ttg-research-entry {
+  margin-top: 6px;
+}

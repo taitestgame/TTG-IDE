@@ -49,9 +49,12 @@ test('Phase 2 Structural Acceptance Gate: Halyard 3-column WorkbenchShell & layo
     'DetailsDrawer must be closed by default'
   );
 
-  // 9 & 10. Research Lab and Multi-AI directly in primary navigation
-  assert.match(types, /'research'/, 'AppMode must include first-class research mode');
-  assert.match(sidebar, /id:\s*'research'/, 'Primary navigation must expose Research Lab directly');
+  // 9 & 10. Research lives in chat; Multi-AI stays in primary navigation.
+  assert.doesNotMatch(types, /^export type AppMode.*'research'/m);
+  assert.doesNotMatch(sidebar, /id:\s*'research'|research-sidebar-nav/);
+  assert.match(app, /useResearchConversation\(workspace, workspaceGen, currentSessionId\)/);
+  assert.match(vibe, /\{researchActivity\}/);
+  assert.match(ide, /researchActivity=\{researchActivity\}/);
   assert.match(sidebar, /id:\s*'multi-ai'/, 'Primary navigation must expose Multi-AI directly');
 
   // 11. Code Mode has local editor status (not global footer)

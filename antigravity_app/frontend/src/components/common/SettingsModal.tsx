@@ -7,6 +7,7 @@
 import NotchSettings from './NotchSettings';
 import { THEME_PRESETS } from '../../services/themes';
 import React, { useState, useEffect, useRef } from 'react';
+const DeveloperResearchTools = React.lazy(() => import('../experiments/DeveloperResearchTools'));
 import {
   X,
   Cpu,
@@ -379,6 +380,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTab>(
     (initialTab === 'vibe' ? 'appearance' : initialTab as SettingsTab) || 'providers'
   );
+  const [developerMode, setDeveloperMode] = useState(false);
 
   useEffect(() => {
     if (initialTab) {
@@ -2355,6 +2357,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-page" style={{ padding: '24px', overflowY: 'auto' }}>
                 <h3 style={{ fontSize: '16px', fontWeight: 700, margin: '0 0 4px 0', color: 'var(--ag-text-primary)' }}>Khởi động & Hành vi Ứng dụng</h3>
                 <p style={{ fontSize: '12px', color: 'var(--ag-text-secondary)', marginBottom: '20px' }}>Tùy biến hành vi khởi động, công cụ tương tác và trải nghiệm người dùng trong IDE.</p>
+
+                <div style={{ marginBottom: 20 }}>
+                  <label style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+                    <input type="checkbox" checked={developerMode} onChange={event => setDeveloperMode(event.target.checked)} />
+                    Chế độ nhà phát triển
+                  </label>
+                  {developerMode && <React.Suspense fallback={<p>Đang tải công cụ kiểm thử…</p>}><DeveloperResearchTools /></React.Suspense>}
+                </div>
 
                 <div style={{ marginBottom: '20px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '14px', padding: '16px' }}>
                   <label style={{ fontSize: '12.5px', color: 'var(--ag-text-primary)', display: 'block', marginBottom: '8px', fontWeight: 600 }}>

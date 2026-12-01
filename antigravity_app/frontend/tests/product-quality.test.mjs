@@ -65,7 +65,7 @@ test('ConversationTimeline & Motion System: activity timeline and reduced-motion
 });
 
 
-test('V3 Hard Acceptance Gate: Code Mode single sidebar, Vibe icon-only Activity, Assistant clean empty, Research single nav, Settings workspace', () => {
+test('V3 Hard Acceptance Gate: Code Mode single sidebar, Vibe icon-only Activity, Assistant clean empty, research in chat, Settings workspace', () => {
   const ide = read('src/components/modes/IDEMode.tsx');
   const sidebar = read('src/components/shell/AppSidebar.tsx');
   const vibe = read('src/components/modes/VibeMode.tsx');
@@ -94,7 +94,10 @@ test('V3 Hard Acceptance Gate: Code Mode single sidebar, Vibe icon-only Activity
   assert.doesNotMatch(asst, /TRUNG TÂM ĐIỀU PHỐI TTG IDE · RAG TỰ ĐỘNG/);
   assert.doesNotMatch(asst, /className="asst-bridge-strip"/);
 
-  // 5. Research Lab has single sidebar nav (no top ttg-research-tabs) & Create Experiment dialog
+  // 5. Research lives in chat. Manual experiment creation remains in developer tools.
+  assert.doesNotMatch(sidebar, /research-sidebar-nav/);
+  assert.doesNotMatch(app, /research-workspace|setMode\('research'\)/);
+  assert.match(read('src/components/common/SettingsModal.tsx'), /developerMode && <React.Suspense/);
   assert.doesNotMatch(lab, /className="ttg-research-tabs"/);
   assert.match(lab, /data-testid="research-create-btn"/);
 

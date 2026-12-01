@@ -56,6 +56,7 @@ import { SafetyGateModal } from './SafetyGateModal';
 
 // [AgentChatPanelProps] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho Agent tự hành chat bảng điều khiển (Panel) props | Liên kết: frontend/src/components/agent/AgentChatPanel.tsx.
 interface AgentChatPanelProps {
+  researchActivity?: React.ReactNode;
   width?: number;
   onTriggerAgent?: (prompt: string, verifyCmd?: string, sessionId?: string) => Promise<Plan>;
   checkpoints: Checkpoint[];
@@ -100,6 +101,7 @@ interface AgentChatPanelProps {
 }
 
 export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
+  researchActivity,
   width = 400,
   onTriggerAgent,
   checkpoints,
@@ -950,6 +952,8 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               </div>
               );
             })}
+
+            {researchActivity}
 
             {/* Antigravity Trajectory Stream (Live) */}
             {loading && (

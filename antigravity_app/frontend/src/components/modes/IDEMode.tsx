@@ -30,6 +30,8 @@ import { PendingQuestionData } from '../agent/QuestionCard';
 
 // [IDEModeProps] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho ide mode props | Liên kết: frontend/src/components/modes/IDEMode.tsx.
 interface IDEModeProps {
+  notificationControl?: React.ReactNode;
+  researchActivity?: React.ReactNode;
   workspace?: string;
   files: string[];
   activeFile: string;
@@ -96,6 +98,8 @@ interface IDEModeProps {
 }
 
 export const IDEMode: React.FC<IDEModeProps> = ({
+  notificationControl,
+  researchActivity,
   workspace,
   files,
   activeFile,
@@ -365,6 +369,7 @@ export const IDEMode: React.FC<IDEModeProps> = ({
 
           {/* Right: Single Unified Layout Toolbar */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+            {notificationControl}
             {activeFile.endsWith('.go') && (
               <>
                 <select
@@ -631,6 +636,7 @@ export const IDEMode: React.FC<IDEModeProps> = ({
           />
 
           <AgentChatPanel
+            researchActivity={researchActivity}
             width={chatWidth}
             files={files}
             onTriggerAgent={onTriggerAgent}

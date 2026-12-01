@@ -31,6 +31,8 @@ import { VI } from '../../services/i18n';
 import './MultiAIMode.css';
 
 interface MultiAIModeProps {
+  notificationControl?: React.ReactNode;
+  onNotify: (message: string) => void;
   workspace?: string;
   activeFile?: string;
   onApplyToEditor?: (content: string) => void;
@@ -67,6 +69,8 @@ const DEFAULT_MODELS = [
 ];
 
 export const MultiAIMode: React.FC<MultiAIModeProps> = ({
+  notificationControl,
+  onNotify,
   activeFile,
   onApplyToEditor,
   onClose,
@@ -77,7 +81,6 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
   const [isRunning, setIsRunning] = useState(false);
   const [activeModelConfigs, setActiveModelConfigs] = useState<MultiAIConfig[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [notification, setNotification] = useState<string | null>(null);
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [isNarrow, setIsNarrow] = useState<boolean>(() => (typeof window !== 'undefined' ? window.innerWidth < 960 : false));
   const [activeTabId, setActiveTabId] = useState<string>('arena-col-1');
@@ -195,11 +198,6 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
     [columns.length]
   );
 
-  const showToast = (msg: string) => {
-    setNotification(msg);
-    setTimeout(() => setNotification(null), 3000);
-  };
-
   const resolveModelConfig = (modelId: string, name: string): MultiAIConfig =>
     activeModelConfigs.find((item) => item.id === modelId || item.model === modelId) || {
       id: modelId,
@@ -211,7 +209,7 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
 
   const handleAddColumn = () => {
     if (columns.length >= 4) {
-      showToast(VI.multiAi.maxModelsToast);
+      onNotify(VI.multiAi.maxModelsToast);
       return;
     }
     const nextIdx = columns.length;
@@ -231,7 +229,7 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
 
   const handleRemoveColumn = (id: string) => {
     if (columns.length <= 1) {
-      showToast(VI.multiAi.minModelsToast);
+      onNotify(VI.multiAi.minModelsToast);
       return;
     }
     const nextCols = columns.filter((c) => c.id !== id);
@@ -259,7 +257,7 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
         filesDeleted: undefined,
       }))
     );
-    showToast('Đã làm sạch toàn bộ kết quả đối chiếu.');
+    onNotify('Đã làm sạch toàn bộ kết quả đối chiếu.');
   };
 
   const handleCopyOutput = (text: string, id: string) => {
@@ -329,7 +327,7 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
 
   const handleRunSingle = async (colId: string) => {
     if (!sharedPrompt.trim()) {
-      showToast('Vui lòng nhập câu hỏi chung trước khi chạy.');
+      onNotify('Vui lòng nhập câu hỏi chung trước khi chạy.');
       textareaRef.current?.focus();
       return;
     }
@@ -401,11 +399,11 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
       if (runId) await WailsService.cancelMultiAIRun(runId);
       setIsRunning(false);
       setColumns((prev) => prev.map((item) => (item.status === 'running' ? { ...item, status: 'idle' } : item)));
-      showToast('Đã gửi yêu cầu dừng toàn bộ tiến trình đối chiếu.');
+      onNotify('Đã gửi yêu cầu dừng toàn bộ tiến trình đối chiếu.');
       return;
     }
     if (!sharedPrompt.trim()) {
-      showToast('Vui lòng nhập câu hỏi chung trước khi chạy đối chiếu.');
+      onNotify('Vui lòng nhập câu hỏi chung trước khi chạy đối chiếu.');
       textareaRef.current?.focus();
       return;
     }
@@ -459,9 +457,9 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
           };
         })
       );
-      showToast('Hoàn tất đối chiếu đa mô hình trong sandbox riêng biệt.');
+      onNotify('Hoàn tất đối chiếu đa mô hình trong sandbox riêng biệt.');
     } catch (err: any) {
-      if (activeRunRef.current === runId) showToast(err?.message || 'Đối chiếu đa mô hình thất bại.');
+      if (activeRunRef.current === runId) onNotify(err?.message || 'Đối chiếu đa mô hình thất bại.');
     } finally {
       await WailsService.endMultiAIRun(runId).catch(() => {});
       if (activeRunRef.current === runId) {
@@ -483,12 +481,6 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
 
   return (
     <div className="ttg-multiai" data-testid="multi-ai-root">
-      {notification && (
-        <div className="ttg-multiai-toast ttg-animate-popover" role="status">
-          {notification}
-        </div>
-      )}
-
       {/* 1. Unified Multi-AI Workspace Header (Synchronized with Sidebar Nav — BUG-UI-04) */}
       <header className="ttg-multiai-header" data-testid="multi-ai-header">
         <div className="ttg-multiai-title-group">
@@ -498,6 +490,7 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
         </div>
 
         <div className="ttg-multiai-header-actions">
+          {notificationControl}
           <button type="button" className="ttg-btn ttg-btn-ghost" onClick={handleClearAll} title="Làm sạch toàn bộ phản hồi">
             <RotateCcw size={13} />
             <span>{VI.actions.clear}</span>
@@ -615,7 +608,7 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
                             className="ttg-sidebar-icon-btn"
                             onClick={() => {
                               onApplyToEditor(col.output!);
-                              showToast(`Đã áp dụng kết quả từ ${col.name} vào trình soạn thảo.`);
+                              onNotify(`Đã áp dụng kết quả từ ${col.name} vào trình soạn thảo.`);
                             }}
                             title={VI.multiAi.applyToEditor}
                           >
@@ -636,9 +629,9 @@ export const MultiAIMode: React.FC<MultiAIModeProps> = ({
                           onClick={async () => {
                             try {
                               await WailsService.selectMultiAISolution(col.arenaSessionId!, col.arenaSelectionId || col.model);
-                              showToast(`Đã áp dụng thay đổi từ sandbox của ${col.name}.`);
+                              onNotify(`Đã áp dụng thay đổi từ sandbox của ${col.name}.`);
                             } catch (err: any) {
-                              showToast(err?.message || 'Không thể áp dụng thay đổi từ sandbox.');
+                              onNotify(err?.message || 'Không thể áp dụng thay đổi từ sandbox.');
                             }
                           }}
                           title={VI.multiAi.applySandbox}

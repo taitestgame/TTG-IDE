@@ -145,10 +145,12 @@ function Modal({ title, wide, close, children }: { title: string; wide?: boolean
 export default function AssistantWindow({
   onBack,
   embeddedInShell = false,
+  notificationControl,
   onSessionsSync,
 }: {
   onBack: () => void;
   embeddedInShell?: boolean;
+  notificationControl?: React.ReactNode;
   onSessionsSync?: (sessions: Row[], currentId: string) => void;
 }) {
   const [info, setInfo] = useState<any>(null);
@@ -689,6 +691,7 @@ export default function AssistantWindow({
               {id.startsWith('tg_chat_') ? ' · Telegram' : ''}
             </span>
             <span className="asst-spacer" />
+            {notificationControl}
             <button
               type="button"
               className="ttg-sidebar-icon-btn"

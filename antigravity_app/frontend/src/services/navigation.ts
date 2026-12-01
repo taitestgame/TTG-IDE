@@ -16,7 +16,7 @@ export interface WorkspaceRouteMeta {
   subtitle: string;
   shortcut?: string;
   supportsInspector: boolean;
-  defaultFocus: 'conversation' | 'editor' | 'research' | 'comparison' | 'settings';
+  defaultFocus: 'conversation' | 'editor' | 'comparison' | 'settings';
 }
 
 export const WORKSPACE_ROUTES: Record<AppMode, WorkspaceRouteMeta> = {
@@ -47,15 +47,6 @@ export const WORKSPACE_ROUTES: Record<AppMode, WorkspaceRouteMeta> = {
     supportsInspector: true,
     defaultFocus: 'conversation',
   },
-  research: {
-    id: 'research',
-    label: VI.nav.research,
-    title: VI.research.title,
-    subtitle: VI.research.subtitle,
-    shortcut: 'Ctrl+4',
-    supportsInspector: true,
-    defaultFocus: 'research',
-  },
   'multi-ai': {
     id: 'multi-ai',
     label: VI.nav.multiAi,
@@ -76,7 +67,7 @@ export const WORKSPACE_ROUTES: Record<AppMode, WorkspaceRouteMeta> = {
   },
 };
 
-export const PRIMARY_NAV_ORDER: AppMode[] = ['vibe', 'ide', 'assistant', 'research', 'multi-ai'];
+export const PRIMARY_NAV_ORDER: AppMode[] = ['vibe', 'ide', 'assistant', 'multi-ai'];
 
 export interface ResearchSubLabMeta {
   id: ResearchSubLabId;

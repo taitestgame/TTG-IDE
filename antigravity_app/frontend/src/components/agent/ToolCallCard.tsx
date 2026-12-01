@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import { ToolCall } from '../../types';
 import { WailsService } from '../../services/wailsBridge';
+import { researchToolLabels } from '../../services/researchConversation';
 
 // [ToolCallCardProps] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho công cụ (Tool Call) call card props | Liên kết: frontend/src/components/agent/ToolCallCard.tsx.
 interface ToolCallCardProps {
@@ -54,6 +55,11 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
 
   if (dismissed) {
     return null;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(researchToolLabels, toolCall.name)) {
+    const status = toolCall.isError ? 'Thất bại' : isExecuting || toolCall.result === undefined ? 'Đang chạy' : 'Đã kết thúc';
+    return <p className="ttg-research-status">{researchToolLabels[toolCall.name]} · {status}</p>;
   }
 
   const handleCopy = (text: string, e?: React.MouseEvent) => {
