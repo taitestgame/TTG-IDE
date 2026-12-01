@@ -7,8 +7,11 @@
 package context
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,6 +35,83 @@ type Engine struct {
 	extraSkillRoots []string
 	learningMu      sync.RWMutex
 	learningMgr     *LearningManager
+	sourceFPFunc    func(string) string
+}
+
+// SetSourceFingerprintFunc overrides workspace source fingerprint computation used for L03 staleness filtering.
+func (e *Engine) SetSourceFingerprintFunc(fn func(string) string) {
+	if e == nil {
+		return
+	}
+	e.learningMu.Lock()
+	e.sourceFPFunc = fn
+	e.learningMu.Unlock()
+}
+
+// computeWorkspaceSourceFingerprint computes the canonical ws_source_v1 digest matching
+// agent.ComputeWorkspaceSourceFingerprint when the workspace contains source files.
+// Returns "" for empty workspaces (no non-ignored source files) so empty-workspace unit
+// fixtures with synthetic fingerprints are not falsely invalidated.
+func (e *Engine) computeWorkspaceSourceFingerprint(wsRoot string) string {
+	if e != nil {
+		e.learningMu.RLock()
+		fn := e.sourceFPFunc
+		e.learningMu.RUnlock()
+		if fn != nil {
+			return strings.TrimSpace(fn(wsRoot))
+		}
+	}
+	root := strings.TrimSpace(wsRoot)
+	if root == "" {
+		return ""
+	}
+	skipDirs := map[string]bool{
+		".git": true, ".ttgide": true, "node_modules": true, "build": true, "dist": true, "bin": true, "tmp": true,
+	}
+	var entries []string
+	const maxFiles = 500
+	const maxFileBytes = 1 << 20
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if len(entries) >= maxFiles {
+			return fs.SkipAll
+		}
+		rel, rErr := filepath.Rel(root, p)
+		if rErr != nil {
+			return nil
+		}
+		info, iErr := d.Info()
+		if iErr != nil {
+			return nil
+		}
+		if info.Size() <= maxFileBytes {
+			if raw, readErr := os.ReadFile(p); readErr == nil {
+				sum := sha256.Sum256(raw)
+				entries = append(entries, fmt.Sprintf("%s:%d:%x", filepath.ToSlash(rel), info.Size(), sum[:]))
+				return nil
+			}
+		}
+		entries = append(entries, fmt.Sprintf("%s:%d:%d", filepath.ToSlash(rel), info.Size(), info.ModTime().UnixNano()))
+		return nil
+	})
+	if len(entries) == 0 {
+		return ""
+	}
+	sort.Strings(entries)
+	h := sha256.New()
+	_, _ = h.Write([]byte("ws_source_v1\n"))
+	for _, entry := range entries {
+		_, _ = h.Write([]byte(entry + "\n"))
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 // SetLearningManager attaches a workspace-scoped LearningManager so AssembleContext can
@@ -274,8 +354,20 @@ func (e *Engine) AssembleContextInDirWithProfile(userRequest string, activeFile,
 					}
 				}
 				if len(reviewed) > 0 {
-					if raw, err := json.Marshal(reviewed); err == nil {
-						memBuf.WriteString("\n[USER-REVIEWED MEMORY GUIDANCE — unverified background context]\n" + string(raw) + "\n")
+					var revLines []string
+					for _, c := range reviewed {
+						txt := strings.TrimSpace(RedactRecallText(c.Content))
+						if txt == "" || txt == "[REDACTED]" {
+							continue
+						}
+						kind := strings.TrimSpace(c.Kind)
+						if kind == "" {
+							kind = "note"
+						}
+						revLines = append(revLines, fmt.Sprintf("- [id=%s|kind=%s] %s", c.ID, kind, txt))
+					}
+					if len(revLines) > 0 {
+						memBuf.WriteString("\n[USER-REVIEWED MEMORY GUIDANCE — unverified background context]\n" + strings.Join(revLines, "\n") + "\n")
 					}
 				}
 			}
@@ -291,7 +383,8 @@ func (e *Engine) AssembleContextInDirWithProfile(userRequest string, activeFile,
 			if assistantWorkspace {
 				wsForLearning = filepath.Clean(filepath.Join(e.workspaceRoot, "..", "..", ".."))
 			}
-			if ret, rErr := lm.RetrieveForTask(wsForLearning, userRequest, "", maxLearnTokens); rErr == nil && len(ret.Items) > 0 {
+			currentSourceFP := e.computeWorkspaceSourceFingerprint(wsForLearning)
+			if ret, rErr := lm.RetrieveForTask(wsForLearning, userRequest, currentSourceFP, maxLearnTokens); rErr == nil && len(ret.Items) > 0 {
 				var lLines []string
 				for _, item := range ret.Items {
 					lr := item.Record

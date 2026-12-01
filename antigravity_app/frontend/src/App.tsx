@@ -942,17 +942,17 @@ export const App: React.FC = () => {
   const handleTriggerAgent = async (prompt: string, verifyCmd?: string, sessionId?: string, extraFiles?: string[]): Promise<Plan> => {
     const sid = sessionId || `session_${Date.now()}`;
 
-    // Extract explicit @file mentions deterministically without natural-language intent guessing.
+    // Extract explicit @file mentions deterministically for read-only context attachments.
+    // D07: Go host TriggerAgent binds these strictly via WithReadOnlyContextFiles (never CapProjectWrite).
     const mentionedFiles = extractFileMentions(prompt);
-
-    let filesToSend: string[] = [];
+    const readContextFiles: string[] = [];
     if (extraFiles && extraFiles.length > 0) {
       for (const ef of extraFiles) {
-        if (!filesToSend.includes(ef)) filesToSend.push(ef);
+        if (ef && !readContextFiles.includes(ef)) readContextFiles.push(ef);
       }
     }
     for (const mf of mentionedFiles) {
-      if (!filesToSend.includes(mf)) filesToSend.push(mf);
+      if (mf && !readContextFiles.includes(mf)) readContextFiles.push(mf);
     }
 
     window.dispatchEvent(new Event('ttgide-editor-suspend')); setEditorWritable(false);
@@ -962,7 +962,7 @@ export const App: React.FC = () => {
       sid,
       prompt,
       verifyCmd || '',
-      filesToSend
+      readContextFiles
     ); } finally { if (activeFileRef.current) await handleSelectFile(activeFileRef.current); }
     await loadFiles(activeFile);
     const cps = await WailsService.listCheckpoints();

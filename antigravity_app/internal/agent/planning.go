@@ -596,6 +596,22 @@ func (h *AgentRuntime) todoContext(sessionID string) string {
 	return b.String()
 }
 
+// findCompactedContextOffset locates the start of any compacted context block inside
+// the system message (supporting both the canonical HTML sentinel and legacy header).
+func findCompactedContextOffset(s string) int {
+	best := -1
+	for _, marker := range []string{
+		"\n\n" + compactionBlockStartMark,
+		compactionBlockStartMark,
+		"\n\n[COMPACTED CONTEXT SUMMARY]",
+	} {
+		if idx := strings.Index(s, marker); idx >= 0 && (best < 0 || idx < best) {
+			best = idx
+		}
+	}
+	return best
+}
+
 // [AgentRuntime.injectTodoContext] Tác dụng: Xử lý nghiệp vụ inject todo ngữ cảnh hội thoại | Gọi tới: h.todoContext.
 func (h *AgentRuntime) injectTodoContext(history *ContextHistory, sessionID string) {
 	if history == nil || len(history.messages) == 0 {
@@ -603,16 +619,25 @@ func (h *AgentRuntime) injectTodoContext(history *ContextHistory, sessionID stri
 	}
 	content, _ := history.messages[0]["content"].(string)
 	if i := strings.Index(content, "\n\n"+todoContextHeader); i >= 0 {
-		end := strings.Index(content[i+2:], "\n\n[COMPACTED CONTEXT SUMMARY]")
+		rest := content[i+2:]
+		end := findCompactedContextOffset(rest)
 		if end >= 0 {
-			content = content[:i] + content[i+2+end:]
+			suffix := rest[end:]
+			if !strings.HasPrefix(suffix, "\n\n") {
+				suffix = "\n\n" + suffix
+			}
+			content = content[:i] + suffix
 		} else {
 			content = content[:i]
 		}
 	}
 	if todo := h.todoContext(sessionID); todo != "" {
-		if i := strings.Index(content, "\n\n[COMPACTED CONTEXT SUMMARY]"); i >= 0 {
-			content = content[:i] + "\n\n" + todo + content[i:]
+		if i := findCompactedContextOffset(content); i >= 0 {
+			suffix := content[i:]
+			if !strings.HasPrefix(suffix, "\n\n") {
+				suffix = "\n\n" + suffix
+			}
+			content = strings.TrimRight(content[:i], "\n") + "\n\n" + todo + suffix
 		} else {
 			content += "\n\n" + todo
 		}

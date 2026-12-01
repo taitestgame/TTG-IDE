@@ -67,6 +67,16 @@ type ERTBStreamingGateway struct {
 	RawResponse          []byte
 
 	uiBuilder                strings.Builder
+	uiHasAlphaNum            bool
+	uiFlushedPending         int
+	inlineScanPos            int
+	inlineCodeTicks          int
+	inlineQuoted             bool
+	inlineEscaped            bool
+	inlineBlockquoteChecked  bool
+	inlineIsBlockquote       bool
+	inlineHasNonSpacePrefix  bool
+	inlinePrefixNonBullet    bool
 	canonicalCalls           []string
 	canonicalBlocks          []string
 	protocolErrors           []ERTBProtocolError
@@ -133,7 +143,7 @@ func (g *ERTBStreamingGateway) IngestChunk(chunk string) string {
 		// Bảo vệ bộ nhớ đệm trước dòng đơn quá lớn (> MaxERTBPayloadBytes)
 		if len(g.Pending) > MaxERTBPayloadBytes {
 			g.flushCompletedLine(string(g.Pending))
-			g.Pending = g.Pending[:0]
+			g.resetPending()
 			continue
 		}
 
@@ -145,20 +155,19 @@ func (g *ERTBStreamingGateway) IngestChunk(chunk string) string {
 					continue
 				}
 				g.hallucinationOffset = g.consumedBytes - len(g.Pending) + idx
-				before := string(g.Pending[:idx])
-				g.Pending = nil
 				g.hallucinatedStripped = true
 				g.haltedByHallucination = true
-				if g.Mode == StreamPlainText && before != "" {
-					g.uiBuilder.WriteString(before)
+				if g.Mode == StreamPlainText && idx > g.uiFlushedPending {
+					g.writeUIBytes(g.Pending[g.uiFlushedPending:idx])
 				}
+				g.resetPending()
 				break
 			}
 		}
 
 		if ch == '\n' {
 			g.flushCompletedLine(string(g.Pending))
-			g.Pending = g.Pending[:0]
+			g.resetPending()
 			continue
 		}
 
@@ -166,7 +175,249 @@ func (g *ERTBStreamingGateway) IngestChunk(chunk string) string {
 		g.classifyInFlightLine()
 	}
 
+	g.flushSafePendingToUI()
 	return g.VisibleUIStream()
+}
+
+func (g *ERTBStreamingGateway) writeUIBytes(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	_, _ = g.uiBuilder.Write(b)
+	if !g.uiHasAlphaNum && hasAlphaNumBytes(b) {
+		g.uiHasAlphaNum = true
+	}
+}
+
+func (g *ERTBStreamingGateway) writeUIString(s string) {
+	if s == "" {
+		return
+	}
+	_, _ = g.uiBuilder.WriteString(s)
+	if !g.uiHasAlphaNum && hasAlphaNum(s) {
+		g.uiHasAlphaNum = true
+	}
+}
+
+func (g *ERTBStreamingGateway) resetPending() {
+	g.Pending = g.Pending[:0]
+	g.uiFlushedPending = 0
+	g.inlineScanPos = 0
+	g.inlineCodeTicks = 0
+	g.inlineQuoted = false
+	g.inlineEscaped = false
+	g.inlineBlockquoteChecked = false
+	g.inlineIsBlockquote = false
+	g.inlineHasNonSpacePrefix = false
+	g.inlinePrefixNonBullet = false
+}
+
+func hasAlphaNumBytes(b []byte) bool {
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+		b = b[size:]
+	}
+	return false
+}
+
+// flushSafePendingToUI incrementally appends settled UI-visible bytes from g.Pending
+// into g.uiBuilder in O(new bytes) so VisibleUIStream() stays O(1) zero-copy across
+// arbitrarily large SSE streams (D21), while holding back any trailing incomplete UTF-8
+// rune or potential partial inline directive (!call/!patch/!delta/!graph) or hallucinated marker.
+func (g *ERTBStreamingGateway) flushSafePendingToUI() {
+	if g.haltedByHallucination || len(g.Pending) == 0 {
+		return
+	}
+	if g.Mode != StreamPlainText && g.Mode != StreamCodeFence {
+		return
+	}
+	safeEnd := validUTF8PrefixLen(g.Pending)
+	if safeEnd <= g.uiFlushedPending {
+		return
+	}
+	// In plain text outside fences, hold back any trailing partial inline tool directive
+	// or partial hallucinated tool-result marker so nothing forbidden ever leaks to UI.
+	if g.Mode == StreamPlainText && !g.textFence {
+		if holdAt := g.findPartialInlineDirectiveHoldback(safeEnd); holdAt >= 0 && holdAt < safeEnd {
+			safeEnd = holdAt
+		}
+		if holdAt := findPartialHallucinatedTailHoldback(g.Pending[:safeEnd]); holdAt >= 0 && holdAt < safeEnd {
+			safeEnd = holdAt
+		}
+	}
+	if safeEnd > g.uiFlushedPending {
+		g.writeUIBytes(g.Pending[g.uiFlushedPending:safeEnd])
+		g.uiFlushedPending = safeEnd
+	}
+}
+
+func findPartialHallucinatedTailHoldback(b []byte) int {
+	// Longest hallucinatedStreamMarker is 33 bytes ("[ERTB-Ultra Unified Tool Result]").
+	const maxLookback = 36
+	start := len(b) - maxLookback
+	if start < 0 {
+		start = 0
+	}
+	tail := b[start:]
+	for i := 0; i < len(tail); i++ {
+		if tail[i] != '[' && tail[i] != '<' {
+			continue
+		}
+		cand := tail[i:]
+		for _, m := range hallucinatedStreamMarkers {
+			if len(cand) <= len(m) && bytes.HasPrefix([]byte(m), cand) {
+				return start + i
+			}
+		}
+	}
+	return -1
+}
+
+// findPartialInlineDirectiveHoldback advances the incremental inline-directive scanner
+// over g.Pending[:limit] and returns the byte offset of any trailing unclosed '!' that
+// could still complete into an inline !call/!patch/!delta/!graph directive.
+func (g *ERTBStreamingGateway) findPartialInlineDirectiveHoldback(limit int) int {
+	if limit > len(g.Pending) {
+		limit = len(g.Pending)
+	}
+	idx, _ := g.scanInlineDirectiveIncremental(limit, true)
+	return idx
+}
+
+// scanInlineDirectiveIncremental scans g.Pending[:limit] incrementally from g.inlineScanPos
+// using the exact same rules as inlineToolDirective in directive_leaks.go, ensuring O(N)
+// total work even on huge single-line streams without newlines (D21).
+func (g *ERTBStreamingGateway) scanInlineDirectiveIncremental(limit int, partial bool) (int, string) {
+	if limit > len(g.Pending) {
+		limit = len(g.Pending)
+	}
+	line := g.Pending[:limit]
+	if !g.inlineBlockquoteChecked {
+		for _, b := range line {
+			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+				continue
+			}
+			g.inlineBlockquoteChecked = true
+			g.inlineIsBlockquote = (b == '>')
+			break
+		}
+	}
+	if g.inlineIsBlockquote {
+		g.inlineScanPos = limit
+		return -1, ""
+	}
+	i := g.inlineScanPos
+	for i < limit {
+		ch := line[i]
+		if !g.inlineHasNonSpacePrefix && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+			g.inlineHasNonSpacePrefix = true
+			if ch != '-' && ch != '*' && ch != '+' {
+				g.inlinePrefixNonBullet = true
+			}
+		} else if g.inlineHasNonSpacePrefix && !g.inlinePrefixNonBullet && ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+			// A second non-space char after a leading bullet marker means prefix != "-", "*", "+".
+			if ch != '!' {
+				g.inlinePrefixNonBullet = true
+			}
+		}
+
+		if ch == '`' && !g.inlineQuoted {
+			run := 1
+			for i+run < limit && line[i+run] == '`' {
+				run++
+			}
+			// If backticks reach the very end of the current buffer, pause scanning here
+			// until the next byte arrives so backtick run length stays exact.
+			if partial && i+run == limit {
+				g.inlineScanPos = i
+				return -1, ""
+			}
+			if g.inlineCodeTicks == 0 {
+				g.inlineCodeTicks = run
+			} else if g.inlineCodeTicks == run {
+				g.inlineCodeTicks = 0
+			}
+			i += run
+			continue
+		}
+		if g.inlineCodeTicks > 0 {
+			i++
+			continue
+		}
+		if g.inlineEscaped {
+			g.inlineEscaped = false
+			i++
+			continue
+		}
+		if g.inlineQuoted && ch == '\\' {
+			g.inlineEscaped = true
+			i++
+			continue
+		}
+		if ch == '"' {
+			g.inlineQuoted = !g.inlineQuoted
+			i++
+			continue
+		}
+		if g.inlineQuoted || ch != '!' || i == 0 || !g.inlineHasNonSpacePrefix {
+			i++
+			continue
+		}
+		// Match inlineToolDirective bullet exclusion: prefix == "-", "*", "+"
+		if !g.inlinePrefixNonBullet {
+			prefix := strings.TrimSpace(string(line[:i]))
+			if prefix == "" || prefix == "-" || prefix == "*" || prefix == "+" {
+				i++
+				continue
+			}
+			g.inlinePrefixNonBullet = true
+		}
+
+		rest := line[i:]
+		for _, keyword := range []string{"!call", "!patch", "!delta", "!graph"} {
+			kwLen := len(keyword)
+			if len(rest) >= kwLen && equalASCIILowerBytes(rest[:kwLen], keyword) {
+				if len(rest) == kwLen {
+					if partial {
+						g.inlineScanPos = i
+						return i, string(rest)
+					}
+					// Complete match at EOL/limit when called from Finalize or whitespace boundary
+					return i, string(rest[:kwLen])
+				}
+				next := rest[kwLen]
+				if next == ' ' || next == '\t' || next == '\r' || next == '\n' {
+					return i, string(rest[:kwLen])
+				}
+			}
+			if partial && len(rest) < kwLen && equalASCIILowerBytes(rest, keyword[:len(rest)]) {
+				g.inlineScanPos = i
+				return i, string(rest)
+			}
+		}
+		i++
+	}
+	g.inlineScanPos = i
+	return -1, ""
+}
+
+func equalASCIILowerBytes(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func findHallucinatedMarkerIndex(s []byte) int {
@@ -280,7 +531,9 @@ func (g *ERTBStreamingGateway) flushCompletedLine(lineWithNewline string) {
 	trimmed := strings.TrimSpace(lineNoNL)
 
 	if g.OutputMode == OutputAssistantText {
-		g.uiBuilder.WriteString(lineWithNewline)
+		if g.uiFlushedPending < len(lineWithNewline) {
+			g.writeUIString(lineWithNewline[g.uiFlushedPending:])
+		}
 		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			g.textFence = !g.textFence
 		}
@@ -308,7 +561,9 @@ func (g *ERTBStreamingGateway) flushCompletedLine(lineWithNewline string) {
 
 	switch g.Mode {
 	case StreamCodeFence:
-		g.uiBuilder.WriteString(lineWithNewline)
+		if g.uiFlushedPending < len(lineWithNewline) {
+			g.writeUIString(lineWithNewline[g.uiFlushedPending:])
+		}
 		if strings.HasPrefix(trimmed, "```") {
 			g.Mode = StreamPotentialDirective
 		}
@@ -342,7 +597,9 @@ func (g *ERTBStreamingGateway) flushCompletedLine(lineWithNewline string) {
 		return
 
 	case StreamPlainText:
-		g.uiBuilder.WriteString(lineWithNewline)
+		if g.uiFlushedPending < len(lineWithNewline) {
+			g.writeUIString(lineWithNewline[g.uiFlushedPending:])
+		}
 		g.Mode = StreamPotentialDirective
 		return
 
@@ -374,7 +631,7 @@ func (g *ERTBStreamingGateway) flushCompletedLine(lineWithNewline string) {
 
 		switch cls {
 		case ERTBLineCodeFence:
-			g.uiBuilder.WriteString(lineWithNewline)
+			g.writeUIString(lineWithNewline)
 			g.Mode = StreamCodeFence
 			return
 
@@ -382,7 +639,7 @@ func (g *ERTBStreamingGateway) flushCompletedLine(lineWithNewline string) {
 			// Intent Isolation: nếu dòng ngay trước trong uiBuilder kết thúc bằng "ví dụ:" / "example:" / "cú pháp:" thì coi là văn bản minh họa
 			uiSoFar := strings.ToLower(strings.TrimSpace(g.uiBuilder.String()))
 			if strings.HasSuffix(uiSoFar, "ví dụ:") || strings.HasSuffix(uiSoFar, "example:") || strings.HasSuffix(uiSoFar, "cú pháp:") {
-				g.uiBuilder.WriteString(lineWithNewline)
+				g.writeUIString(lineWithNewline)
 				g.Mode = StreamPotentialDirective
 				return
 			}
@@ -410,7 +667,7 @@ func (g *ERTBStreamingGateway) flushCompletedLine(lineWithNewline string) {
 
 		default:
 			if trimmed == "" || hasAlphaNum(trimmed) || strings.HasPrefix(trimmed, ">") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "*") {
-				g.uiBuilder.WriteString(lineWithNewline)
+				g.writeUIString(lineWithNewline)
 			}
 			g.Mode = StreamPotentialDirective
 		}
@@ -457,36 +714,48 @@ func normalizeMultilineDirectiveHeader(block string) string {
 	return trimmed
 }
 
+// validUTF8PrefixLen returns the length of the longest valid UTF-8 prefix of b in O(1)
+// by inspecting at most the last 3 bytes for an incomplete trailing multi-byte sequence.
+func validUTF8PrefixLen(b []byte) int {
+	n := len(b)
+	if n == 0 {
+		return 0
+	}
+	// Fast path: ASCII trailing byte is always complete.
+	if b[n-1] < utf8.RuneSelf {
+		return n
+	}
+	// Walk back at most 3 bytes to locate the start of the final UTF-8 rune.
+	start := n - 1
+	for start > 0 && n-start < utf8.UTFMax && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	if utf8.FullRune(b[start:]) {
+		return n
+	}
+	return start
+}
+
 // validUTF8Prefix cắt bỏ các byte UTF-8 chưa hoàn chỉnh ở cuối buffer (khi SSE chunk cắt ngang ký tự đa byte)
 // để đảm bảo VisibleUIStream không bao giờ phát ra ký tự lỗi UTF-8.
 func validUTF8Prefix(b []byte) []byte {
-	end := len(b)
-	for end > 0 && !utf8.Valid(b[:end]) {
-		end--
-	}
-	return b[:end]
+	return b[:validUTF8PrefixLen(b)]
+}
+
+// HasVisibleUIOutput reports in O(1) whether any user-visible alphanumeric output has been committed.
+func (g *ERTBStreamingGateway) HasVisibleUIOutput() bool {
+	return g != nil && g.uiHasAlphaNum
 }
 
 // VisibleUIStream trả về nội dung văn bản chat an toàn hiện tại để phát lên giao diện React.
 // Mọi byte còn đang nằm trong trạng thái StreamPotentialDirective / StreamToolDirective / StreamMultilineDirective
 // đều được giữ lại trong buffer và tuyệt đối không bị lộ lên UI.
+// Safe bytes are incrementally committed into g.uiBuilder during IngestChunk so this runs in O(1) zero-copy (D21).
 func (g *ERTBStreamingGateway) VisibleUIStream() string {
-	var sb strings.Builder
-	sb.WriteString(g.uiBuilder.String())
-	if (g.Mode == StreamPlainText || g.Mode == StreamCodeFence) && len(g.Pending) > 0 && !g.haltedByHallucination {
-		pending := validUTF8Prefix(g.Pending)
-		if g.Mode != StreamCodeFence && !g.textFence {
-			if index, _ := inlineToolDirective(string(pending), true); index >= 0 {
-				pending = pending[:index]
-			}
-		}
-		sb.Write(pending)
-	}
-	res := strings.TrimSpace(sb.String())
-	if !hasAlphaNum(res) {
+	if !g.uiHasAlphaNum {
 		return ""
 	}
-	return res
+	return strings.TrimSpace(g.uiBuilder.String())
 }
 
 // Finalize kết thúc lượt stream, xả các phần tử còn trong Pending và thực hiện bước ValidatingToolBatch:
@@ -507,8 +776,11 @@ func (g *ERTBStreamingGateway) Finalize() ERTBGatewayResult {
 	}
 	if len(g.Pending) > 0 && !g.haltedByHallucination {
 		rem := string(g.Pending)
-		g.Pending = nil
+		flushed := g.uiFlushedPending
+		g.resetPending()
+		g.uiFlushedPending = flushed
 		g.flushCompletedLine(rem)
+		g.uiFlushedPending = 0
 	}
 	if g.multilineBuf.Len() > 0 {
 		block := strings.TrimSpace(g.multilineBuf.String())
@@ -638,12 +910,12 @@ func (g *ERTBStreamingGateway) rejectInlineDirective() bool {
 	if g.haltedByHallucination || g.Mode == StreamCodeFence || g.Mode == StreamMultilineDirective || g.Mode == StreamToolDirective || g.textFence || g.toolDirectiveInMultiline || bytes.HasPrefix(g.Pending, []byte("!call ")) || bytes.HasPrefix(g.Pending, []byte("!call\t")) {
 		return false
 	}
-	if index, token := FindInlineToolDirective(string(g.Pending)); index >= 0 {
+	if index, token := g.scanInlineDirectiveIncremental(len(g.Pending), false); index >= 0 {
 		g.protocolErrors = append(g.protocolErrors, FormatERTBProtocolError("INVALID_DIRECTIVE_PREFIX", token, "tool directive is embedded in prose; it was not executed. Emit the entire directive at column 0 on its own line"))
-		if g.Mode == StreamPlainText {
-			g.uiBuilder.Write(g.Pending[:index])
+		if g.Mode == StreamPlainText && index > g.uiFlushedPending {
+			g.writeUIBytes(g.Pending[g.uiFlushedPending:index])
 		}
-		g.Pending = nil
+		g.resetPending()
 		g.haltedByHallucination = true
 		return true
 	}

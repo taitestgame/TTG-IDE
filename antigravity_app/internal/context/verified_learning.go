@@ -419,14 +419,28 @@ func (lm *LearningManager) RetrieveForTask(workspace, query, currentSourceFinger
 			continue
 		}
 
-		// Simple deterministic relevance scoring by query & applicability overlap
+		// Deterministic relevance scoring by query & applicability overlap (D19):
+		// when meaningful query terms are present, require at least one overlapping term
+		// so unrelated turns (e.g., greetings or off-topic questions) do not inject noise.
 		haystack := strings.ToLower(rec.Observation + " " + rec.ApplicabilityScope + " " + rec.FailureLimitations)
-		sc := 1
+		meaningfulTerms := 0
+		matchCount := 0
+		sc := 0
 		for _, term := range qTerms {
-			if len(term) >= 2 && strings.Contains(haystack, term) {
+			cleaned := strings.Trim(term, ".,!?;:\"'()[]{}<>")
+			if len([]rune(cleaned)) < 2 {
+				continue
+			}
+			meaningfulTerms++
+			if strings.Contains(haystack, cleaned) {
+				matchCount++
 				sc += 3
 			}
 		}
+		if meaningfulTerms > 0 && matchCount == 0 {
+			continue
+		}
+		sc += 1
 		if rec.ConfidenceCategory == ConfidenceOracleVerified || rec.ConfidenceCategory == ConfidenceKnownFailedApproach {
 			sc += 2
 		}

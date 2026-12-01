@@ -1983,11 +1983,13 @@ func (a *App) RevealInExplorer(path string) error {
 // TriggerAgent kích hoạt chu trình AI Agent Vibe Loop
 // [App.TriggerAgent] Tác dụng: Xử lý nghiệp vụ trigger Agent tự hành | Gọi tới: logger.Log, a.ensureMCPToolsReady, a.beginAgentRun, a.endAgentRun, Execute.
 func (a *App) TriggerAgent(sessionID, prompt, verifyCmd string, files []string) (*agent.Plan, error) {
-	logger.Log("INFO", "Agent", fmt.Sprintf("TriggerAgent [session=%s]: received prompt (%d chars), files=%v", sessionID, len(prompt), files))
+	logger.Log("INFO", "Agent", fmt.Sprintf("TriggerAgent [session=%s]: received prompt (%d chars), readContextFiles=%v", sessionID, len(prompt), files))
 	a.ensureMCPToolsReady(a.ctx, prompt, a.capManager)
 	a.beginAgentRun(sessionID)
 	defer a.endAgentRun(sessionID)
-	return a.agentRuntime.Execute(a.ctx, sessionID, prompt, verifyCmd, files)
+	// D07: UI-attached files are read-only context attachments, NEVER an automatic mutation grant.
+	execCtx := agent.WithReadOnlyContextFiles(a.ctx, files)
+	return a.agentRuntime.Execute(execCtx, sessionID, prompt, verifyCmd, nil)
 }
 
 // TriggerPlan starts the saved session plan through an explicit UI action.

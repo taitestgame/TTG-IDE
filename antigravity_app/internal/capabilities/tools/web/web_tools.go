@@ -6,7 +6,9 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -23,7 +25,117 @@ import (
 	"strings"
 	"time"
 	"ttgide/internal/capabilities"
+	"unicode/utf8"
 )
+
+const (
+	maxFetchArtifactBytes = 2 << 20 // 2 MiB hard ceiling per spilled web artifact (D12)
+	maxFetchArtifactFiles = 32      // bounded retention count per workspace/scratch artifact dir
+)
+
+// truncateUTF8BytesWeb truncates s to at most maxBytes strictly on a valid UTF-8 rune boundary (D12).
+func truncateUTF8BytesWeb(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+// spillFetchArtifact persists an oversized HTTP payload into a bounded, containment-checked
+// artifact file inside the active session/workspace scratch directory so the model can inspect
+// additional ranges on demand without blowing the prompt budget or escaping the workspace (D12).
+func spillFetchArtifact(ctx context.Context, fallbackRoot, contentType string, raw []byte) (artifactPath string, written int, shaHex string) {
+	if len(raw) == 0 {
+		return "", 0, ""
+	}
+	baseDir := ""
+	if boundary, enforced := capabilities.ReadOnlyProjectBoundaryFromContext(ctx); enforced {
+		// Respect read-only project boundary: spill ONLY into the session's AllowedScratchDir.
+		baseDir = strings.TrimSpace(boundary.AllowedScratchDir)
+	} else {
+		baseDir = strings.TrimSpace(fallbackRoot)
+	}
+	if baseDir == "" {
+		return "", 0, ""
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", 0, ""
+	}
+	if info, err := os.Stat(absBase); err != nil || !info.IsDir() {
+		return "", 0, ""
+	}
+	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = realBase
+	}
+	artifactDir := filepath.Join(absBase, ".ttgide", "fetch_artifacts")
+	if err := os.MkdirAll(artifactDir, 0700); err != nil {
+		return "", 0, ""
+	}
+	if realDir, err := filepath.EvalSymlinks(artifactDir); err == nil {
+		rel, rErr := filepath.Rel(absBase, realDir)
+		if rErr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			return "", 0, ""
+		}
+		artifactDir = realDir
+	}
+
+	payload := raw
+	if len(payload) > maxFetchArtifactBytes {
+		payload = payload[:maxFetchArtifactBytes]
+	}
+	sum := sha256.Sum256(payload)
+	shaHex = hex.EncodeToString(sum[:])
+
+	ext := ".txt"
+	lowerCT := strings.ToLower(contentType)
+	switch {
+	case strings.Contains(lowerCT, "json"):
+		ext = ".json"
+	case strings.Contains(lowerCT, "html"):
+		ext = ".html"
+	case strings.Contains(lowerCT, "xml"):
+		ext = ".xml"
+	}
+	name := fmt.Sprintf("fetch_%s%s", shaHex[:12], ext)
+	fullPath := filepath.Join(artifactDir, name)
+	relCheck, err := filepath.Rel(artifactDir, fullPath)
+	if err != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
+		return "", 0, ""
+	}
+	if st, lErr := os.Lstat(fullPath); lErr == nil && (st.Mode()&os.ModeSymlink != 0) {
+		return "", 0, ""
+	}
+	if err := os.WriteFile(fullPath, payload, 0600); err != nil {
+		return "", 0, ""
+	}
+
+	// Enforce bounded artifact directory size (keep newest maxFetchArtifactFiles).
+	if entries, rErr := os.ReadDir(artifactDir); rErr == nil && len(entries) > maxFetchArtifactFiles {
+		type item struct {
+			path string
+			mod  time.Time
+		}
+		var list []item
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasPrefix(e.Name(), "fetch_") {
+				continue
+			}
+			if fi, iErr := e.Info(); iErr == nil {
+				list = append(list, item{path: filepath.Join(artifactDir, e.Name()), mod: fi.ModTime()})
+			}
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].mod.After(list[j].mod) })
+		for idx := maxFetchArtifactFiles; idx < len(list); idx++ {
+			_ = os.Remove(list[idx].path)
+		}
+	}
+	return fullPath, len(payload), shaHex
+}
 
 // --- web_tools.go ---
 // RegisterWebTools dieu phoi dang ky toan bo 2 cong cu Web:
@@ -31,7 +143,7 @@ import (
 // 2. fetch_web_browser.go -> fetch_web_browser (Headless Chrome/Edge chay JS)
 // [RegisterWebTools] Tác dụng: Đăng ký năng lực / công cụ web danh sách công cụ (Tools) | Gọi tới: RegisterHTTPRequestTool, RegisterBrowserTool, RegisterBrowserControlTool, RegisterGenerateImageTool, RegisterSearchWebTool, m.RegisterAlias.
 func RegisterWebTools(m *capabilities.Manager, workspaceRoot string, controllers ...*ChromeController) {
-	RegisterHTTPRequestTool(m)
+	RegisterHTTPRequestTool(m, workspaceRoot)
 	RegisterBrowserTool(m, workspaceRoot)
 	var controller *ChromeController
 	if len(controllers) > 0 {
@@ -75,6 +187,9 @@ type FetchWebMetadata struct {
 	ItemsDelivered   int                     `json:"items_delivered,omitempty"`
 	Offset           int                     `json:"offset,omitempty"`
 	NextOffset       int                     `json:"next_offset,omitempty"`
+	ArtifactPath     string                  `json:"artifact_path,omitempty"`
+	ArtifactBytes    int                     `json:"artifact_bytes,omitempty"`
+	ArtifactSHA256   string                  `json:"artifact_sha256,omitempty"`
 	ExtractedRecords []FetchStructuredRecord `json:"extracted_records,omitempty"`
 }
 
@@ -277,7 +392,7 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 					meta.Compacted = true
 					s := string(b)
 					if len(s) > maxBudget {
-						s = s[:maxBudget] + "\n...[Content truncated to optimize token budget]..."
+						s = truncateUTF8BytesWeb(s, maxBudget) + "\n...[Content truncated to optimize token budget]..."
 						meta.Truncated = true
 					}
 					meta.DeliveredBytes = len(s)
@@ -287,7 +402,7 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 		}
 		s := bodyStr
 		if len(s) > maxBudget {
-			s = s[:maxBudget] + "\n...[Content truncated to optimize token budget]..."
+			s = truncateUTF8BytesWeb(s, maxBudget) + "\n...[Content truncated to optimize token budget]..."
 			meta.Truncated = true
 		}
 		meta.DeliveredBytes = len(s)
@@ -392,7 +507,7 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 
 	s := string(b)
 	if len(s) > maxBudget {
-		s = s[:maxBudget] + "\n...[Content truncated to optimize token budget]..."
+		s = truncateUTF8BytesWeb(s, maxBudget) + "\n...[Content truncated to optimize token budget]..."
 		meta.Truncated = true
 	}
 	meta.DeliveredBytes = len(s)
@@ -402,7 +517,11 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 // --- fetch_web_request.go ---
 // RegisterHTTPRequestTool đăng ký công cụ cào web / tải nội dung thông qua HTTP Request thông thường (nhanh, nhẹ)
 // [RegisterHTTPRequestTool] Tác dụng: Đăng ký năng lực / công cụ http request công cụ (Tool Call) | Gọi tới: m.Register, validateBrowserURL, safeLocalWebClient, http.NewRequestWithContext, Set, client.Do, Close, io.ReadAll, stripHTML.
-func RegisterHTTPRequestTool(m *capabilities.Manager) {
+func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
+	fallbackRoot := ""
+	if len(workspaceRoot) > 0 {
+		fallbackRoot = strings.TrimSpace(workspaceRoot[0])
+	}
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:         "fetch_web_request",
@@ -540,7 +659,7 @@ func RegisterHTTPRequestTool(m *capabilities.Manager) {
 					fetchMeta = jsonMeta
 				} else {
 					if len(cleanText) > maxCleanBudget {
-						cleanText = cleanText[:maxCleanBudget] + "\n\n...[Content truncated to optimize token budget]..."
+						cleanText = truncateUTF8BytesWeb(cleanText, maxCleanBudget) + "\n\n...[Content truncated to optimize token budget]..."
 						fetchMeta.Truncated = true
 					}
 					fetchMeta.DeliveredBytes = len(cleanText)
@@ -550,10 +669,18 @@ func RegisterHTTPRequestTool(m *capabilities.Manager) {
 					cleanText = stripHTML(bodyStr)
 				}
 				if len(cleanText) > maxCleanBudget {
-					cleanText = cleanText[:maxCleanBudget] + "\n\n...[Content truncated to optimize token budget]..."
+					cleanText = truncateUTF8BytesWeb(cleanText, maxCleanBudget) + "\n\n...[Content truncated to optimize token budget]..."
 					fetchMeta.Truncated = true
 				}
 				fetchMeta.DeliveredBytes = len(cleanText)
+			}
+
+			if fetchMeta.Truncated || (fetchMeta.Compacted && len(bodyBytes) > maxCleanBudget) {
+				if artPath, artBytes, artSHA := spillFetchArtifact(ctx, fallbackRoot, contentType, bodyBytes); artPath != "" {
+					fetchMeta.ArtifactPath = artPath
+					fetchMeta.ArtifactBytes = artBytes
+					fetchMeta.ArtifactSHA256 = artSHA
+				}
 			}
 
 			metaJSON, _ := json.Marshal(fetchMeta)
@@ -676,7 +803,7 @@ func RegisterBrowserTool(m *capabilities.Manager, workspaceRoot string) {
 
 			cleanText := stripHTML(domOutput)
 			if len(cleanText) > 12000 {
-				cleanText = cleanText[:12000] + "\n\n...[DOM text content truncated]..."
+				cleanText = truncateUTF8BytesWeb(cleanText, 12000) + "\n\n...[DOM text content truncated]..."
 			}
 
 			var result strings.Builder

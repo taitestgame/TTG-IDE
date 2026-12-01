@@ -41,6 +41,37 @@ import (
 // Section: runtime.go
 // -----------------------------------------------------------------------------
 
+type readOnlyContextFilesKey struct{}
+
+// WithReadOnlyContextFiles attaches caller/UI-provided read-context file paths to ctx
+// without granting mutation authority (D07).
+func WithReadOnlyContextFiles(ctx context.Context, files []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(files) == 0 {
+		return ctx
+	}
+	copied := make([]string, 0, len(files))
+	for _, f := range files {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
+			copied = append(copied, trimmed)
+		}
+	}
+	if len(copied) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, readOnlyContextFilesKey{}, copied)
+}
+
+func readOnlyContextFilesFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	files, _ := ctx.Value(readOnlyContextFilesKey{}).([]string)
+	return files
+}
+
 func (h *AgentRuntime) hasActiveCredentialPool(cfg AgentRuntimeConfig) bool {
 	if h == nil {
 		return false
@@ -1376,9 +1407,26 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		tl.Log("session_start", map[string]any{"goal": cleanGoal, "verifyCmd": verifyCmd, "targetFiles": targetFiles})
 	}
 
-	// Preserve caller-supplied targetFiles separately from @file context mentions in userGoal:
-	// @file mentions provide read context and ceiling containment, NEVER an automatic write grant.
+	// Preserve caller-supplied targetFiles separately from read-only context attachments and
+	// @file mentions in userGoal: read-only attachments and @file mentions provide read context
+	// and ceiling containment, NEVER an automatic write grant (D07).
 	explicitCallerTargetFiles := append([]string(nil), targetFiles...)
+	for _, rf := range readOnlyContextFilesFromContext(ctx) {
+		rf = strings.TrimSpace(rf)
+		if rf == "" {
+			continue
+		}
+		alreadyIn := false
+		for _, tf := range targetFiles {
+			if tf == rf {
+				alreadyIn = true
+				break
+			}
+		}
+		if !alreadyIn {
+			targetFiles = append(targetFiles, rf)
+		}
+	}
 
 	// Đảm bảo targetFiles được lưu lại cho phiên
 	if len(targetFiles) > 0 {
@@ -1436,7 +1484,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				if data, err := os.ReadFile(fPath); err == nil {
 					content := string(data)
 					if len(content) > 4000 {
-						content = content[:4000] + "\n...[truncated long content]..."
+						content = truncateUTF8BytesSafe(content, 4000) + "\n...[truncated long content]..."
 					}
 					totalBytes += len(content)
 					codeBlocks = append(codeBlocks, fmt.Sprintf("[File: %s]\n```\n%s\n```", f, content))

@@ -171,11 +171,15 @@ func buildStructuredProtocolRecoveryPrompt(
 		sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Tool %q is unavailable (%s). Use only registered, enabled tools from the active tool catalog.", info.InvalidPrefix, info.Code))
 	case info.Code == "INVALID_TOOL_ARGUMENTS" || info.Code == "INVALID_TOOL_SCHEMA":
 		sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Fix the JSON arguments for tool %q to satisfy its schema (%s). Zero tools were executed in that batch.", info.InvalidPrefix, info.Detail))
-	case info.DirectiveKind == "!patch" && (info.Code == "INVALID_BLOCK_GRAMMAR" || info.Code == "INVALID_PATCH_SYNTAX"):
-		if scope.HasCapability(CapProjectWrite) && (hasToolInList(toolNames, "write_file") || hasToolInList(toolNames, "edit_file")) {
-			sb.WriteString("\n[RECOVERY_HINT] Do NOT repeat a malformed !patch block. Terminate !patch cleanly with `>>>` on its own line, or switch to an authorized file tool (`!call write_file` or `!call edit_file`).")
+	case (info.DirectiveKind == "!patch" || info.DirectiveKind == "!delta" || info.DirectiveKind == "!graph") && (info.Code == "INVALID_BLOCK_GRAMMAR" || info.Code == "INVALID_PATCH_SYNTAX"):
+		if scope.HasCapability(CapProjectWrite) || scope.HasCapability(CapScratchWrite) {
+			if info.DirectiveKind == "!patch" {
+				sb.WriteString("\n[RECOVERY_HINT] Do NOT repeat a malformed !patch block and do NOT bypass a rejected !patch by switching to write_file/edit_file. Re-emit a valid column-0 `!patch <file> @L<start>..L<end>#<hash> encoding=json` block using matching `<<<TAG` and `>>>TAG` delimiters (choose a tag absent from the payload if the body contains `>>>`), with one valid JSON string body.")
+			} else {
+				sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Do NOT repeat a malformed %s block. Emit a valid column-0 %s directive terminated cleanly with matching `>>>` (or `>>>TAG`) delimiter on its own line.", info.DirectiveKind, info.DirectiveKind))
+			}
 		} else {
-			sb.WriteString("\n[RECOVERY_HINT] Do NOT emit a !patch block here (project_write is not authorized in the active ActionScope). Use only authorized read/inspection tools or return a grounded natural-language answer.")
+			sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Do NOT emit a %s block here (project_write is not authorized in the active ActionScope). Use only authorized read/inspection tools or return a grounded natural-language answer.", info.DirectiveKind))
 		}
 	case info.Code == "UNEXPECTED_TEXT_IN_TOOL_MODE" || info.Code == "INVALID_DIRECTIVE_PREFIX" || info.Code == "INVALID_DIRECTIVE" || info.Code == "INVALID_CALL_SYNTAX" || info.Code == "INVALID_CALL_GRAMMAR" || info.Code == "UNCLOSED_JSON_ARGUMENTS" || info.Code == "EMPTY_TOOL_DIRECTIVE":
 		if ertbTransport {

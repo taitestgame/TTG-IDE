@@ -341,15 +341,28 @@ func IsolateThinking(content string) (thinking, cleanText string) {
 		}
 	}
 
-	// 3. Khối markdown scratchpad planning / thinking dump từ OpenCode / DeepSeek
+	// 3. Khối markdown scratchpad planning / thinking dump từ OpenCode / DeepSeek.
+	// Tránh nuốt câu trả lời Markdown hợp lệ của Assistant chỉ vì chứa tiêu đề `## Objective` hay `## Work State`.
+	trimmedContent := strings.TrimSpace(content)
 	lowerContent := strings.ToLower(content)
-	if strings.Contains(content, "## Objective") ||
-		strings.Contains(content, "## Work State") ||
-		strings.Contains(content, "## Important Details") ||
+	hasExplicitScratchpadMarker := strings.HasPrefix(trimmedContent, "Thought:") ||
 		strings.Contains(lowerContent, "thought for ") ||
-		strings.Contains(lowerContent, "anchored summary") ||
-		strings.HasPrefix(strings.TrimSpace(content), "Thought:") {
+		strings.Contains(lowerContent, "anchored summary")
+	scratchpadHeadingHits := 0
+	for _, heading := range []string{"## Objective", "## Work State", "## Important Details", "## Tool Calls"} {
+		if strings.Contains(content, heading) {
+			scratchpadHeadingHits++
+		}
+	}
+	hasAnswerOrCallSeparator := strings.Contains(content, "## Answer") ||
+		strings.Contains(content, "Answer:") ||
+		strings.Contains(content, "!call ")
+	isMultiSectionScratchpadDump := scratchpadHeadingHits >= 2 &&
+		(hasAnswerOrCallSeparator ||
+			strings.HasPrefix(trimmedContent, "## Objective") ||
+			strings.HasPrefix(trimmedContent, "## Work State"))
 
+	if hasExplicitScratchpadMarker || isMultiSectionScratchpadDump {
 		if idx := strings.Index(content, "## Answer"); idx >= 0 {
 			thinking = strings.TrimSpace(content[:idx])
 			cleanText = strings.TrimSpace(content[idx+9:])
@@ -366,8 +379,8 @@ func IsolateThinking(content string) (thinking, cleanText string) {
 			return thinking, cleanText
 		}
 
-		// Toàn bộ khối này là reasoning / thinking nội bộ, không phải câu trả lời hiển thị cho người dùng
-		return strings.TrimSpace(content), ""
+		// Chỉ coi toàn bộ khối là reasoning nội bộ khi thực sự là explicit reasoning/scratchpad dump
+		return trimmedContent, ""
 	}
 
 	return "", strings.TrimSpace(content)
@@ -803,7 +816,17 @@ func BuildERTBUltraToolProtocolPrompt(tools []map[string]any) string {
 			continue
 		}
 		desc, _ := fn["description"].(string)
-		desc = truncateRunes(desc, 110)
+		const deferredDirMarker = "\n\nDeferred capability directory:"
+		if idx := strings.Index(desc, deferredDirMarker); idx >= 0 {
+			// Preserve the token-budgeted deferred capability directory intact for tool_search
+			// (D08): never clip the directory with the 110-rune summary cap.
+			head := truncateRunes(strings.TrimSpace(desc[:idx]), 160)
+			dirBlock := strings.TrimSpace(desc[idx+2:])
+			dirBlock = truncateRunes(dirBlock, 2400)
+			desc = head + "\n  " + strings.ReplaceAll(dirBlock, "\n", "\n  ")
+		} else {
+			desc = truncateRunes(desc, 110)
+		}
 		var paramParts []string
 		if params, ok := fn["parameters"].(map[string]any); ok {
 			reqSet := make(map[string]bool)

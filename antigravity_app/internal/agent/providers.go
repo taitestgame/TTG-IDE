@@ -2779,7 +2779,8 @@ func readGeminiEventStream(ctx context.Context, sessionID string, source io.Read
 func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, source io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
 	output := &ParsedModelOutput{RawMessage: map[string]any{}, Usage: &ModelUsage{}}
 	reqMode, _ := TurnOutputModeFromContext(ctx)
-	ertbGateway := ertb.NewERTBStreamingGatewayWithMode(reqMode)
+	streamFilter := newIncrementalStreamFilterWithMode(reqMode)
+	var contentBuf, thinkingBuf strings.Builder
 	scanner := bufio.NewScanner(source)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 	var data strings.Builder
@@ -2796,7 +2797,7 @@ func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, sou
 				capture.ProviderResponseID = output.Usage.ProviderResponseID
 			}
 		}
-		capture.OutputBytes = len(output.ContentText) + len(output.ThinkingText)
+		capture.OutputBytes = contentBuf.Len() + thinkingBuf.Len()
 		capture.StreamInterrupted = interrupted
 	}
 	for scanner.Scan() {
@@ -2815,7 +2816,7 @@ func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, sou
 		if line != "" || data.Len() == 0 {
 			continue
 		}
-		if err := ingestGeminiChunk(data.String(), output, ertbGateway, &calls, callSlots, callbacks, sessionID); err != nil {
+		if err := ingestGeminiChunk(data.String(), output, &contentBuf, &thinkingBuf, streamFilter, &calls, callSlots, callbacks, sessionID); err != nil {
 			syncCapture(true)
 			return nil, err
 		}
@@ -2827,7 +2828,7 @@ func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, sou
 		return nil, fmt.Errorf("read Gemini stream: %w", err)
 	}
 	if data.Len() > 0 {
-		if err := ingestGeminiChunk(data.String(), output, ertbGateway, &calls, callSlots, callbacks, sessionID); err != nil {
+		if err := ingestGeminiChunk(data.String(), output, &contentBuf, &thinkingBuf, streamFilter, &calls, callSlots, callbacks, sessionID); err != nil {
 			syncCapture(true)
 			return nil, err
 		}
@@ -2836,8 +2837,10 @@ func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, sou
 		syncCapture(true)
 		return nil, fmt.Errorf("Gemini stream ended without a completion reason")
 	}
+	output.ContentText = contentBuf.String()
+	output.ThinkingText = thinkingBuf.String()
 	syncCapture(false)
-	_ = ertbGateway.Finalize()
+	_ = streamFilter.ertbGateway.Finalize()
 	ertbActive := true
 	if len(ertbActiveOpt) > 0 {
 		ertbActive = ertbActiveOpt[0]
@@ -2862,7 +2865,7 @@ func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, sou
 }
 
 // [ingestGeminiChunk] Tác dụng: Xử lý nghiệp vụ ingest gemini chunk | Gọi tới: json.Unmarshal, callbacks.emit, upsertGeminiFunctionCall, normalizeGeminiFinishReason.
-func ingestGeminiChunk(raw string, output *ParsedModelOutput, ertbGateway *ertb.ERTBStreamingGateway, calls *[]ToolCall, callSlots map[string]int, callbacks modelCallbacks, sessionID string) error {
+func ingestGeminiChunk(raw string, output *ParsedModelOutput, contentBuf, thinkingBuf *strings.Builder, streamFilter *incrementalStreamFilter, calls *[]ToolCall, callSlots map[string]int, callbacks modelCallbacks, sessionID string) error {
 	var chunk struct {
 		Candidates []struct {
 			Content struct {
@@ -2907,23 +2910,26 @@ func ingestGeminiChunk(raw string, output *ParsedModelOutput, ertbGateway *ertb.
 		for partIndex, part := range candidate.Content.Parts {
 			if part.Text != "" {
 				if part.Thought {
-					output.ThinkingText += part.Text
+					thinkingBuf.WriteString(part.Text)
 					callbacks.emit("thinking", sessionID, part.Text)
 					callbacks.emit("thought_stream", sessionID, map[string]any{
 						"delta": part.Text,
-						"full":  output.ThinkingText,
+						"full":  thinkingBuf.String(),
 					})
 				} else {
-					output.ContentText += part.Text
-					visible := output.ContentText
-					if ertbGateway != nil {
-						visible = ertbGateway.IngestChunk(part.Text)
+					contentBuf.WriteString(part.Text)
+					visible := ""
+					if streamFilter != nil {
+						streamFilter.Ingest(part.Text)
+						visible = streamFilter.VisibleStream()
+					} else {
+						visible = contentBuf.String()
 					}
-					if visible != "" && extractUserStreamText(output.ContentText) != "" {
+					if visible != "" {
 						callbacks.emit("token", sessionID, part.Text)
 						callbacks.emit("content_stream", sessionID, map[string]any{
 							"delta": part.Text,
-							"full":  extractUserStreamText(output.ContentText),
+							"full":  visible,
 						})
 					}
 				}
@@ -3355,6 +3361,7 @@ func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string,
 	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 64*1024), 5*1024*1024)
+	respStreamFilter := newIncrementalStreamFilter()
 	for scanner.Scan() {
 		select {
 		case <-ctx.Done():
@@ -3388,7 +3395,8 @@ func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string,
 			delta, _ := event["delta"].(string)
 			if delta != "" {
 				text.WriteString(delta)
-				if extractUserStreamText(text.String()) != "" {
+				respStreamFilter.Ingest(delta)
+				if respStreamFilter.HasVisibleOutput() {
 					callbacks.emit("token", sessionID, delta)
 				}
 			}
@@ -3677,6 +3685,413 @@ type rawToolCallDelta struct {
 	ExtraContent any
 }
 
+// incrementalStreamFilter performs strictly O(N) single-pass incremental filtering of SSE
+// text deltas across all providers (D21), isolating <think>/<thought>/<thinking> blocks and
+// stripping top-level <turn_contract>...</turn_contract> metadata outside protected Markdown
+// code fences, inline code spans, blockquotes, and ERTB directives before feeding the SINGLE
+// stateful ertb.ERTBStreamingGateway. Zero parallel parsers or full-buffer re-scans.
+type incrementalStreamFilter struct {
+	ertbGateway *ertb.ERTBStreamingGateway
+
+	// Stage 1: incremental <think>/<thought>/<thinking> tag isolation
+	inThinkCloseTag string
+	thinkTagPending []byte
+	thinkBuilder    strings.Builder
+
+	// Stage 2: incremental top-level <turn_contract>...</turn_contract> filter
+	inTurnContract  bool
+	tcPending       []byte
+	postCloseWS     bool
+	atLineStart     bool
+	leadingSpaces   int
+	fenceChar       byte
+	fenceLen        int
+	fenceRunChar    byte
+	fenceRunLen     int
+	inlineCodeTicks int
+	backtickRun     int
+	inBlockquote    bool
+}
+
+func newIncrementalStreamFilter() *incrementalStreamFilter {
+	return newIncrementalStreamFilterWithMode(ertb.OutputModeAuto)
+}
+
+func newIncrementalStreamFilterWithMode(mode ertb.OutputMode) *incrementalStreamFilter {
+	return &incrementalStreamFilter{
+		ertbGateway: ertb.NewERTBStreamingGatewayWithMode(mode),
+		atLineStart: true,
+	}
+}
+
+var thinkOpenTags = []struct {
+	open  string
+	close string
+}{
+	{"<think>", "</think>"},
+	{"<thought>", "</thought>"},
+	{"<thinking>", "</thinking>"},
+}
+
+func isThinkOpenPrefix(b []byte) (exactClose string, isPrefix bool) {
+	for _, t := range thinkOpenTags {
+		if len(b) == len(t.open) && string(b) == t.open {
+			return t.close, true
+		}
+		if len(b) < len(t.open) && strings.HasPrefix(t.open, string(b)) {
+			isPrefix = true
+		}
+	}
+	return "", isPrefix
+}
+
+func isASCIICasePrefix(b []byte, lowerTarget string) (exact bool, isPrefix bool) {
+	if len(b) > len(lowerTarget) {
+		return false, false
+	}
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerTarget[i] {
+			return false, false
+		}
+	}
+	return len(b) == len(lowerTarget), true
+}
+
+// Ingest processes one SSE text delta in O(len(chunk)) amortized time and returns
+// whether any new thinking bytes were added during this chunk.
+func (f *incrementalStreamFilter) Ingest(chunk string) (thinkAdded bool) {
+	if f == nil || chunk == "" {
+		return false
+	}
+	prevThinkLen := f.thinkBuilder.Len()
+
+	// Stage 1: isolate <think>/<thought>/<thinking> incrementally without rescanning history.
+	var nonThinkBuf []byte
+	flushNonThink := func() {
+		if len(nonThinkBuf) > 0 {
+			f.ingestAfterThinking(nonThinkBuf)
+			nonThinkBuf = nonThinkBuf[:0]
+		}
+	}
+
+	i := 0
+	for i < len(chunk) {
+		if f.inThinkCloseTag != "" {
+			if len(f.thinkTagPending) == 0 {
+				if idx := strings.IndexByte(chunk[i:], '<'); idx < 0 {
+					f.thinkBuilder.WriteString(chunk[i:])
+					break
+				} else if idx > 0 {
+					f.thinkBuilder.WriteString(chunk[i : i+idx])
+					i += idx
+				}
+			}
+			ch := chunk[i]
+			i++
+			f.thinkTagPending = append(f.thinkTagPending, ch)
+			if string(f.thinkTagPending) == f.inThinkCloseTag {
+				f.inThinkCloseTag = ""
+				f.thinkTagPending = f.thinkTagPending[:0]
+				if f.thinkBuilder.Len() > 0 {
+					f.thinkBuilder.WriteString("\n\n---\n\n")
+				}
+				continue
+			}
+			if !strings.HasPrefix(f.inThinkCloseTag, string(f.thinkTagPending)) {
+				// Current byte might itself start a fresh closing tag '<'.
+				if ch == '<' && len(f.thinkTagPending) > 1 {
+					f.thinkBuilder.Write(f.thinkTagPending[:len(f.thinkTagPending)-1])
+					f.thinkTagPending = append(f.thinkTagPending[:0], '<')
+				} else {
+					f.thinkBuilder.Write(f.thinkTagPending)
+					f.thinkTagPending = f.thinkTagPending[:0]
+				}
+			}
+			continue
+		}
+
+		// Outside thinking tag: fast-forward straight to next '<' when no pending prefix.
+		if len(f.thinkTagPending) == 0 {
+			if idx := strings.IndexByte(chunk[i:], '<'); idx < 0 {
+				nonThinkBuf = append(nonThinkBuf, chunk[i:]...)
+				break
+			} else if idx > 0 {
+				nonThinkBuf = append(nonThinkBuf, chunk[i:i+idx]...)
+				i += idx
+			}
+		}
+
+		ch := chunk[i]
+		i++
+		f.thinkTagPending = append(f.thinkTagPending, ch)
+		closeTag, isPrefix := isThinkOpenPrefix(f.thinkTagPending)
+		if closeTag != "" {
+			flushNonThink()
+			f.inThinkCloseTag = closeTag
+			f.thinkTagPending = f.thinkTagPending[:0]
+			continue
+		}
+		if !isPrefix {
+			if ch == '<' && len(f.thinkTagPending) > 1 {
+				nonThinkBuf = append(nonThinkBuf, f.thinkTagPending[:len(f.thinkTagPending)-1]...)
+				f.thinkTagPending = append(f.thinkTagPending[:0], '<')
+			} else {
+				nonThinkBuf = append(nonThinkBuf, f.thinkTagPending...)
+				f.thinkTagPending = f.thinkTagPending[:0]
+			}
+		}
+	}
+	flushNonThink()
+	return f.thinkBuilder.Len() > prevThinkLen
+}
+
+func (f *incrementalStreamFilter) isTurnContractProtected() bool {
+	if f.fenceLen > 0 || f.inlineCodeTicks > 0 || f.inBlockquote {
+		return true
+	}
+	if f.ertbGateway != nil {
+		if f.ertbGateway.Mode == ertb.StreamToolDirective || f.ertbGateway.Mode == ertb.StreamMultilineDirective {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *incrementalStreamFilter) feedGatewayBytes(b []byte) {
+	if len(b) == 0 || f.ertbGateway == nil {
+		return
+	}
+	f.ertbGateway.IngestChunk(string(b))
+}
+
+func (f *incrementalStreamFilter) advanceMarkdownState(ch byte) {
+	if ch == '\n' {
+		// Finalize any pending fence toggle at line start
+		if f.fenceRunLen >= 3 && f.leadingSpaces <= 3 {
+			if f.fenceLen == 0 {
+				f.fenceChar = f.fenceRunChar
+				f.fenceLen = f.fenceRunLen
+			} else if f.fenceChar == f.fenceRunChar && f.fenceRunLen >= f.fenceLen {
+				f.fenceChar = 0
+				f.fenceLen = 0
+			}
+		}
+		f.atLineStart = true
+		f.leadingSpaces = 0
+		f.fenceRunChar = 0
+		f.fenceRunLen = 0
+		f.inlineCodeTicks = 0
+		f.backtickRun = 0
+		f.inBlockquote = false
+		return
+	}
+	if ch == '\r' {
+		return
+	}
+	if f.atLineStart {
+		if ch == ' ' && f.fenceRunLen == 0 {
+			f.leadingSpaces++
+			return
+		}
+		if f.leadingSpaces <= 3 && (ch == '`' || ch == '~') && (f.fenceRunLen == 0 || f.fenceRunChar == ch) {
+			f.fenceRunChar = ch
+			f.fenceRunLen++
+			return
+		}
+		if f.fenceRunLen >= 3 && f.leadingSpaces <= 3 {
+			if f.fenceLen == 0 {
+				f.fenceChar = f.fenceRunChar
+				f.fenceLen = f.fenceRunLen
+				f.fenceRunChar = 0
+				f.fenceRunLen = 0
+			} else if f.fenceChar == f.fenceRunChar && f.fenceRunLen >= f.fenceLen && (ch == ' ' || ch == '\t') {
+				return
+			} else {
+				// Non-whitespace after potential closing backticks means this line is NOT a closing fence.
+				f.fenceRunChar = 0
+				f.fenceRunLen = 0
+			}
+		}
+		if f.fenceRunLen == 0 && ch == '>' && f.fenceLen == 0 {
+			f.inBlockquote = true
+		}
+		f.atLineStart = false
+	}
+	if f.fenceLen > 0 {
+		return
+	}
+	if ch == '`' {
+		f.backtickRun++
+		return
+	}
+	if f.backtickRun > 0 {
+		if f.inlineCodeTicks == 0 {
+			f.inlineCodeTicks = f.backtickRun
+		} else if f.inlineCodeTicks == f.backtickRun {
+			f.inlineCodeTicks = 0
+		}
+		f.backtickRun = 0
+	}
+}
+
+func (f *incrementalStreamFilter) ingestAfterThinking(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	var out []byte
+	flushOut := func() {
+		if len(out) > 0 {
+			f.feedGatewayBytes(out)
+			out = out[:0]
+		}
+	}
+
+	i := 0
+	for i < len(data) {
+		ch := data[i]
+
+		if f.inTurnContract {
+			i++
+			f.tcPending = append(f.tcPending, ch)
+			exact, isPrefix := isASCIICasePrefix(f.tcPending, turnContractCloseTag)
+			if exact {
+				f.inTurnContract = false
+				f.tcPending = f.tcPending[:0]
+				f.postCloseWS = true
+				continue
+			}
+			if !isPrefix {
+				if ch == '<' && len(f.tcPending) > 1 {
+					f.tcPending = append(f.tcPending[:0], '<')
+				} else {
+					f.tcPending = f.tcPending[:0]
+				}
+			}
+			continue
+		}
+
+		if f.postCloseWS {
+			if ch == ' ' || ch == '\t' || ch == '\r' {
+				i++
+				continue
+			}
+			if ch == '\n' {
+				i++
+				f.postCloseWS = false
+				continue
+			}
+			f.postCloseWS = false
+			// If an inline ERTB directive immediately follows </turn_contract> on the same
+			// line (e.g. `</turn_contract> !patch ...`), ensure column-0 alignment for gateway.
+			if ch == '!' && !f.atLineStart {
+				out = append(out, '\n')
+				f.advanceMarkdownState('\n')
+				flushOut()
+			}
+		}
+
+		if f.isTurnContractProtected() {
+			if len(f.tcPending) > 0 {
+				for _, pb := range f.tcPending {
+					out = append(out, pb)
+					f.advanceMarkdownState(pb)
+				}
+				f.tcPending = f.tcPending[:0]
+			}
+			i++
+			out = append(out, ch)
+			f.advanceMarkdownState(ch)
+			if ch == '\n' {
+				flushOut()
+			}
+			continue
+		}
+
+		// Fast path outside protection when no pending `<turn_contract>` prefix:
+		if len(f.tcPending) == 0 && ch != '<' {
+			// Check for inline backtick completion before processing normal byte
+			if f.backtickRun > 0 && ch != '`' {
+				if f.inlineCodeTicks == 0 {
+					f.inlineCodeTicks = f.backtickRun
+				} else if f.inlineCodeTicks == f.backtickRun {
+					f.inlineCodeTicks = 0
+				}
+				f.backtickRun = 0
+			}
+			i++
+			out = append(out, ch)
+			f.advanceMarkdownState(ch)
+			if ch == '\n' {
+				flushOut()
+			}
+			continue
+		}
+
+		// Potential `<turn_contract>` open tag matching
+		if f.backtickRun > 0 {
+			if f.inlineCodeTicks == 0 {
+				f.inlineCodeTicks = f.backtickRun
+			} else if f.inlineCodeTicks == f.backtickRun {
+				f.inlineCodeTicks = 0
+			}
+			f.backtickRun = 0
+			if f.inlineCodeTicks > 0 {
+				i++
+				out = append(out, ch)
+				f.advanceMarkdownState(ch)
+				continue
+			}
+		}
+		i++
+		f.tcPending = append(f.tcPending, ch)
+		exact, isPrefix := isASCIICasePrefix(f.tcPending, turnContractOpenTag)
+		if exact {
+			flushOut()
+			f.inTurnContract = true
+			f.tcPending = f.tcPending[:0]
+			continue
+		}
+		if !isPrefix {
+			if ch == '<' && len(f.tcPending) > 1 {
+				for _, pb := range f.tcPending[:len(f.tcPending)-1] {
+					out = append(out, pb)
+					f.advanceMarkdownState(pb)
+				}
+				f.tcPending = append(f.tcPending[:0], '<')
+			} else {
+				for _, pb := range f.tcPending {
+					out = append(out, pb)
+					f.advanceMarkdownState(pb)
+				}
+				f.tcPending = f.tcPending[:0]
+			}
+		}
+	}
+	flushOut()
+}
+
+func (f *incrementalStreamFilter) HasVisibleOutput() bool {
+	return f != nil && f.ertbGateway != nil && f.ertbGateway.HasVisibleUIOutput()
+}
+
+func (f *incrementalStreamFilter) VisibleStream() string {
+	if f == nil || f.ertbGateway == nil {
+		return ""
+	}
+	return f.ertbGateway.VisibleUIStream()
+}
+
+func (f *incrementalStreamFilter) ThinkingFull() string {
+	if f == nil || f.thinkBuilder.Len() == 0 {
+		return ""
+	}
+	return strings.TrimSpace(f.thinkBuilder.String())
+}
+
 // StreamAccumulator tích lũy và ráp nối toàn bộ các mẩu stream (Content, Reasoning, Native Tool Calls)
 // [StreamAccumulator] Cấu trúc dữ liệu (struct) biểu diễn luồng dữ liệu SSE Stream accumulator (internal/agent/providers.go).
 type StreamAccumulator struct {
@@ -3692,19 +4107,22 @@ type StreamAccumulator struct {
 	finishReason          string
 	emittedVisibleStream  bool
 	ertbGateway           *ertb.ERTBStreamingGateway
+	streamFilter          *incrementalStreamFilter
 	requireNativeIdentity bool
 }
 
 // NewStreamAccumulator khởi tạo bộ tích lũy stream
 // [NewStreamAccumulator] Tác dụng: Khởi tạo đối tượng mới cho luồng dữ liệu SSE Stream accumulator | Tệp: internal/agent/providers.go.
 func NewStreamAccumulator(activeSessID string, emit func(evtType string, sessionID string, payload any)) *StreamAccumulator {
+	sf := newIncrementalStreamFilter()
 	return &StreamAccumulator{
 		byIndex:      make(map[int]*rawToolCallDelta),
 		byID:         make(map[string]*rawToolCallDelta),
 		activeSessID: activeSessID,
 		startTime:    time.Now(),
 		eventEmitter: emit,
-		ertbGateway:  ertb.NewERTBStreamingGateway(),
+		ertbGateway:  sf.ertbGateway,
+		streamFilter: sf,
 	}
 }
 
@@ -3836,15 +4254,18 @@ func (acc *StreamAccumulator) GetFinishReason() string {
 	return acc.finishReason
 }
 
-// HasUserVisibleOutput reports whether response text or reasoning has already
+// HasUserVisibleOutput reports in O(1) whether response text or reasoning has already
 // been streamed. Tool-call argument deltas alone are not user-visible output.
-// [StreamAccumulator.HasUserVisibleOutput] Tác dụng: Kiểm tra sự tồn tại của user visible output | Gọi tới: extractUserStreamText, String, Len.
+// [StreamAccumulator.HasUserVisibleOutput] Tác dụng: Kiểm tra sự tồn tại của user visible output | Gọi tới: HasVisibleOutput, Len.
 func (acc *StreamAccumulator) HasUserVisibleOutput() bool {
-	return extractUserStreamText(acc.contentBuilder.String()) != "" || acc.reasoningBuilder.Len() > 0
+	if acc.streamFilter != nil && acc.streamFilter.HasVisibleOutput() {
+		return true
+	}
+	return acc.reasoningBuilder.Len() > 0 || (acc.streamFilter != nil && acc.streamFilter.thinkBuilder.Len() > 0)
 }
 
-// IngestDelta xử lý một delta chunk từ OpenAI / Gemini / DeepSeek SSE stream
-// [StreamAccumulator.IngestDelta] Tác dụng: Xử lý nghiệp vụ ingest delta | Gọi tới: WriteString, acc.eventEmitter, String, Seconds, contentText, Len, IsolateThinking, extractUserStreamText.
+// IngestDelta xử lý một delta chunk từ OpenAI / Gemini / DeepSeek SSE stream theo độ phức tạp O(|delta|) (D21).
+// [StreamAccumulator.IngestDelta] Tác dụng: Xử lý nghiệp vụ ingest delta | Gọi tới: WriteString, acc.eventEmitter, String, Seconds, contentText, Len, streamFilter.Ingest.
 func (acc *StreamAccumulator) IngestDelta(delta map[string]any) {
 	if delta == nil {
 		return
@@ -3870,14 +4291,17 @@ func (acc *StreamAccumulator) IngestDelta(delta map[string]any) {
 		}
 	}
 
-	// 2. Content delta
+	// 2. Content delta (strictly O(len(c)) incremental filtering via acc.streamFilter -> acc.ertbGateway)
 	if c := contentText(delta["content"]); c != "" {
 		acc.contentBuilder.WriteString(c)
+		if acc.streamFilter == nil {
+			acc.streamFilter = newIncrementalStreamFilter()
+			acc.ertbGateway = acc.streamFilter.ertbGateway
+		}
+		thinkAdded := acc.streamFilter.Ingest(c)
 		if acc.eventEmitter != nil {
-			rawContentSoFar := acc.contentBuilder.String()
-			if acc.reasoningBuilder.Len() == 0 && (strings.Contains(rawContentSoFar, "<think>") || strings.Contains(rawContentSoFar, "<thought>")) {
-				thSoFar, _ := IsolateThinking(rawContentSoFar)
-				if thSoFar != "" {
+			if acc.reasoningBuilder.Len() == 0 && thinkAdded {
+				if thSoFar := acc.streamFilter.ThinkingFull(); thSoFar != "" {
 					acc.eventEmitter("thought_stream", acc.activeSessID, map[string]any{
 						"delta":   c,
 						"full":    thSoFar,
@@ -3885,7 +4309,7 @@ func (acc *StreamAccumulator) IngestDelta(delta map[string]any) {
 					})
 				}
 			}
-			cleanStream := extractUserStreamText(rawContentSoFar)
+			cleanStream := acc.streamFilter.VisibleStream()
 			if cleanStream != "" {
 				acc.emittedVisibleStream = true
 				acc.eventEmitter("content_stream", acc.activeSessID, map[string]any{
