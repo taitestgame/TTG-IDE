@@ -70,6 +70,7 @@ export const SoloAgentCard: React.FC<SoloAgentCardProps> = ({
   return (
     <div
       id={message?.id ? `vibe-solo-msg-${message.id}` : 'vibe-solo-msg-live'}
+      className="ttg-solo-turn"
       style={{
         background: 'transparent',
         border: 'none',

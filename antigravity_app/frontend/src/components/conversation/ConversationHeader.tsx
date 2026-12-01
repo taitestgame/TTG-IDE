@@ -12,6 +12,7 @@ import { VI } from '../../services/i18n';
 interface ConversationHeaderProps {
   title: string;
   badge?: string;
+  context?: React.ReactNode;
   actions?: React.ReactNode;
   detailsOpen?: boolean;
   isRunning?: boolean;
@@ -21,6 +22,7 @@ interface ConversationHeaderProps {
 export const ConversationHeader: React.FC<ConversationHeaderProps> = memo(({
   title,
   badge,
+  context,
   actions,
   detailsOpen = false,
   isRunning = false,
@@ -34,6 +36,7 @@ export const ConversationHeader: React.FC<ConversationHeaderProps> = memo(({
           {title}
         </h2>
       </div>
+      {context && <div className="ttg-conv-header-context">{context}</div>}
       <div className="ttg-conv-header-actions">
         {actions}
         {onToggleTimeline && (

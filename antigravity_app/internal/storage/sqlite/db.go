@@ -129,6 +129,17 @@ func Open(dbPath string) (*DB, error) {
 			return nil, fmt.Errorf("migrate cron status field %s: %w", column, err)
 		}
 	}
+	for column, definition := range map[string]string{
+		"root_task_id":         "TEXT NOT NULL DEFAULT ''",
+		"caller_role":          "TEXT NOT NULL DEFAULT ''",
+		"correlation_id":       "TEXT NOT NULL DEFAULT ''",
+		"provider_response_id": "TEXT NOT NULL DEFAULT ''",
+	} {
+		if err := ensureColumn(conn, "model_usage", column, definition); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("migrate model_usage field %s: %w", column, err)
+		}
+	}
 	var messages, indexed int
 	if err := conn.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&messages); err == nil && messages > 0 {
 		if err := conn.QueryRow(`SELECT COUNT(*) FROM messages_fts`).Scan(&indexed); err == nil && indexed == 0 {

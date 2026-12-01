@@ -1,0 +1,2 @@
+go test fuzz v1
+string("<turn_ContrACt>\x8f</turn_ContrACt>")

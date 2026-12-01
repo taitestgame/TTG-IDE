@@ -204,6 +204,8 @@ export function GitStatus():Promise<string>;
 
 export function GrepSearch(arg1:string,arg2:string):Promise<string>;
 
+export function ImportChatAttachment(arg1:string,arg2:string,arg3:string):Promise<string>;
+
 export function IndexLivingCodebase(arg1:string,arg2:Array<impact.DirtyDraft>):Promise<impact.LivingIndexSummary>;
 
 export function KillAllBackgroundTasks():Promise<string>;

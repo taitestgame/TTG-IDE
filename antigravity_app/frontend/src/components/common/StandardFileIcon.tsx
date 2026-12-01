@@ -5,6 +5,22 @@
 // ============================================================================
 
 import React, { useState } from 'react';
+import { Archive, File, FileCheck2, Folder, Monitor, ScrollText } from 'lucide-react';
+
+const utilityIcons = {
+  archive: { icon: Archive, color: 'var(--ttg-file-archive)' },
+  checksum: { icon: FileCheck2, color: 'var(--ttg-file-checksum)' },
+  log: { icon: ScrollText, color: 'var(--ttg-file-log)' },
+  application: { icon: Monitor, color: 'var(--ttg-file-log)' },
+};
+
+const utilityExtensions = new Map<string, keyof typeof utilityIcons>([
+  ...['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'bz2', 'xz'].map(ext => [ext, 'archive'] as const),
+  ...['sha1', 'sha256', 'sha512', 'md5'].map(ext => [ext, 'checksum'] as const),
+  ['log', 'log'],
+  ['exe', 'application'],
+  ['msi', 'application'],
+]);
 
 // [StandardFileIconProps] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho standard tệp tin biểu tượng (Icon) props | Liên kết: frontend/src/components/common/StandardFileIcon.tsx.
 interface StandardFileIconProps {
@@ -155,11 +171,20 @@ export const StandardFileIcon: React.FC<StandardFileIconProps> = ({
   className = '',
   style = {},
 }) => {
-  const [hasError, setHasError] = useState(false);
-  const clean = (filename || '').trim().replace(/^[/\\]+|[/\\]+$/g, '');
-  const isDir = isFolder || clean.endsWith('/') || clean.endsWith('\\') || clean === '.' || clean === '..';
+  const [failedPath, setFailedPath] = useState('');
+  const trimmed = (filename || '').trim();
+  const clean = trimmed.replace(/^[/\\]+|[/\\]+$/g, '');
+  const isDir = isFolder || /[/\\]$/.test(trimmed) || clean === '.' || clean === '..';
   const baseName = clean.split(/[/\\]/).filter(Boolean).pop() || clean;
   const lowerBase = baseName.toLowerCase();
+  const extension = lowerBase.includes('.') ? lowerBase.split('.').pop()! : '';
+  const utility = isDir ? undefined : utilityExtensions.get(extension);
+  const fixedSize = { flexShrink: 0, ...style };
+
+  if (utility) {
+    const { icon: Icon, color } = utilityIcons[utility];
+    return <Icon aria-hidden="true" size={size} strokeWidth={1.7} className={className} style={{ color, ...fixedSize }} />;
+  }
 
   let iconPath = '';
   if (isDir) {
@@ -174,18 +199,20 @@ export const StandardFileIcon: React.FC<StandardFileIconProps> = ({
     if (exactMatch) {
       iconPath = `/icons/files/${exactMatch}`;
     } else {
-      const ext = lowerBase.split('.').pop() || '';
-      const extMatch = EXTENSION_MAP[ext];
+      const extMatch = Object.prototype.hasOwnProperty.call(EXTENSION_MAP, extension) ? EXTENSION_MAP[extension] : undefined;
       if (extMatch) {
         iconPath = `/icons/files/${extMatch}`;
       } else {
+        const Icon = ['cxx', 'cs', 'php', 'rb', 'kt', 'svelte'].includes(extension) ? null : File;
+        if (Icon) return <Icon aria-hidden="true" size={size} strokeWidth={1.7} className={className} style={fixedSize} />;
         iconPath = '/icons/files/code-gray.svg';
       }
     }
   }
 
-  if (hasError) {
-    return <span style={{ fontSize: `${size}px`, lineHeight: 1, ...style }}>{isDir ? '📁' : '📄'}</span>;
+  if (failedPath === iconPath) {
+    const Fallback = isDir ? Folder : File;
+    return <Fallback aria-hidden="true" size={size} strokeWidth={1.7} className={className} style={fixedSize} />;
   }
 
   return (
@@ -195,7 +222,7 @@ export const StandardFileIcon: React.FC<StandardFileIconProps> = ({
       height={size}
       alt=""
       draggable={false}
-      onError={() => setHasError(true)}
+      onError={() => setFailedPath(iconPath)}
       className={className}
       style={{
         display: 'inline-block',

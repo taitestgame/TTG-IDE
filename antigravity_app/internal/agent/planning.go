@@ -2875,6 +2875,90 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 		}
 	}
 
+	// Propagate structured search_web evidence metadata into ExecutionReceipt so
+	// CompletionVerdict can deterministically distinguish tool execution success from
+	// actual evidence retrieval and count/freshness constraint satisfaction.
+	if canonical == "search_web" && success {
+		const startTag = "<search_web_metadata_json>\n"
+		const endTag = "\n</search_web_metadata_json>"
+		if s := strings.Index(call.Result, startTag); s >= 0 {
+			if e := strings.Index(call.Result[s+len(startTag):], endTag); e > 0 {
+				var sr struct {
+					RequestedCount              int    `json:"requested_count"`
+					RetrievedCount              int    `json:"retrieved_count"`
+					VerifiedMatchedCount        int    `json:"verified_matched_count"`
+					UnverifiedCount             int    `json:"unverified_count"`
+					PartialResult               bool   `json:"partial_result"`
+					FreshnessVerificationStatus string `json:"freshness_verification_status"`
+					TimeRange                   string `json:"time_range"`
+					DateField                   string `json:"date_field"`
+				}
+				if json.Unmarshal([]byte(call.Result[s+len(startTag):s+len(startTag)+e]), &sr) == nil {
+					meta["search_evidence_present"] = "true"
+					meta["search_requested_count"] = fmt.Sprintf("%d", sr.RequestedCount)
+					meta["search_retrieved_count"] = fmt.Sprintf("%d", sr.RetrievedCount)
+					meta["search_verified_matched_count"] = fmt.Sprintf("%d", sr.VerifiedMatchedCount)
+					meta["search_unverified_count"] = fmt.Sprintf("%d", sr.UnverifiedCount)
+					meta["search_partial_result"] = fmt.Sprintf("%t", sr.PartialResult)
+					meta["search_freshness_status"] = sr.FreshnessVerificationStatus
+					meta["search_time_range"] = sr.TimeRange
+					meta["search_date_field"] = sr.DateField
+				}
+			}
+		}
+	}
+
+	// Propagate structured fetch_web_request metadata (JSON compaction, item counts, truncation,
+	// and host-observed structured records) into ExecutionReceipt so CompletionVerdict and
+	// autonomous continuation never treat a truncated fetch as erasing unmet evidence.
+	if canonical == "fetch_web_request" && success {
+		const startTag = "<fetch_web_metadata_json>\n"
+		const endTag = "\n</fetch_web_metadata_json>"
+		if s := strings.Index(call.Result, startTag); s >= 0 {
+			if e := strings.Index(call.Result[s+len(startTag):], endTag); e > 0 {
+				var fr struct {
+					FinalURL         string                         `json:"final_url"`
+					StatusCode       int                            `json:"status_code"`
+					ContentType      string                         `json:"content_type"`
+					RawBytes         int                            `json:"raw_bytes"`
+					DeliveredBytes   int                            `json:"delivered_bytes"`
+					Truncated        bool                           `json:"truncated"`
+					Compacted        bool                           `json:"compacted"`
+					JSONStructured   bool                           `json:"json_structured"`
+					JSONTotalCount   int                            `json:"json_total_count"`
+					ItemsReceived    int                            `json:"items_received"`
+					ItemsDelivered   int                            `json:"items_delivered"`
+					Offset           int                            `json:"offset"`
+					NextOffset       int                            `json:"next_offset"`
+					ExtractedRecords []HostStructuredEvidenceRecord `json:"extracted_records"`
+				}
+				if json.Unmarshal([]byte(call.Result[s+len(startTag):s+len(startTag)+e]), &fr) == nil {
+					meta["fetch_evidence_present"] = "true"
+					meta["fetch_final_url"] = fr.FinalURL
+					meta["fetch_status_code"] = fmt.Sprintf("%d", fr.StatusCode)
+					meta["fetch_raw_bytes"] = fmt.Sprintf("%d", fr.RawBytes)
+					meta["fetch_delivered_bytes"] = fmt.Sprintf("%d", fr.DeliveredBytes)
+					meta["fetch_truncated"] = fmt.Sprintf("%t", fr.Truncated)
+					meta["fetch_compacted"] = fmt.Sprintf("%t", fr.Compacted)
+					meta["fetch_json_structured"] = fmt.Sprintf("%t", fr.JSONStructured)
+					meta["fetch_total_count"] = fmt.Sprintf("%d", fr.JSONTotalCount)
+					meta["fetch_items_received"] = fmt.Sprintf("%d", fr.ItemsReceived)
+					meta["fetch_items_delivered"] = fmt.Sprintf("%d", fr.ItemsDelivered)
+					meta["fetch_offset"] = fmt.Sprintf("%d", fr.Offset)
+					meta["fetch_next_offset"] = fmt.Sprintf("%d", fr.NextOffset)
+					if len(fr.ExtractedRecords) > 0 {
+						if recBytes, err := json.Marshal(fr.ExtractedRecords); err == nil {
+							meta["fetch_extracted_records_json"] = string(recBytes)
+						}
+					}
+				}
+			}
+		} else if strings.Contains(call.Result, "truncated=true") || strings.Contains(call.Result, "[Content truncated") {
+			meta["fetch_evidence_present"] = "true"
+			meta["fetch_truncated"] = "true"
+		}
+	}
+
 	errStr := ""
 	if !success {
 		errStr = outTrimmed
@@ -3072,6 +3156,9 @@ func findUnfencedToolDirectiveLeak(text string) string {
 // open-ended semantic answer quality, which a tool receipt alone cannot prove.
 type CompletionVerdict struct {
 	Accepted                   bool     `json:"accepted"`
+	ToolExecutionSuccess       bool     `json:"toolExecutionSuccess"`
+	EvidenceRetrievalSuccess   bool     `json:"evidenceRetrievalSuccess"`
+	ConstraintSatisfaction     string   `json:"constraintSatisfaction"`
 	ExecutionEvidenceVerified  bool     `json:"executionEvidenceVerified"`
 	ProcessExecutionVerified   bool     `json:"processExecutionVerified,omitempty"`
 	WorkspaceChangesReconciled bool     `json:"workspaceChangesReconciled,omitempty"`
@@ -3091,12 +3178,19 @@ const (
 	SemanticQualityHostOracle              = "host_deterministic_oracle"
 	SemanticQualityUnverifiedByHostReceipt = "UNVERIFIED"
 
-	VerificationCoverageHostOracle             = "full_deterministic_oracle"
-	VerificationCoveragePartialExternalUnknown = "partial_external_effects_unknown"
-	VerificationCoverageReceiptOnly            = "execution_receipt_only"
-	VerificationCoverageToolFree               = "tool_free_no_oracle"
-	VerificationCoverageHaltedUnknown          = "halted_unknown_outcome"
-	VerificationCoverageInsufficient           = "insufficient_evidence"
+	ConstraintSatisfactionVerified            = "verified_by_host_oracle"
+	ConstraintSatisfactionUnverifiedByReceipt = "unverified_by_receipt_only"
+	ConstraintSatisfactionPartialUnverified   = "partial_or_unverified_evidence"
+	ConstraintSatisfactionNotApplicable       = "not_applicable"
+	ConstraintSatisfactionUnsatisfied         = "unsatisfied"
+
+	VerificationCoverageHostOracle                = "full_deterministic_oracle"
+	VerificationCoveragePartialExternalUnknown    = "partial_external_effects_unknown"
+	VerificationCoveragePartialUnverifiedEvidence = "partial_or_unverified_evidence"
+	VerificationCoverageReceiptOnly               = "execution_receipt_only"
+	VerificationCoverageToolFree                  = "tool_free_no_oracle"
+	VerificationCoverageHaltedUnknown             = "halted_unknown_outcome"
+	VerificationCoverageInsufficient              = "insufficient_evidence"
 )
 
 // isPreLaunchBoundaryBlockedReceipt returns true ONLY when host metadata and
@@ -3358,8 +3452,105 @@ func EvaluateCompletionVerdict(contract CompletionContract, scope ActionScope, r
 			oracleVerified, execEvidenceOK, reason,
 		)
 	}
+	toolExecSuccess := false
+	evidenceRetrieved := false
+	sawSearchEvidence := false
+	searchHasAnyRetrieved := false
+	searchHasUnmetConstraints := false
+	searchHasZeroVerified := false
+	maxSearchRequested := 0
+	sawFetchEvidence := false
+	hasStructuredMCPFollowup := false
+	for _, rec := range receipts {
+		if rec.Success && rec.Verified {
+			toolExecSuccess = true
+			if strings.HasPrefix(rec.CanonicalID, "mcp__") {
+				// MCP structured data tools can supply verified follow-up evidence only when not truncated/empty.
+				if rec.Metadata == nil || rec.Metadata["fetch_truncated"] != "true" {
+					hasStructuredMCPFollowup = true
+					evidenceRetrieved = true
+				}
+			}
+			if rec.Metadata != nil && rec.Metadata["fetch_evidence_present"] == "true" {
+				sawFetchEvidence = true
+				evidenceRetrieved = true
+			}
+			if rec.Metadata != nil && rec.Metadata["search_evidence_present"] == "true" {
+				sawSearchEvidence = true
+				retrieved := 0
+				verifiedMatched := 0
+				requested := 0
+				unverified := 0
+				_, _ = fmt.Sscanf(rec.Metadata["search_retrieved_count"], "%d", &retrieved)
+				_, _ = fmt.Sscanf(rec.Metadata["search_verified_matched_count"], "%d", &verifiedMatched)
+				_, _ = fmt.Sscanf(rec.Metadata["search_requested_count"], "%d", &requested)
+				_, _ = fmt.Sscanf(rec.Metadata["search_unverified_count"], "%d", &unverified)
+				if requested > maxSearchRequested {
+					maxSearchRequested = requested
+				}
+				if retrieved > 0 {
+					searchHasAnyRetrieved = true
+					evidenceRetrieved = true
+				}
+				if rec.Metadata["search_partial_result"] == "true" ||
+					(requested > 0 && verifiedMatched < requested) ||
+					(rec.Metadata["search_time_range"] != "" && rec.Metadata["search_time_range"] != "any" && unverified > 0) {
+					searchHasUnmetConstraints = true
+					if verifiedMatched == 0 {
+						searchHasZeroVerified = true
+					}
+				}
+			} else if rec.Outcome == capabilities.OutcomeCommitted || len(rec.Evidence) > 0 || len(rec.Effects) > 0 {
+				evidenceRetrieved = true
+			}
+		}
+	}
+	structuredLedger := BuildHostStructuredEvidenceLedger(receipts)
+	fetchHasTruncatedShortfall := structuredLedger != nil && structuredLedger.AnyTruncatedShortfall
+	uniqueFetchRecords := 0
+	if structuredLedger != nil {
+		uniqueFetchRecords = structuredLedger.UniqueVerifiedRecords
+	}
+	// A fetch_web_request receipt NEVER blindly clears unmet search constraints:
+	// it satisfies them only when it is not truncated with shortfall AND delivered enough
+	// unique host-observed structured records to cover maxSearchRequested (if requested).
+	fetchSatisfiesSearch := sawFetchEvidence && !fetchHasTruncatedShortfall && (maxSearchRequested == 0 || uniqueFetchRecords >= maxSearchRequested)
+	structuredFollowupSatisfied := fetchSatisfiesSearch || hasStructuredMCPFollowup
+
+	if sawSearchEvidence && !searchHasAnyRetrieved && !structuredFollowupSatisfied && uniqueFetchRecords == 0 {
+		evidenceRetrieved = false
+	}
+	constraintSat := ConstraintSatisfactionUnsatisfied
+	if accepted {
+		switch coverage {
+		case VerificationCoverageHostOracle:
+			constraintSat = ConstraintSatisfactionVerified
+		case VerificationCoverageReceiptOnly:
+			if (sawSearchEvidence && searchHasUnmetConstraints && !structuredFollowupSatisfied) || fetchHasTruncatedShortfall {
+				if (!searchHasAnyRetrieved && uniqueFetchRecords == 0) || (searchHasZeroVerified && uniqueFetchRecords == 0 && !hasStructuredMCPFollowup) {
+					constraintSat = ConstraintSatisfactionUnsatisfied
+				} else {
+					constraintSat = ConstraintSatisfactionPartialUnverified
+				}
+				coverage = VerificationCoveragePartialUnverifiedEvidence
+				reason = fmt.Sprintf(
+					"%s [CONSTRAINT_UNSATISFIED: ToolExecutionSuccess=%t, EvidenceRetrievalSuccess=%t, ConstraintSatisfaction=%s, SemanticQuality=%s, UniqueVerifiedRecords=%d, FetchTruncatedShortfall=%t]",
+					reason, toolExecSuccess, evidenceRetrieved, constraintSat, semQuality, uniqueFetchRecords, fetchHasTruncatedShortfall,
+				)
+			} else {
+				// Explicitly distinguish receipt-only execution from verified satisfaction of
+				// open-ended count/date/freshness constraints in user requests.
+				constraintSat = ConstraintSatisfactionUnverifiedByReceipt
+			}
+		case VerificationCoverageToolFree:
+			constraintSat = ConstraintSatisfactionNotApplicable
+		}
+	}
 	return CompletionVerdict{
 		Accepted:                   accepted,
+		ToolExecutionSuccess:       toolExecSuccess,
+		EvidenceRetrievalSuccess:   evidenceRetrieved,
+		ConstraintSatisfaction:     constraintSat,
 		ExecutionEvidenceVerified:  execEvidenceOK,
 		ProcessExecutionVerified:   sawCmdReceipt && allCmdProcVerified,
 		WorkspaceChangesReconciled: sawCmdReceipt && allCmdWorkspaceReconciled,
@@ -4617,6 +4808,10 @@ func (h *AgentRuntime) WaitForBackgroundReview(ctx context.Context) error {
 func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal, assistantAnswer string, toolCount int, messages []map[string]any, cfg AgentRuntimeConfig, provenance *TaskOutcomeProvenance) {
 	if strings.Contains(sessionID, "_sub_") {
 		h.emit("background_review_skipped", sessionID, map[string]any{"reason": "trivial_or_subagent"})
+		return
+	}
+	if toolCount == 0 && (provenance == nil || len(provenance.EvidenceRefs) == 0) {
+		h.emit("background_review_skipped", sessionID, map[string]any{"reason": "no_tool_execution"})
 		return
 	}
 	handler := h.sessionReviewHandler()

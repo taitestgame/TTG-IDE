@@ -582,7 +582,18 @@ func (a *App) publishAgentEventForGeneration(gen uint64, workspace string, evt a
 	if evt.Type == "model_usage" {
 		if usage, ok := evt.Payload.(*agent.ModelUsage); ok {
 			if db, release, err := a.databaseForGeneration(gen, workspace); err == nil {
-				_ = db.RecordModelUsage(usage.SessionID, usage.Provider, usage.Model, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens)
+				_ = db.RecordModelUsageDetailed(
+					usage.SessionID,
+					usage.RootTaskID,
+					usage.CallerRole,
+					usage.CorrelationID,
+					usage.ProviderResponseID,
+					usage.Provider,
+					usage.Model,
+					usage.PromptTokens,
+					usage.CompletionTokens,
+					usage.TotalTokens,
+				)
 				release()
 			}
 		}
@@ -1173,6 +1184,7 @@ func NewApp() *App {
 	app.agentRuntime.SetSessionReviewHandler(app.reviewHandler)
 	app.agentRuntime.SetSessionSearchHandler(app.makeWorkspaceSessionSearchHandler(1, cwd))
 	app.agentRuntime.SetSessionHistorySearchHandler(app.makeWorkspaceSessionHistorySearchHandler(1, cwd))
+	app.agentRuntime.SetSessionDiagnosticsProvider(app.makeWorkspaceSessionDiagnosticsProvider(1, cwd))
 	app.agentRuntime.SetUsageAccumulator(app.usageAcc)
 	for _, prov := range []string{"anthropic", "openai", "openrouter", "deepseek", "gemini"} {
 		p := agent.NewCredentialPool(prov, agent.StrategyFillFirst, app.authStore)
@@ -1641,6 +1653,7 @@ func (a *App) SetWorkspace(path string) error {
 	newRuntime.SetSessionReviewHandler(newReviewHandler)
 	newRuntime.SetSessionSearchHandler(a.makeWorkspaceSessionSearchHandler(newGen, path))
 	newRuntime.SetSessionHistorySearchHandler(a.makeWorkspaceSessionHistorySearchHandler(newGen, path))
+	newRuntime.SetSessionDiagnosticsProvider(a.makeWorkspaceSessionDiagnosticsProvider(newGen, path))
 	a.wireVisionAnalyzeForRuntime(newRuntime, newCapMgr, path, newGen)
 	a.wireAssistantMediaForWorkspace(newCapMgr, path, newGen)
 	a.wireResearchLabToolsForWorkspace(newCapMgr, path, newGen)
@@ -7699,7 +7712,7 @@ func (a *App) assistantCall(ctx context.Context, method string, data json.RawMes
 			}
 		}
 		current, _ := a.GetSetting("assistant_current_session")
-		return map[string]any{"workspace": a.workspaceRoot, "models": models, "modelId": modelID, "modelRotation": a.GetModelRotationConfig(), "permission": a.assistantPermission(), "hotkey": "Ctrl+Space", "hotkeyError": a.assistantHotkeyError, "currentSessionId": current, "language": "Go", "tools": s.tools.GetDefinitions(), "skills": a.GetSkills()}, nil
+		return map[string]any{"workspace": a.workspaceRoot, "models": models, "modelId": modelID, "modelRotation": a.GetModelRotationConfig(), "permission": a.assistantPermission(), "personality": a.assistantPersonality(), "hotkey": "Ctrl+Space", "hotkeyError": a.assistantHotkeyError, "currentSessionId": current, "language": "Go", "tools": s.tools.GetDefinitions(), "skills": a.GetSkills()}, nil
 	case "sessions":
 		all, err := a.ListSessions()
 		out := []any{}
@@ -7876,6 +7889,17 @@ func (a *App) assistantCall(ctx context.Context, method string, data json.RawMes
 			s.runtime.SetPermissionMode(in.Name)
 		}
 		return nil, nil
+	case "personality":
+		return a.assistantPersonality(), nil
+	case "personality_save":
+		var p agent.AssistantPersonalityConfig
+		if err := json.Unmarshal(data, &p); err != nil {
+			return nil, err
+		}
+		if err := a.saveAssistantPersonality(p); err != nil {
+			return nil, err
+		}
+		return a.assistantPersonality(), nil
 	case "image_model":
 		if in.ModelID != "" && !a.hasConfiguredModel(in.ModelID) {
 			return nil, fmt.Errorf("model không tồn tại")
@@ -8243,6 +8267,7 @@ func (s *assistantService) prepare() error {
 	rt.SetUsageAccumulator(s.app.usageAcc)
 	rt.SetSessionSearchHandler(s.app.makeWorkspaceSessionSearchHandler(ownerGen, ownerWS))
 	rt.SetSessionHistorySearchHandler(s.app.makeWorkspaceSessionHistorySearchHandler(ownerGen, ownerWS))
+	rt.SetSessionDiagnosticsProvider(s.app.makeWorkspaceSessionDiagnosticsProvider(ownerGen, ownerWS))
 	rt.SetPermissionMode(s.app.assistantPermission())
 	s.app.wireVisionAnalyzeForRuntime(rt, tools, ownerWS, ownerGen)
 	s.app.attachAccountPoolsToRuntime(rt, nil)
@@ -8347,6 +8372,8 @@ func (s *assistantService) executeConfigured(ctx context.Context, id, prompt str
 		}
 	}
 	cfg.SchedulerConfigured = s.app != nil && s.app.cronScheduler != nil
+	pCfg := s.app.assistantPersonality()
+	cfg.AssistantPersonality = &pCfg
 	rt.SetConfig(cfg)
 	active := map[string]bool{}
 	for _, key := range rt.ActiveRunIDs() {
@@ -9583,6 +9610,115 @@ func (a *App) assistantPermission() string {
 		return value
 	}
 	return "ask"
+}
+
+func (a *App) assistantPersonality() agent.AssistantPersonalityConfig {
+	def := agent.DefaultAssistantPersonalityConfig()
+	if a == nil {
+		return def
+	}
+	raw, err := a.GetSetting("assistant_personality")
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return def
+	}
+	var cfg agent.AssistantPersonalityConfig
+	if json.Unmarshal([]byte(raw), &cfg) != nil {
+		return def
+	}
+	return cfg.Normalize()
+}
+
+func (a *App) saveAssistantPersonality(cfg agent.AssistantPersonalityConfig) error {
+	if a == nil {
+		return fmt.Errorf("app unavailable")
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	normalized := cfg.Normalize()
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return err
+	}
+	return a.SaveSetting("assistant_personality", string(raw))
+}
+
+func (a *App) makeWorkspaceSessionDiagnosticsProvider(expectedGen uint64, workspace string) agent.SessionDiagnosticsProvider {
+	return func(ctx context.Context, sessionID string) (*agent.HostSessionDiagnosticsSnapshot, error) {
+		if a == nil || strings.TrimSpace(sessionID) == "" {
+			return nil, fmt.Errorf("diagnostics unavailable")
+		}
+		db, release, err := a.databaseForGeneration(expectedGen, workspace)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		wsPath, wsErr := db.GetSessionWorkspacePath(sessionID)
+		if wsErr == nil && strings.TrimSpace(wsPath) != "" && !sameWorkspace(wsPath, workspace) {
+			return nil, fmt.Errorf("DIAGNOSE_SESSION_CROSS_WORKSPACE_DENIED")
+		}
+		rows, err := db.GetSessionModelUsageByRole(sessionID)
+		if err != nil {
+			return nil, err
+		}
+		msgs, _ := db.GetMessages(sessionID)
+		roleMap := make(map[string]*agent.DiagnosticUsageSummary)
+		roleOrder := make([]string, 0, len(rows))
+		snap := &agent.HostSessionDiagnosticsSnapshot{
+			SessionID:       sessionID,
+			WorkspacePath:   workspace,
+			MessageCount:    len(msgs),
+			TelemetrySource: "sqlite.model_usage",
+		}
+		for _, r := range rows {
+			role := strings.TrimSpace(r.CallerRole)
+			if role == "" {
+				role = "assistant"
+			}
+			entry, exists := roleMap[role]
+			if !exists {
+				entry = &agent.DiagnosticUsageSummary{CallerRole: role}
+				roleMap[role] = entry
+				roleOrder = append(roleOrder, role)
+			}
+			entry.Requests += r.Requests
+			entry.PromptTokens += r.PromptTokens
+			entry.CompletionTokens += r.CompletionTokens
+			entry.TotalTokens += r.TotalTokens
+			if r.Model != "" {
+				foundModel := false
+				for _, existing := range entry.Models {
+					if existing == r.Model {
+						foundModel = true
+						break
+					}
+				}
+				if !foundModel {
+					entry.Models = append(entry.Models, r.Model)
+				}
+			}
+			if r.Provider != "" {
+				foundProv := false
+				for _, existing := range entry.Providers {
+					if existing == r.Provider {
+						foundProv = true
+						break
+					}
+				}
+				if !foundProv {
+					entry.Providers = append(entry.Providers, r.Provider)
+				}
+			}
+			snap.TotalRequests += r.Requests
+			snap.TotalPromptTokens += r.PromptTokens
+			snap.TotalCompTokens += r.CompletionTokens
+			snap.TotalTokens += r.TotalTokens
+		}
+		for _, role := range roleOrder {
+			snap.UsageByRole = append(snap.UsageByRole, *roleMap[role])
+		}
+		return snap, nil
+	}
 }
 
 // [App.assistantDisabledTools] Tác dụng: Xử lý nghiệp vụ Trợ lý đa năng disabled danh sách công cụ (Tools) | Gọi tới: a.GetSetting, DisabledTools, json.Unmarshal.

@@ -527,6 +527,7 @@ var defaultToolRegistryDescriptors = map[string]ToolDescriptor{
 	"fetch_web_browser":     {ID: "fetch_web_browser", Effects: []EffectKind{EffectRead}},
 	"vision_analyze":        {ID: "vision_analyze", Effects: []EffectKind{EffectRead}},
 	"session_search":        {ID: "session_search", Effects: []EffectKind{EffectRead}},
+	"diagnose_session":      {ID: "diagnose_session", Effects: []EffectKind{EffectRead}},
 	"skills_list":           {ID: "skills_list", Effects: []EffectKind{EffectRead}},
 	"skill_view":            {ID: "skill_view", Effects: []EffectKind{EffectRead}},
 	"list_mcp_tools":        {ID: "list_mcp_tools", Effects: []EffectKind{EffectRead}},

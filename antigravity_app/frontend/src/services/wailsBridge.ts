@@ -265,6 +265,12 @@ export const WailsService = {
     ].join('\n');
   },
 
+  importChatAttachment: async (workspace: string, name: string, data: string): Promise<string> => {
+    const app = getApp();
+    if (!app?.ImportChatAttachment) throw new Error('Cần chạy bản TTG IDE desktop để đính kèm tệp.');
+    return app.ImportChatAttachment(workspace, name, data);
+  },
+
   readFile: async (path: string): Promise<string> => {
     if (isWails && getApp()?.ReadFile) {
       return getApp().ReadFile(path);

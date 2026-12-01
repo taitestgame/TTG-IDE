@@ -1834,7 +1834,8 @@ func callAnthropicMessages(ctx context.Context, sessionID string, cfg AgentRunti
 		return nil, fmt.Errorf("Anthropic Messages API returned a non-streaming response: %s", strings.TrimSpace(string(responseBody)))
 	}
 	capture := &streamAttemptCapture{}
-	output, streamErr := readAnthropicEventStreamWithCapture(ctx, sessionID, resp.Body, callbacks, capture)
+	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
+	output, streamErr := readAnthropicEventStreamWithCapture(ctx, sessionID, resp.Body, callbacks, capture, ertbActive)
 	if capturedLimits == nil {
 		capturedLimits = parseModelRateLimitHeaders(resp.Header)
 	}
@@ -2021,7 +2022,7 @@ func readAnthropicEventStream(ctx context.Context, sessionID string, body io.Rea
 	return readAnthropicEventStreamWithCapture(ctx, sessionID, body, callbacks, &streamAttemptCapture{})
 }
 
-func readAnthropicEventStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture) (*ParsedModelOutput, error) {
+func readAnthropicEventStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
 	acc := NewStreamAccumulator(sessionID, callbacks.emit)
 	blocks := make(map[int]map[string]any)
 	var eventName string
@@ -2180,41 +2181,12 @@ func readAnthropicEventStreamWithCapture(ctx context.Context, sessionID string, 
 	if err != nil {
 		return nil, err
 	}
-	var protocolError string
-	var resolvedMode string
-	var modeSource string
-	var ertbWireLines []string
-	reqMode, _ := TurnOutputModeFromContext(ctx)
-	if len(calls) == 0 {
-		var stripped bool
-		content, calls, ertbWireLines, protocolError, stripped, resolvedMode, modeSource = extractERTBTextToolCallsAndProtocolErrorsWithMode(content, reqMode)
-		if stripped && raw != nil {
-			raw["hallucinated_tool_result_stripped"] = true
-		}
-		if len(calls) > 0 {
-			var rebuilt []string
-			for i := range calls {
-				EnrichToolCallMetadata(&calls[i])
-				rebuilt = append(rebuilt, FormatERTBDirectCallLine(calls[i].Name, calls[i].Arguments))
-			}
-			if raw != nil {
-				raw["content"] = strings.Join(rebuilt, "\n")
-				delete(raw, "tool_calls")
-			}
-		} else if protocolError != "" && raw != nil {
-			raw["content"] = content
-		}
-	} else {
-		if sanitized, stripped := ertb.StripHallucinatedToolResults(content); stripped {
-			content = sanitized
-			if raw != nil {
-				raw["hallucinated_tool_result_stripped"] = true
-			}
-		}
-		content = stripERTBCallLinesFromChatText(content)
-		resolvedMode = ertb.OutputToolDirective.String()
-		modeSource = "native_tool_calls"
+	ertbActive := true
+	if len(ertbActiveOpt) > 0 {
+		ertbActive = ertbActiveOpt[0]
 	}
+	norm := normalizeProviderModelOutput(ctx, content, thinking, calls, ertbActive, raw)
+	raw = norm.RawMessage
 	raw["usage"] = usage
 	raw["finish_reason"] = acc.GetFinishReason()
 	promptTokens := int(numberValue(usage["prompt_tokens"]))
@@ -2222,16 +2194,23 @@ func readAnthropicEventStreamWithCapture(ctx context.Context, sessionID string, 
 	cachedTokens := int(numberValue(usage["cached_tokens"]))
 	finalUsageProvided := sawDeltaUsage && completed
 	return &ParsedModelOutput{
-		ThinkingText:       thinking,
-		ContentText:        content,
-		ERTBWire:           strings.Join(ertbWireLines, "\n"),
-		ToolCalls:          calls,
-		ProtocolError:      protocolError,
-		ResolvedOutputMode: resolvedMode,
-		GatewayModeSource:  modeSource,
-		RawMessage:         raw,
-		FinishReason:       acc.GetFinishReason(),
-		Usage:              &ModelUsage{SessionID: sessionID, ProviderResponseID: providerRespID, Model: "", UsageProvided: finalUsageProvided, PromptTokens: promptTokens, CompletionTokens: completionTokens, CachedTokens: cachedTokens, TotalTokens: promptTokens + completionTokens},
+		TurnProposal:           norm.TurnProposal,
+		TurnContractStatus:     norm.TurnContractStatus,
+		TurnContractIssue:      norm.TurnContractIssue,
+		ThinkingText:           norm.ThinkingText,
+		ContentText:            norm.ContentText,
+		ERTBWire:               norm.ERTBWire,
+		ToolCalls:              norm.ToolCalls,
+		ProtocolError:          norm.ProtocolError,
+		ProtocolErrors:         norm.ProtocolErrors,
+		RejectedProtocolText:   norm.RejectedProtocolText,
+		RequestedOutputMode:    norm.RequestedOutputMode,
+		OrchestratorModeSource: norm.OrchestratorModeSource,
+		ResolvedOutputMode:     norm.ResolvedOutputMode,
+		GatewayModeSource:      norm.GatewayModeSource,
+		RawMessage:             raw,
+		FinishReason:           acc.GetFinishReason(),
+		Usage:                  &ModelUsage{SessionID: sessionID, ProviderResponseID: providerRespID, Model: "", UsageProvided: finalUsageProvided, PromptTokens: promptTokens, CompletionTokens: completionTokens, CachedTokens: cachedTokens, TotalTokens: promptTokens + completionTokens},
 	}, nil
 }
 
@@ -2440,7 +2419,8 @@ func callGeminiNative(ctx context.Context, sessionID string, cfg AgentRuntimeCon
 		return nil, fmt.Errorf("Gemini returned a non-streaming response: %s", strings.TrimSpace(string(message)))
 	}
 	capture := &streamAttemptCapture{}
-	output, err := readGeminiEventStreamWithCapture(ctx, sessionID, resp.Body, callbacks, capture)
+	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
+	output, err := readGeminiEventStreamWithCapture(ctx, sessionID, resp.Body, callbacks, capture, ertbActive)
 	if capturedLimits == nil {
 		capturedLimits = parseModelRateLimitHeaders(resp.Header)
 	}
@@ -2796,7 +2776,7 @@ func readGeminiEventStream(ctx context.Context, sessionID string, source io.Read
 	return readGeminiEventStreamWithCapture(ctx, sessionID, source, callbacks, &streamAttemptCapture{})
 }
 
-func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, source io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture) (*ParsedModelOutput, error) {
+func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, source io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
 	output := &ParsedModelOutput{RawMessage: map[string]any{}, Usage: &ModelUsage{}}
 	reqMode, _ := TurnOutputModeFromContext(ctx)
 	ertbGateway := ertb.NewERTBStreamingGatewayWithMode(reqMode)
@@ -2858,64 +2838,26 @@ func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, sou
 	}
 	syncCapture(false)
 	_ = ertbGateway.Finalize()
-	rawMsg := map[string]any{
-		"role":    "assistant",
-		"content": output.ContentText,
+	ertbActive := true
+	if len(ertbActiveOpt) > 0 {
+		ertbActive = ertbActiveOpt[0]
 	}
-	extractedFromERTB := false
-	var ertbWireLines []string
-	if len(calls) == 0 {
-		var stripped bool
-		output.ContentText, calls, ertbWireLines, output.ProtocolError, stripped, output.ResolvedOutputMode, output.GatewayModeSource = extractERTBTextToolCallsAndProtocolErrorsWithMode(output.ContentText, reqMode)
-		output.ERTBWire = strings.Join(ertbWireLines, "\n")
-		if stripped {
-			rawMsg["hallucinated_tool_result_stripped"] = true
-		}
-		if len(calls) > 0 {
-			extractedFromERTB = true
-			var rebuilt []string
-			for i := range calls {
-				EnrichToolCallMetadata(&calls[i])
-				rebuilt = append(rebuilt, FormatERTBDirectCallLine(calls[i].Name, calls[i].Arguments))
-			}
-			rawMsg["content"] = strings.Join(rebuilt, "\n")
-		}
-	} else {
-		if sanitized, stripped := ertb.StripHallucinatedToolResults(output.ContentText); stripped {
-			output.ContentText = sanitized
-			rawMsg["hallucinated_tool_result_stripped"] = true
-		}
-		output.ContentText = stripERTBCallLinesFromChatText(output.ContentText)
-		output.ResolvedOutputMode = ertb.OutputToolDirective.String()
-		output.GatewayModeSource = "native_tool_calls"
-	}
-	output.ToolCalls = calls
-	if !extractedFromERTB {
-		rawMsg["content"] = output.ContentText
-	}
-	if output.ThinkingText != "" {
-		rawMsg["reasoning_content"] = output.ThinkingText
-	}
-	if len(calls) > 0 && !extractedFromERTB {
-		rawToolCalls := make([]map[string]any, 0, len(calls))
-		for _, tc := range calls {
-			argsJSON, _ := json.Marshal(tc.Arguments)
-			tcMap := map[string]any{
-				"id":   tc.ID,
-				"type": "function",
-				"function": map[string]any{
-					"name":      tc.Name,
-					"arguments": string(argsJSON),
-				},
-			}
-			if tc.ExtraContent != nil {
-				tcMap["extra_content"] = tc.ExtraContent
-			}
-			rawToolCalls = append(rawToolCalls, tcMap)
-		}
-		rawMsg["tool_calls"] = rawToolCalls
-	}
-	output.RawMessage = rawMsg
+	norm := normalizeProviderModelOutput(ctx, output.ContentText, output.ThinkingText, calls, ertbActive, map[string]any{"role": "assistant"})
+	output.TurnProposal = norm.TurnProposal
+	output.TurnContractStatus = norm.TurnContractStatus
+	output.TurnContractIssue = norm.TurnContractIssue
+	output.ContentText = norm.ContentText
+	output.ThinkingText = norm.ThinkingText
+	output.ERTBWire = norm.ERTBWire
+	output.ToolCalls = norm.ToolCalls
+	output.ProtocolError = norm.ProtocolError
+	output.ProtocolErrors = norm.ProtocolErrors
+	output.RejectedProtocolText = norm.RejectedProtocolText
+	output.RequestedOutputMode = norm.RequestedOutputMode
+	output.OrchestratorModeSource = norm.OrchestratorModeSource
+	output.ResolvedOutputMode = norm.ResolvedOutputMode
+	output.GatewayModeSource = norm.GatewayModeSource
+	output.RawMessage = norm.RawMessage
 	return output, nil
 }
 
@@ -3239,7 +3181,7 @@ func callOpenAIResponses(ctx context.Context, cfg AgentRuntimeConfig, sessionID 
 		return nil, fmt.Errorf("OpenAI Responses returned a non-streaming response")
 	}
 	capture := &streamAttemptCapture{}
-	output, err := readOpenAIResponsesStreamWithCapture(ctx, sessionID, resp.Body, callbacks, capture)
+	output, err := readOpenAIResponsesStreamWithCapture(ctx, sessionID, resp.Body, callbacks, capture, ertbActive)
 	finalUsage := curAttempt.FinishResponse(capture, err, rateLimits)
 	if err != nil {
 		return nil, err
@@ -3386,7 +3328,7 @@ func readOpenAIResponsesStream(ctx context.Context, sessionID string, body io.Re
 	return readOpenAIResponsesStreamWithCapture(ctx, sessionID, body, callbacks, &streamAttemptCapture{})
 }
 
-func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture) (*ParsedModelOutput, error) {
+func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
 	var text strings.Builder
 	var thinking strings.Builder
 	streamCalls := make(map[string]*streamedResponseToolCall)
@@ -3534,44 +3476,37 @@ func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string,
 		}
 		rawMessage["tool_calls"] = calls
 	}
-	var protocolError string
-	var resolvedMode string
-	var modeSource string
-	var ertbWireLines []string
-	reqMode, _ := TurnOutputModeFromContext(ctx)
-	if len(calls) == 0 {
-		var stripped bool
-		content, calls, ertbWireLines, protocolError, stripped, resolvedMode, modeSource = extractERTBTextToolCallsAndProtocolErrorsWithMode(content, reqMode)
-		if stripped {
-			rawMessage["hallucinated_tool_result_stripped"] = true
-		}
-		if len(calls) > 0 {
-			var rebuilt []string
-			for i := range calls {
-				EnrichToolCallMetadata(&calls[i])
-				rebuilt = append(rebuilt, FormatERTBDirectCallLine(calls[i].Name, calls[i].Arguments))
-			}
-			rawMessage["content"] = strings.Join(rebuilt, "\n")
-			delete(rawMessage, "tool_calls")
-		} else if protocolError != "" {
-			rawMessage["content"] = content
-		}
-	} else {
-		if sanitized, stripped := ertb.StripHallucinatedToolResults(content); stripped {
-			content = sanitized
-			rawMessage["hallucinated_tool_result_stripped"] = true
-		}
-		content = stripERTBCallLinesFromChatText(content)
-		resolvedMode = ertb.OutputToolDirective.String()
-		modeSource = "native_tool_calls"
+	ertbActive := true
+	if len(ertbActiveOpt) > 0 {
+		ertbActive = ertbActiveOpt[0]
 	}
+	norm := normalizeProviderModelOutput(ctx, content, thinking.String(), calls, ertbActive, rawMessage)
+	calls = norm.ToolCalls
 	if len(calls) > 0 {
 		finishReason = "tool_calls"
 	}
 	if usage != nil {
 		usage.SessionID = sessionID
 	}
-	return &ParsedModelOutput{ThinkingText: thinking.String(), ContentText: content, ERTBWire: strings.Join(ertbWireLines, "\n"), ToolCalls: calls, ProtocolError: protocolError, ResolvedOutputMode: resolvedMode, GatewayModeSource: modeSource, RawMessage: rawMessage, FinishReason: finishReason, Usage: usage}, nil
+	return &ParsedModelOutput{
+		TurnProposal:           norm.TurnProposal,
+		TurnContractStatus:     norm.TurnContractStatus,
+		TurnContractIssue:      norm.TurnContractIssue,
+		ThinkingText:           norm.ThinkingText,
+		ContentText:            norm.ContentText,
+		ERTBWire:               norm.ERTBWire,
+		ToolCalls:              calls,
+		ProtocolError:          norm.ProtocolError,
+		ProtocolErrors:         norm.ProtocolErrors,
+		RejectedProtocolText:   norm.RejectedProtocolText,
+		RequestedOutputMode:    norm.RequestedOutputMode,
+		OrchestratorModeSource: norm.OrchestratorModeSource,
+		ResolvedOutputMode:     norm.ResolvedOutputMode,
+		GatewayModeSource:      norm.GatewayModeSource,
+		RawMessage:             norm.RawMessage,
+		FinishReason:           finishReason,
+		Usage:                  usage,
+	}, nil
 }
 
 // [streamedResponseToolCall] Cấu trúc dữ liệu (struct) biểu diễn streamed response công cụ (Tool Call) call (internal/agent/providers.go).
@@ -4192,6 +4127,14 @@ func (acc *StreamAccumulator) IngestDelta(delta map[string]any) {
 // để không bao giờ rò rỉ lệnh ERTB (!call, !patch, !delta, !graph) hoặc tiền tố 1-byte (!) ra màn hình chat.
 func extractUserStreamText(full string) string {
 	_, userText := IsolateThinking(full)
+	trimmed := strings.TrimLeft(userText, " \t\r\n")
+	// Hold back partial leading <turn_contract> header fragments during SSE streaming
+	// so incomplete metadata tags never flash in the live UI stream.
+	lowerTrimmed := strings.ToLower(trimmed)
+	if strings.HasPrefix(lowerTrimmed, "<") && len(lowerTrimmed) < len(turnContractOpenTag) && strings.HasPrefix(turnContractOpenTag, lowerTrimmed) {
+		return ""
+	}
+	userText = StripTurnContractBlocks(userText)
 	return ertb.NewERTBStreamingGateway().IngestChunk(userText)
 }
 

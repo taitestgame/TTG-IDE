@@ -51,6 +51,7 @@ var parallelSafeTools = map[string]bool{
 	"skill_view":        true,
 	"skills_list":       true,
 	"session_search":    true,
+	"diagnose_session":  true,
 	"tool_search":       true,
 	"tool_describe":     true,
 }

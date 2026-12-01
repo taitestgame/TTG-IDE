@@ -132,6 +132,9 @@ export namespace agent {
 	}
 	export class CompletionVerdict {
 	    accepted: boolean;
+	    toolExecutionSuccess: boolean;
+	    evidenceRetrievalSuccess: boolean;
+	    constraintSatisfaction: string;
 	    executionEvidenceVerified: boolean;
 	    processExecutionVerified?: boolean;
 	    workspaceChangesReconciled?: boolean;
@@ -153,6 +156,9 @@ export namespace agent {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.accepted = source["accepted"];
+	        this.toolExecutionSuccess = source["toolExecutionSuccess"];
+	        this.evidenceRetrievalSuccess = source["evidenceRetrievalSuccess"];
+	        this.constraintSatisfaction = source["constraintSatisfaction"];
 	        this.executionEvidenceVerified = source["executionEvidenceVerified"];
 	        this.processExecutionVerified = source["processExecutionVerified"];
 	        this.workspaceChangesReconciled = source["workspaceChangesReconciled"];
@@ -210,6 +216,7 @@ export namespace agent {
 	    childTaskId?: string;
 	    operationId?: string;
 	    postimageSha256?: string;
+	    authoritativeVerdicts?: capabilities.AuthoritativeVerdictEvidence[];
 	    metadata?: Record<string, string>;
 	    error?: string;
 	
@@ -238,6 +245,7 @@ export namespace agent {
 	        this.childTaskId = source["childTaskId"];
 	        this.operationId = source["operationId"];
 	        this.postimageSha256 = source["postimageSha256"];
+	        this.authoritativeVerdicts = this.convertValues(source["authoritativeVerdicts"], capabilities.AuthoritativeVerdictEvidence);
 	        this.metadata = source["metadata"];
 	        this.error = source["error"];
 	    }
@@ -278,6 +286,252 @@ export namespace agent {
 	        this.actual = source["actual"];
 	    }
 	}
+	export class HostAuthoritativeMetricRow {
+	    subject: string;
+	    baselineLabel?: string;
+	    latencyBaselineNs?: number;
+	    latencyCandidateNs?: number;
+	    observedSpeedupX?: number;
+	    statisticallyVerified: boolean;
+	    bytesPerOpBaseline?: number;
+	    bytesPerOpCandidate?: number;
+	    bytesPerOpRatio?: number;
+	    allocsPerOpBaseline?: number;
+	    allocsPerOpCandidate?: number;
+	    allocsPerOpRatio?: number;
+	    baselineCV?: number;
+	    candidateCV?: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new HostAuthoritativeMetricRow(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.subject = source["subject"];
+	        this.baselineLabel = source["baselineLabel"];
+	        this.latencyBaselineNs = source["latencyBaselineNs"];
+	        this.latencyCandidateNs = source["latencyCandidateNs"];
+	        this.observedSpeedupX = source["observedSpeedupX"];
+	        this.statisticallyVerified = source["statisticallyVerified"];
+	        this.bytesPerOpBaseline = source["bytesPerOpBaseline"];
+	        this.bytesPerOpCandidate = source["bytesPerOpCandidate"];
+	        this.bytesPerOpRatio = source["bytesPerOpRatio"];
+	        this.allocsPerOpBaseline = source["allocsPerOpBaseline"];
+	        this.allocsPerOpCandidate = source["allocsPerOpCandidate"];
+	        this.allocsPerOpRatio = source["allocsPerOpRatio"];
+	        this.baselineCV = source["baselineCV"];
+	        this.candidateCV = source["candidateCV"];
+	    }
+	}
+	export class HostAuthoritativeFinding {
+	    subjectId: string;
+	    evidenceId: string;
+	    sourceKind?: string;
+	    receiptCallId: string;
+	    receiptOperationId?: string;
+	    receiptCanonicalTool?: string;
+	    receiptVerified: boolean;
+	    receiptResultSha256?: string;
+	    hostVerdictKind: string;
+	    hostVerdictLabel: string;
+	    proposedStatusLabel?: string;
+	    statusDiverges?: boolean;
+	    statisticalLimitations?: string;
+	    metrics?: HostAuthoritativeMetricRow[];
+	    stale?: boolean;
+	    staleReason?: string;
+	    supersededByCallId?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new HostAuthoritativeFinding(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.subjectId = source["subjectId"];
+	        this.evidenceId = source["evidenceId"];
+	        this.sourceKind = source["sourceKind"];
+	        this.receiptCallId = source["receiptCallId"];
+	        this.receiptOperationId = source["receiptOperationId"];
+	        this.receiptCanonicalTool = source["receiptCanonicalTool"];
+	        this.receiptVerified = source["receiptVerified"];
+	        this.receiptResultSha256 = source["receiptResultSha256"];
+	        this.hostVerdictKind = source["hostVerdictKind"];
+	        this.hostVerdictLabel = source["hostVerdictLabel"];
+	        this.proposedStatusLabel = source["proposedStatusLabel"];
+	        this.statusDiverges = source["statusDiverges"];
+	        this.statisticalLimitations = source["statisticalLimitations"];
+	        this.metrics = this.convertValues(source["metrics"], HostAuthoritativeMetricRow);
+	        this.stale = source["stale"];
+	        this.staleReason = source["staleReason"];
+	        this.supersededByCallId = source["supersededByCallId"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
+	export class HostAuthoritativeReport {
+	    hostRendered: boolean;
+	    aiInterpretationVerified: boolean;
+	    regexSemanticGuarantee: boolean;
+	    language: string;
+	    authoritativeBindingOk: boolean;
+	    hasMixedVerdicts?: boolean;
+	    hasStaleEvidence?: boolean;
+	    hasMissingVerdict?: boolean;
+	    freshFindingCount: number;
+	    staleFindingCount?: number;
+	    structuralErrors?: string[];
+	    findings: HostAuthoritativeFinding[];
+	    renderedVerifiedSection: string;
+	    unverifiedAiInterpretation?: string;
+	    composedFinalAnswer: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new HostAuthoritativeReport(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hostRendered = source["hostRendered"];
+	        this.aiInterpretationVerified = source["aiInterpretationVerified"];
+	        this.regexSemanticGuarantee = source["regexSemanticGuarantee"];
+	        this.language = source["language"];
+	        this.authoritativeBindingOk = source["authoritativeBindingOk"];
+	        this.hasMixedVerdicts = source["hasMixedVerdicts"];
+	        this.hasStaleEvidence = source["hasStaleEvidence"];
+	        this.hasMissingVerdict = source["hasMissingVerdict"];
+	        this.freshFindingCount = source["freshFindingCount"];
+	        this.staleFindingCount = source["staleFindingCount"];
+	        this.structuralErrors = source["structuralErrors"];
+	        this.findings = this.convertValues(source["findings"], HostAuthoritativeFinding);
+	        this.renderedVerifiedSection = source["renderedVerifiedSection"];
+	        this.unverifiedAiInterpretation = source["unverifiedAiInterpretation"];
+	        this.composedFinalAnswer = source["composedFinalAnswer"];
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	export class HostStructuredEvidenceRecord {
+	    identity?: string;
+	    url?: string;
+	    created_at?: string;
+	    updated_at?: string;
+	    published_at?: string;
+	    description?: string;
+	    source_url?: string;
+	    receipt_call_id?: string;
+	    canonical_tool?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new HostStructuredEvidenceRecord(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.identity = source["identity"];
+	        this.url = source["url"];
+	        this.created_at = source["created_at"];
+	        this.updated_at = source["updated_at"];
+	        this.published_at = source["published_at"];
+	        this.description = source["description"];
+	        this.source_url = source["source_url"];
+	        this.receipt_call_id = source["receipt_call_id"];
+	        this.canonical_tool = source["canonical_tool"];
+	    }
+	}
+	export class HostStructuredEvidenceLedger {
+	    hostObserved: boolean;
+	    searchRequestedCount?: number;
+	    searchRetrievedCount?: number;
+	    searchVerifiedMatchedCount?: number;
+	    searchUnverifiedCount?: number;
+	    searchTimeRange?: string;
+	    fetchCalls?: number;
+	    fetchTruncatedCalls?: number;
+	    fetchItemsReceivedTotal?: number;
+	    fetchItemsDeliveredTotal?: number;
+	    nextOffsetHint?: number;
+	    lastTruncatedFetchUrl?: string;
+	    anyTruncatedShortfall?: boolean;
+	    uniqueVerifiedRecords: number;
+	    records?: HostStructuredEvidenceRecord[];
+	
+	    static createFrom(source: any = {}) {
+	        return new HostStructuredEvidenceLedger(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.hostObserved = source["hostObserved"];
+	        this.searchRequestedCount = source["searchRequestedCount"];
+	        this.searchRetrievedCount = source["searchRetrievedCount"];
+	        this.searchVerifiedMatchedCount = source["searchVerifiedMatchedCount"];
+	        this.searchUnverifiedCount = source["searchUnverifiedCount"];
+	        this.searchTimeRange = source["searchTimeRange"];
+	        this.fetchCalls = source["fetchCalls"];
+	        this.fetchTruncatedCalls = source["fetchTruncatedCalls"];
+	        this.fetchItemsReceivedTotal = source["fetchItemsReceivedTotal"];
+	        this.fetchItemsDeliveredTotal = source["fetchItemsDeliveredTotal"];
+	        this.nextOffsetHint = source["nextOffsetHint"];
+	        this.lastTruncatedFetchUrl = source["lastTruncatedFetchUrl"];
+	        this.anyTruncatedShortfall = source["anyTruncatedShortfall"];
+	        this.uniqueVerifiedRecords = source["uniqueVerifiedRecords"];
+	        this.records = this.convertValues(source["records"], HostStructuredEvidenceRecord);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
+	
 	export class RuntimeTimeoutPolicy {
 	    headerSeconds?: number;
 	    firstDataSeconds?: number;
@@ -464,6 +718,8 @@ export namespace agent {
 	    unknownOutcome?: boolean;
 	    completionContract?: CompletionContract;
 	    completionVerdict?: CompletionVerdict;
+	    authoritativeReport?: HostAuthoritativeReport;
+	    structuredEvidence?: HostStructuredEvidenceLedger;
 	    reasoningTelemetry?: Record<string, any>;
 	    artifacts?: string[];
 	    createdAt: time.Time;
@@ -495,6 +751,8 @@ export namespace agent {
 	        this.unknownOutcome = source["unknownOutcome"];
 	        this.completionContract = this.convertValues(source["completionContract"], CompletionContract);
 	        this.completionVerdict = this.convertValues(source["completionVerdict"], CompletionVerdict);
+	        this.authoritativeReport = this.convertValues(source["authoritativeReport"], HostAuthoritativeReport);
+	        this.structuredEvidence = this.convertValues(source["structuredEvidence"], HostStructuredEvidenceLedger);
 	        this.reasoningTelemetry = source["reasoningTelemetry"];
 	        this.artifacts = source["artifacts"];
 	        this.createdAt = this.convertValues(source["createdAt"], time.Time);
@@ -1034,6 +1292,86 @@ export namespace agent {
 
 export namespace capabilities {
 	
+	export class MetricTradeoffEvidence {
+	    subject: string;
+	    baseline_label?: string;
+	    latency_baseline_ns?: number;
+	    latency_candidate_ns?: number;
+	    observed_speedup_x?: number;
+	    bytes_per_op_baseline?: number;
+	    bytes_per_op_candidate?: number;
+	    allocs_per_op_baseline?: number;
+	    allocs_per_op_candidate?: number;
+	    baseline_cv?: number;
+	    candidate_cv?: number;
+	    statistically_verified: boolean;
+	
+	    static createFrom(source: any = {}) {
+	        return new MetricTradeoffEvidence(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.subject = source["subject"];
+	        this.baseline_label = source["baseline_label"];
+	        this.latency_baseline_ns = source["latency_baseline_ns"];
+	        this.latency_candidate_ns = source["latency_candidate_ns"];
+	        this.observed_speedup_x = source["observed_speedup_x"];
+	        this.bytes_per_op_baseline = source["bytes_per_op_baseline"];
+	        this.bytes_per_op_candidate = source["bytes_per_op_candidate"];
+	        this.allocs_per_op_baseline = source["allocs_per_op_baseline"];
+	        this.allocs_per_op_candidate = source["allocs_per_op_candidate"];
+	        this.baseline_cv = source["baseline_cv"];
+	        this.candidate_cv = source["candidate_cv"];
+	        this.statistically_verified = source["statistically_verified"];
+	    }
+	}
+	export class AuthoritativeVerdictEvidence {
+	    subject_id?: string;
+	    evidence_id?: string;
+	    source_kind?: string;
+	    host_verdict_kind: string;
+	    host_verdict_label: string;
+	    proposed_status_label?: string;
+	    status_diverges?: boolean;
+	    reason?: string;
+	    tradeoffs?: MetricTradeoffEvidence[];
+	
+	    static createFrom(source: any = {}) {
+	        return new AuthoritativeVerdictEvidence(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.subject_id = source["subject_id"];
+	        this.evidence_id = source["evidence_id"];
+	        this.source_kind = source["source_kind"];
+	        this.host_verdict_kind = source["host_verdict_kind"];
+	        this.host_verdict_label = source["host_verdict_label"];
+	        this.proposed_status_label = source["proposed_status_label"];
+	        this.status_diverges = source["status_diverges"];
+	        this.reason = source["reason"];
+	        this.tradeoffs = this.convertValues(source["tradeoffs"], MetricTradeoffEvidence);
+	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
+	}
 	export class OracleMetric {
 	    name: string;
 	    unit: string;
@@ -1230,6 +1568,7 @@ export namespace capabilities {
 	        this.external_effects_blocked = source["external_effects_blocked"];
 	    }
 	}
+	
 	
 	
 	

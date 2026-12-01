@@ -812,7 +812,19 @@ button.asst-primary:hover:not(:disabled) {
   border: 1px solid var(--asst-border);
 }
 
-.asst-working,
+.asst-working {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  border: 1px solid var(--asst-border);
+  border-radius: 999px;
+  background: var(--asst-sidebar);
+  color: var(--asst-muted);
+  font-size: 12px;
+}
+
 .asst-question,
 .asst-error {
   display: flex;
@@ -1042,17 +1054,6 @@ button.asst-primary:hover:not(:disabled) {
   color: #cbd5e1;
   border: 1px solid rgba(255, 255, 255, 0.1);
   flex-shrink: 0;
-}
-
-.asst-stop-btn {
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  justify-content: center;
-  border-radius: 9999px;
-  background: #ffffff;
-  color: #09090b;
-  border: 0;
 }
 
 button.asst-send {

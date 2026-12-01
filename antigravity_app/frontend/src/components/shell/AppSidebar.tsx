@@ -19,6 +19,7 @@ import {
   EyeOff,
   FolderOpen,
   History,
+  List,
   Maximize2,
   MessageSquare,
   Monitor,
@@ -107,6 +108,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
   onOpenAssistantPanel,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const searchInput = useRef<HTMLInputElement>(null);
   const [workspaceExpanded, setWorkspaceExpanded] = useState(true);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const modeMenuRef = useRef<HTMLDivElement>(null);
@@ -224,6 +226,20 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
   const isCodeMode = mode === 'ide';
   const isSettingsMode = mode === 'settings';
 
+  useEffect(() => {
+    if (collapsed || focusMode || isCodeMode || isSettingsMode) return;
+    const focusSearch = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.shiftKey) return;
+      if ((!event.ctrlKey && !event.metaKey) || event.key.toLowerCase() !== 'k') return;
+      if (!searchInput.current || document.querySelector('[aria-modal="true"]')) return;
+      event.preventDefault();
+      searchInput.current.focus();
+      searchInput.current.select();
+    };
+    window.addEventListener('keydown', focusSearch);
+    return () => window.removeEventListener('keydown', focusSearch);
+  }, [collapsed, focusMode, isCodeMode, isSettingsMode]);
+
   return (
     <div className={`ttg-sidebar${collapsed ? ' is-collapsed' : ''}`} data-testid="app-sidebar">
       {/* 1. Brand / Compact Mode Switcher (Code Mode) + Collapse */}
@@ -239,7 +255,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
               title="Chuyển không gian làm việc"
             >
               <span className="ttg-sidebar-brand-mark" style={{ width: 22, height: 22 }}>
-                <Terminal size={12} strokeWidth={2} />
+                <Code2 size={14} strokeWidth={1.75} />
               </span>
               <span className="ttg-mode-switcher-label">TTG · {WORKSPACE_ROUTES.ide.label}</span>
               <ChevronDown size={13} style={{ color: 'var(--ttg-text-muted)', flexShrink: 0 }} />
@@ -337,6 +353,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
             <div className="ttg-sidebar-search">
               <Search size={13} />
               <input
+                ref={searchInput}
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -345,13 +362,12 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
               />
               <button
                 type="button"
-                className="ttg-sidebar-icon-btn"
-                style={{ width: 22, height: 22 }}
+                className="ttg-sidebar-icon-btn ttg-sidebar-command-trigger"
                 onClick={onOpenCommandPalette}
                 title={`${VI.nav.commandPalette} (Ctrl+Shift+P)`}
                 aria-label={VI.nav.commandPalette}
               >
-                <kbd className="ttg-kbd">⌘K</kbd>
+                <List size={15} strokeWidth={1.7} aria-hidden="true" />
               </button>
             </div>
           )}

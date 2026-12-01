@@ -574,18 +574,44 @@
 }
 
 .ttg-details-title {
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
 }
 
+.ttg-details-heading {
+  flex: 1;
+  min-width: 0;
+}
+
 .ttg-details-title strong {
+  display: block;
   font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.ttg-details-file-location {
+  border: 1px solid var(--ttg-border-subtle);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--ttg-bg-surface);
+}
+
+.ttg-details-file-location span {
+  color: var(--ttg-text-muted);
+  font-size: 11px;
+}
+
+.ttg-details-file-location div {
+  margin-top: 4px;
+  color: var(--ttg-text-primary);
+  font: 12px/1.5 var(--ttg-font-mono);
+  overflow-wrap: anywhere;
 }
 
 .ttg-details-subtitle {

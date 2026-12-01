@@ -430,7 +430,9 @@ export default function AssistantWindow({
   }
 
   const activityEvents = assistantActivityEvents(snapshot.events);
-  const lastStatus = [...snapshot.events].reverse().find(e => e.type === 'status');
+  const hasRunningTask = snapshot.running || snapshot.delegations?.some(task => task.state === 'RUNNING');
+  const showStop = hasRunningTask && !text.trim();
+  const composerAction = showStop ? 'Dừng tác vụ' : snapshot.question ? 'Gửi câu trả lời' : snapshot.running ? 'Gửi bổ sung' : 'Gửi yêu cầu';
   const pendingApproval = snapshot.running
     ? [...snapshot.events]
         .reverse()
@@ -809,11 +811,10 @@ export default function AssistantWindow({
               );
             })}
 
-            {snapshot.running && (
-              <div className="asst-working">
-                <span className="asst-status-dot" />
-                {typeof lastStatus?.payload === 'string' ? lastStatus.payload : 'Đang thực hiện…'}
-                <button onClick={() => void open('activity')}>Xem hoạt động</button>
+            {hasRunningTask && !snapshot.question && !pendingApproval && (
+              <div className="asst-working" role="status">
+                <span className="asst-status-dot" aria-hidden="true" />
+                <span>Trợ lý đang xử lý…</span>
               </div>
             )}
 
@@ -985,26 +986,18 @@ export default function AssistantWindow({
 
                 <span className="asst-spacer" />
 
-                {(snapshot.running || snapshot.delegations?.some(task=>task.state==='RUNNING')) && (
-                  <button
-                    type="button"
-                    className="asst-stop-btn"
-                    aria-label="Dừng tác vụ"
-                    title="Dừng tác vụ đang chạy"
-                    onClick={() => void api('cancel', { id }).catch(fail)}
-                  >
-                    <Square size={12} fill="currentColor" />
-                  </button>
-                )}
-
                 <button
                   type="button"
                   className="asst-send"
-                  aria-label={snapshot.running ? 'Đổi hướng' : 'Gửi yêu cầu'}
-                  disabled={busy || !text.trim() || !id}
-                  onClick={() => void send()}
+                  aria-label={composerAction}
+                  title={composerAction}
+                  disabled={!id || (!showStop && (busy || !text.trim()))}
+                  onClick={() => {
+                    if (showStop) void api('cancel', { id }).catch(fail);
+                    else void send();
+                  }}
                 >
-                  <ArrowUp size={16} />
+                  {showStop ? <Square size={11} fill="currentColor" /> : <ArrowUp size={16} />}
                 </button>
               </div>
             </div>

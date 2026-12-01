@@ -34,7 +34,6 @@ import {
   Bot,
   Wrench,
   Terminal,
-  FileCode,
   Copy,
   Check,
   Undo2,
@@ -58,6 +57,7 @@ import { ReasoningEffortSelector } from '../agent/ReasoningEffortSelector';
 import { TelegramLiveChatModal } from '../agent/TelegramLiveChatModal';
 import { PermissionSelector, PermissionMode } from '../common/PermissionSelector';
 import { WailsService } from '../../services/wailsBridge';
+import { useChatAttachments } from '../../services/chatAttachments';
 import { SafetyGateModal } from '../agent/SafetyGateModal';
 import { ToolCallCard } from '../agent/ToolCallCard';
 import { PlanCard } from '../agent/PlanCard';
@@ -528,6 +528,12 @@ export const VibeMode: React.FC<VibeModeProps> = ({
     setIsDraggingOverChat(false);
   };
 
+  const chatAttachments = useChatAttachments(
+    currentSessionId || '',
+    paths => setAttachedFiles(prev => Array.from(new Set([...prev, ...paths]))),
+    images => setAttachedImages(prev => [...prev, ...images]),
+  );
+
   const handleChatDrop = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -536,26 +542,14 @@ export const VibeMode: React.FC<VibeModeProps> = ({
     // 1. Tệp kéo từ Sidebar IDE hoặc thanh Explorer
     const sidebarFile = e.dataTransfer.getData('application/x-ttgide-file');
     if (sidebarFile) {
-      const fName = sidebarFile.split(/[/\\]/).pop() || sidebarFile;
-      setPrompt((prev) => (prev ? `${prev} @${fName} ` : `@${fName} `));
+      setAttachedFiles(prev => Array.from(new Set([...prev, sidebarFile])));
       return;
     }
 
     // 2. Tệp kéo từ Windows Explorer
     const droppedFiles = Array.from(e.dataTransfer.files || []);
     if (droppedFiles.length > 0) {
-      for (const file of droppedFiles) {
-        if (file.type.startsWith('image/')) {
-          const reader = new FileReader();
-          reader.onload = (ev) => {
-            const b64 = ev.target?.result as string;
-            if (b64) setAttachedImages((prev) => [...prev, b64]);
-          };
-          reader.readAsDataURL(file);
-        } else {
-          setPrompt((prev) => (prev ? `${prev} @${file.name} ` : `@${file.name} `));
-        }
-      }
+      void chatAttachments.attach(droppedFiles);
       return;
     }
 
@@ -571,26 +565,6 @@ export const VibeMode: React.FC<VibeModeProps> = ({
       }
     }
   };
-
-  useEffect(() => {
-    const handleNativeChatDrop = async (e: any) => {
-      const detail = e.detail;
-      if (!detail?.path) return;
-      const p = detail.path as string;
-      const ext = p.split('.').pop()?.toLowerCase() || '';
-      const imgExts = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
-      if (imgExts.includes(ext)) {
-        const dataURL = await WailsService.readImageDataURL(p).catch(() => '');
-        if (dataURL) setAttachedImages((prev) => [...prev, dataURL]);
-        else setPrompt((prev) => (prev ? `${prev} [Ảnh: ${p}]` : `[Ảnh: ${p}]`));
-      } else {
-        const fName = p.split(/[/\\]/).pop() || p;
-        setPrompt((prev) => (prev ? `${prev} @${fName} ` : `@${fName} `));
-      }
-    };
-    window.addEventListener('ttgide-chat-drop', handleNativeChatDrop);
-    return () => window.removeEventListener('ttgide-chat-drop', handleNativeChatDrop);
-  }, []);
 
   useEffect(() => {
     if (showDiffCard) setReviewCardOpen(true);
@@ -620,14 +594,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = e.target.files;
-    if (!selected || selected.length === 0) return;
-    for (let i = 0; i < selected.length; i++) {
-      const file = selected[i];
-      if (file.name) {
-        setPrompt((prev) => (prev ? `${prev} @${file.name} ` : `@${file.name} `));
-      }
-    }
+    void chatAttachments.attach(Array.from(e.target.files || []));
     e.target.value = '';
   };
 
@@ -701,6 +668,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
   };
 
   const handleStart = (p?: string) => {
+    if (chatAttachments.busy) { return; }
     if (!prompt.trim() && attachedImages.length === 0 && attachedFiles.length === 0 && !p) return;
 
     let text = (p || prompt).trim();
@@ -835,6 +803,9 @@ export const VibeMode: React.FC<VibeModeProps> = ({
       className={`vibe-workspace ttg-conv-root ${isArenaActive ? 'has-arena' : ''}`}
       data-testid="vibe-conversation-surface"
       data-chat-panel="true"
+      onDrop={handleChatDrop}
+      onDragOver={handleChatDragOver}
+      onDragLeave={handleChatDragLeave}
     >
       {/* Single Halyard Session Header (Zero Duplicate Sidebar, Zero Double Top Chrome) */}
       <div
@@ -849,26 +820,26 @@ export const VibeMode: React.FC<VibeModeProps> = ({
       >
         <ConversationHeader
           title={activeConversationTitle || 'Cuộc hội thoại mới'}
+          context={activeFile && onInspectDetails ? (
+            <button
+              type="button"
+              className="vibe-file-context"
+              title={activeFile}
+              aria-label={`Xem tệp ${activeFile}`}
+              onClick={() =>
+                onInspectDetails({
+                  kind: 'file',
+                  title: activeFile.split(/[/\\]/).pop() || activeFile,
+                  subtitle: activeFile,
+                })
+              }
+            >
+              <StandardFileIcon filename={activeFile} size={15} />
+              <span>{activeFile.split(/[/\\]/).pop() || activeFile}</span>
+            </button>
+          ) : undefined}
           actions={
             <>
-              {activeFile && (
-                <button
-                  type="button"
-                  className="vibe-file-context"
-                  title={activeFile}
-                  onClick={() =>
-                    onInspectDetails?.({
-                      kind: 'file',
-                      title: activeFile.replace(/\\/g, '/').split('/').pop() || activeFile,
-                      subtitle: activeFile,
-                      content: `Tệp đang hoạt động: ${activeFile}`,
-                    })
-                  }
-                >
-                  <FileCode size={12} />
-                  {activeFile.replace(/\\/g, '/').split('/').pop()}
-                </button>
-              )}
               <button
                 type="button"
                 className="ttg-sidebar-icon-btn"
@@ -1248,6 +1219,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
         </div>
 
         {/* Composer and task controls (V3: no floating Hoạt động / Auto-Approve bar above composer) */}
+        {(chatAttachments.busy || chatAttachments.error) && (<div className="ttg-chat-attachment-status" role="status">{chatAttachments.busy ? 'Đang đính kèm tệp…' : chatAttachments.error}</div>)}
         <div className="vibe-composer-area"
           style={{
             width: '100%',
@@ -1660,7 +1632,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
               placeholder={
                 loading
                   ? 'Bổ sung hoặc đổi hướng công việc…'
-                  : 'Anh muốn xây dựng điều gì?  @ tệp · / lệnh'
+                  : 'Bạn muốn xây dựng điều gì?  @ tệp · / lệnh'
               }
               style={{
                 width: '100%',
@@ -1908,7 +1880,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
 
                 {/* NÚT HÀNH ĐỘNG DUY NHẤT (UNIFIED ACTION BUTTON: SEND / STOP) */}
                 {(() => {
-                  const hasContent = Boolean(prompt.trim() || attachedImages.length > 0);
+                  const hasContent = Boolean(prompt.trim() || attachedImages.length > 0 || attachedFiles.length > 0);
 
                   // Khi AI đang chạy và chưa nhập nội dung mới: Hiển thị nút DỪNG (STOP) hiện đại, cao cấp
                   if (loading && !hasContent) {
@@ -1956,7 +1928,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
                     <button
                       type="button"
                       onClick={() => handleStart()}
-                      disabled={!hasContent}
+                      disabled={!hasContent || chatAttachments.busy}
                       className="ttg-composer-send"
                       title={loading ? 'Gửi chỉ dẫn bổ sung vào phiên đang chạy (Enter)' : (hasContent ? 'Gửi yêu cầu (Enter)' : 'Nhập yêu cầu để gửi')}
                       style={{

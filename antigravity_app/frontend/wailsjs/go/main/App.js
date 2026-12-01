@@ -374,6 +374,10 @@ export function GrepSearch(arg1, arg2) {
   return window['go']['main']['App']['GrepSearch'](arg1, arg2);
 }
 
+export function ImportChatAttachment(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ImportChatAttachment'](arg1, arg2, arg3);
+}
+
 export function IndexLivingCodebase(arg1, arg2) {
   return window['go']['main']['App']['IndexLivingCodebase'](arg1, arg2);
 }

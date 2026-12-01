@@ -112,7 +112,7 @@ func IsRegisteredHarness20ToolID(toolID string) (bool, []string) {
 		"vision_analyze", "desktop_control", "agent_desktop_command", "send_file", "ide_control",
 		"manage_mcp_server", "call_mcp_tool", "list_mcp_tools", "list_mcp_resources", "read_mcp_resource",
 		"skills_list", "skill_view", "skill_manage", "tool_forge", "research_synthesis", "vanguard_team",
-		"quantum_council", "todo_list", "memory", "remember_lesson", "remember_preference", "session_search",
+		"quantum_council", "todo_list", "memory", "remember_lesson", "remember_preference", "session_search", "diagnose_session",
 		"ask_question", "attempt_completion", "update_plan", "submit_plan", "spawn_subagent", "manage_subagent",
 		"delegate_task", "execute_code", "tool_search", "tool_describe", "tool_call",
 	}

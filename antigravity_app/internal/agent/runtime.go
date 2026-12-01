@@ -530,6 +530,8 @@ type AgentRuntime struct {
 	taskAuthHandler            TaskAuthorizationHandler
 	mcpHealthMu                sync.RWMutex
 	mcpHealthResolver          func() []MCPServerRuntimeState
+	diagMu                     sync.RWMutex
+	sessionDiagnostics         SessionDiagnosticsProvider
 }
 
 // SetTaskAuthorizationHandler wires an optional host callback invoked at most once per
@@ -891,6 +893,10 @@ func cloneRuntimeConfig(config AgentRuntimeConfig) AgentRuntimeConfig {
 			model.SupportsVision = &value
 		}
 		config.VisionModel = &model
+	}
+	if config.AssistantPersonality != nil {
+		p := config.AssistantPersonality.Normalize()
+		config.AssistantPersonality = &p
 	}
 	if config.ToolSearchDefer != nil && len(config.ToolSearchDefer) == 0 {
 		config.ToolSearchDefer = []string{}
@@ -1653,6 +1659,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		HasImageInput:         currentImageCount > 0,
 		PlanExecutionRequest:  planExecutionRequest,
 		PlanningRequest:       planningRequest,
+		AssistantPersonality:  runConfig.AssistantPersonality,
 	})
 
 	var initMsgs []map[string]any
@@ -1846,9 +1853,13 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	hasCallError := false
 	consecutiveEmptyTurns := 0
 	consecutiveNoToolTurns := 0
+	autonomousEvidenceNudges := 0
+	lastEvidenceVerifiedCount := -1
 	protocolErrorRetries := 0
 	answerProtocolRecovery := false
 	maxProtocolErrorRetries := 3
+	lastProtocolFailureSig := ""
+	consecutiveSameProtocolFailure := 0
 	duplicateTurns := 0
 	duplicateActionNudged := false
 	progressTracker := &toolProgressTracker{seen: make(map[string]bool)}
@@ -2114,7 +2125,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		duplicateActionNudged = false
 		var runtimeNotice string
 		if reqOutputMode == ertb.OutputToolDirective && usesERTBTextTransport(runConfig) {
-			runtimeNotice = "[TTG_RUNTIME_ORCHESTRATION_METADATA]\nOUTPUT_MODE=tool_directive. Return ONLY valid ERTB directives in this response. The first byte must be ASCII !. No introduction, promise, prose, Markdown, or fabricated tool results. Stop after the directive(s); wait for execution.\n[/TTG_RUNTIME_ORCHESTRATION_METADATA]"
+			runtimeNotice = "[TTG_RUNTIME_ORCHESTRATION_METADATA]\nOUTPUT_MODE=tool_directive. Return ONLY valid ERTB directives in this response. The first byte must be ASCII !. Do NOT emit `<turn_contract>`, introduction, promise, prose, Markdown, or fabricated tool results. Stop after the directive(s); wait for execution.\n[/TTG_RUNTIME_ORCHESTRATION_METADATA]"
 		}
 		evidenceReady, evidenceReason := VerifyEvidenceAgainstContract(contract, actionScope, currentTurnReceipts)
 		if evidenceReady {
@@ -2614,6 +2625,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					}
 					executedToolCalls = append(executedToolCalls, blockedCall)
 					parsedOutput.ERTBWire = ""
+					parsedOutput.ProtocolErrors = append(parsedOutput.ProtocolErrors, pe)
 					if strings.TrimSpace(parsedOutput.ProtocolError) == "" {
 						parsedOutput.ProtocolError = pe.FormattedMessage
 					} else {
@@ -2662,6 +2674,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					}
 				}
 				parsedOutput.ToolCalls = nil
+				parsedOutput.ProtocolErrors = append(parsedOutput.ProtocolErrors, *batchPE)
 				if strings.TrimSpace(parsedOutput.ProtocolError) == "" {
 					parsedOutput.ProtocolError = batchPE.FormattedMessage
 				} else {
@@ -2705,34 +2718,24 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					)
 				}
 				h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "ertb_protocol_error"})
-				if protocolErrorRetries < maxProtocolErrorRetries && turn < runConfig.MaxTurns {
+				recoveryContent, isAnsRec, errInfo := buildStructuredProtocolRecoveryPrompt(
+					parsedOutput,
+					actionScope,
+					activeTurnTools,
+					usesERTBTextTransport(runConfig),
+					priorReceipts,
+				)
+				failSig := protocolFailureSignature(errInfo, parsedOutput.RejectedProtocolText)
+				if failSig == lastProtocolFailureSig && lastProtocolFailureSig != "" {
+					consecutiveSameProtocolFailure++
+				} else {
+					lastProtocolFailureSig = failSig
+					consecutiveSameProtocolFailure = 1
+				}
+				repeatedNoProgress := consecutiveSameProtocolFailure >= 2
+				if !repeatedNoProgress && protocolErrorRetries < maxProtocolErrorRetries && turn < runConfig.MaxTurns {
 					protocolErrorRetries++
-					isScopeBlocked := strings.Contains(parsedOutput.ProtocolError, "ACTION_OUT_OF_SCOPE") || strings.Contains(parsedOutput.ProtocolError, "TARGET_OUT_OF_SCOPE")
-					answerProtocolRecovery = strings.Contains(parsedOutput.ProtocolError, "FORGED_TOOL_RESULT_IN_ANSWER") || isScopeBlocked
-					recoveryContent := parsedOutput.ProtocolError
-					if isScopeBlocked {
-						recoveryContent += "\n[SCOPE_ENFORCEMENT] That action was blocked by the host ActionScope for the current user request (zero side effects occurred). Do NOT retry unauthorized mutating, terminal, MCP, or delegation tools; fulfill the request using authorized read/inspection tools or provide your grounded response."
-					} else if strings.Contains(parsedOutput.ProtocolError, "INVALID_BLOCK_GRAMMAR") || strings.Contains(parsedOutput.ProtocolError, "!patch") {
-						recoveryContent += "\n[RECOVERY_HINT] Do NOT repeat a malformed !patch block. Either terminate !patch cleanly with `>>>` on its own line OR immediately switch to `!call write_file {\"path\":\"...\",\"content\":\"...\"}` or `!call edit_file {\"path\":\"...\",\"target\":\"...\",\"replacement\":\"...\"}`."
-					}
-					var completedOps []string
-					for _, rec := range priorReceipts {
-						if rec.Success && rec.Verified {
-							opDesc := rec.CanonicalID
-							if opDesc == "" {
-								opDesc = rec.ToolID
-							}
-							if rec.TargetObject != "" {
-								opDesc += "(" + rec.TargetObject + ")"
-							}
-							completedOps = append(completedOps, opDesc)
-						}
-					}
-					if len(completedOps) > 0 {
-						recoveryContent += "\nprior_executed_operations=" + strings.Join(completedOps, ",")
-					} else {
-						recoveryContent += "\nprior_executed_operations=none"
-					}
+					answerProtocolRecovery = isAnsRec
 					if strings.TrimSpace(parsedOutput.ContentText) != "" {
 						history.Add(map[string]any{"role": "assistant", "content": parsedOutput.ContentText, "_transient_nudge": true})
 					}
@@ -2744,7 +2747,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					if answerProtocolRecovery {
 						h.emit("status", sessionID, "ERTB answer recovery: asking the model for a complete answer with literal markers quoted as data.")
 					} else {
-						h.emit("status", sessionID, "ERTB protocol recovery: asking the model to re-emit the tool call with valid lowercase ASCII syntax at column 0.")
+						h.emit("status", sessionID, "ERTB protocol recovery: asking the model to re-emit the tool call with valid syntax.")
 					}
 					continue
 				}
@@ -2801,6 +2804,69 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				finalAnswer = strings.TrimSpace(parsedOutput.ContentText)
 				naturalCompletion = true
 				break
+			}
+
+			// Autonomous evidence continuation when host tool receipts prove recoverable
+			// truncation shortfall (fetch_web_request truncated with more items available) or
+			// unverified search_web constraints before any structured follow-up has been attempted.
+			// Placed before actionRequired early-exit so action turns with truncated payloads
+			// autonomously paginate/recover rather than stopping prematurely.
+			// Strictly bounded (max 2 nudges, zero impact on casual/tool-free turns, halts on no progress).
+			if len(executedToolCalls) > 0 && !executedToolCalls[len(executedToolCalls)-1].IsError && autonomousEvidenceNudges < 2 && turn < runConfig.MaxTurns {
+				curReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
+				curLedger := BuildHostStructuredEvidenceLedger(curReceipts)
+				recoverableTrunc := curLedger != nil && curLedger.AnyTruncatedShortfall
+				canAutoFetch := false
+				if h.capManager != nil && h.capManager.ToolEnabled("fetch_web_request") && actionScope.AllowsEffects([]EffectKind{EffectRead}) {
+					if def, ok := h.capManager.GetDefinition("fetch_web_request"); ok {
+						canAutoFetch = !def.RequiresAuth || h.GetPermissionMode() == "full"
+					}
+				}
+				recoverableSearch := curLedger != nil &&
+					curLedger.SearchRequestedCount > 0 &&
+					curLedger.SearchVerifiedMatchedCount < curLedger.SearchRequestedCount &&
+					curLedger.FetchCalls == 0 &&
+					canAutoFetch
+				if recoverableTrunc || recoverableSearch {
+					curVerified := curLedger.UniqueVerifiedRecords
+					if curLedger.SearchVerifiedMatchedCount > curVerified {
+						curVerified = curLedger.SearchVerifiedMatchedCount
+					}
+					madeProgress := lastEvidenceVerifiedCount < 0 || curVerified > lastEvidenceVerifiedCount
+					if madeProgress {
+						lastEvidenceVerifiedCount = curVerified
+						autonomousEvidenceNudges++
+						var nudgeMsg string
+						if recoverableTrunc {
+							nudgeMsg = fmt.Sprintf(
+								"[AUTONOMOUS EVIDENCE CONTINUATION %d/2] Host receipt shows truncated structured payload (unique_verified_records=%d, items_delivered=%d/%d, next_offset=%d, url=%s). Do NOT fabricate missing items or timestamps. Continue by fetching remaining items using `fetch_web_request` (with `offset=%d` or `max_items`/`json_fields`) or an authorized alternative tool; if no more verified items can be retrieved within permissions/budget, explicitly report PARTIAL or BLOCKED with exact verified count and real cause.",
+								autonomousEvidenceNudges, curLedger.UniqueVerifiedRecords, curLedger.FetchItemsDeliveredTotal, curLedger.FetchItemsReceivedTotal, curLedger.NextOffsetHint, curLedger.LastTruncatedFetchURL, curLedger.NextOffsetHint,
+							)
+						} else {
+							nudgeMsg = fmt.Sprintf(
+								"[AUTONOMOUS EVIDENCE CONTINUATION %d/2] Host receipt shows search_web verified only %d of %d requested items (unverified_timestamps=%d). Do NOT pad or fabricate items/timestamps. Use authorized structured sources (`fetch_web_request` or connected MCP tools) or refined search to collect verified evidence; if the requested count/time window cannot be satisfied, report PARTIAL or BLOCKED honestly with exact verified count and cause.",
+								autonomousEvidenceNudges, curLedger.SearchVerifiedMatchedCount, curLedger.SearchRequestedCount, curLedger.SearchUnverifiedCount,
+							)
+						}
+						latestAssistantText = ""
+						truncatedResponseParts = nil
+						h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "autonomous_evidence_continuation"})
+						h.emit("status", sessionID, "Host detected truncated or partial evidence; autonomously continuing retrieval...")
+						if strings.TrimSpace(parsedOutput.ContentText) != "" {
+							history.Add(map[string]any{
+								"role":             "assistant",
+								"content":          parsedOutput.ContentText,
+								"_transient_nudge": true,
+							})
+						}
+						history.Add(map[string]any{
+							"role":             "user",
+							"content":          nudgeMsg,
+							"_transient_nudge": true,
+						})
+						continue
+					}
+				}
 			}
 
 			if actionRequired {
@@ -4198,6 +4264,15 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if hostReport != nil {
 		plan.AuthoritativeReport = hostReport
 		finalAnswer = hostReport.ComposedFinalAnswer
+	}
+	structuredLedger := BuildHostStructuredEvidenceLedger(turnReceipts)
+	if structuredLedger != nil {
+		plan.StructuredEvidence = structuredLedger
+		if hostReport == nil && structuredLedger.NeedsHostEvidenceDisclosure() {
+			if disclosure := RenderHostStructuredEvidenceDisclosure(structuredLedger, userGoal, finalAnswer); disclosure != "" {
+				finalAnswer = strings.TrimRight(finalAnswer, "\n") + disclosure
+			}
+		}
 	}
 	finalVerdict := EvaluateCompletionVerdict(contract, actionScope, turnReceipts, finalAnswer)
 	contractCopy := contract

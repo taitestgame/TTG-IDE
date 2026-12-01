@@ -39,11 +39,14 @@ import (
 // [ParsedModelOutput] Cấu trúc dữ liệu (struct) biểu diễn parsed Model AI output (internal/agent/model_client.go).
 type ParsedModelOutput struct {
 	TurnProposal           *TurnExecutionProposal
+	TurnContractStatus     TurnContractStatus
+	TurnContractIssue      string
 	ThinkingText           string
 	ContentText            string
 	ERTBWire               string // Validated execution payload; never user-visible text.
 	ToolCalls              []ToolCall
 	ProtocolError          string
+	ProtocolErrors         []ertb.ERTBProtocolError
 	RejectedProtocolText   string // Diagnostic input only; never used as executable wire or UI text.
 	RequestedOutputMode    string
 	OrchestratorModeSource string
@@ -1798,130 +1801,11 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		logger.Log("WARN", "AI-ToolProtocol", fmt.Sprintf("Provider returned a normal response without a tool call despite tool_choice=required (model='%s', finish_reason=%s)", cfg.Model, finishReason))
 	}
 
-	reqOutputMode, orchModeSource := TurnOutputModeFromContext(ctx)
-	resolvedOutputMode := reqOutputMode.String()
-	gatewayModeSource := "native_tool_calls"
-
-	var extractedTurnProposal *TurnExecutionProposal
-	if prop, strippedClean, ok := ParseTurnContractText(cleanText); ok {
-		extractedTurnProposal = &prop
-		cleanText = strippedClean
-		thinking = StripTurnContractBlocks(thinking)
-	} else if propTh, strippedTh, okTh := ParseTurnContractText(thinking); okTh {
-		extractedTurnProposal = &propTh
-		thinking = strippedTh
-		cleanText = StripTurnContractBlocks(cleanText)
-	} else {
-		cleanText = StripTurnContractBlocks(cleanText)
-		thinking = StripTurnContractBlocks(thinking)
-	}
-
-	var protocolError string
-	var ertbWireLines []string
-	hallucinatedResultStripped := false
-	protocolInput := cleanText
-	if len(toolCalls) == 0 {
-		if ertbActive {
-			var extractedCalls []ToolCall
-			cleanText, extractedCalls, ertbWireLines, protocolError, hallucinatedResultStripped, resolvedOutputMode, gatewayModeSource = extractERTBTextToolCallsAndProtocolErrorsWithMode(cleanText, reqOutputMode)
-			if hallucinatedResultStripped && msgMap != nil {
-				msgMap["hallucinated_tool_result_stripped"] = true
-			}
-			toolCalls = extractedCalls
-		} else {
-			// Native tool transport: never promote textual ERTB directives into executable calls,
-			// and never let ERTBStreamingGateway wipe out a valid natural-language final answer
-			// that merely cites an example "!call" / "!patch" line.
-			if sanitized, stripped := ertb.StripHallucinatedToolResults(cleanText); stripped {
-				cleanText = sanitized
-				hallucinatedResultStripped = true
-				if msgMap != nil {
-					msgMap["hallucinated_tool_result_stripped"] = true
-				}
-			}
-			probeClean, _, probeWire, probeProtoErr, _, _, _ := extractERTBTextToolCallsAndProtocolErrorsWithMode(cleanText, reqOutputMode)
-			// Check whether the response contains any non-directive natural-language prose.
-			hasProse := false
-			for _, ln := range strings.Split(strings.ReplaceAll(cleanText, "\r\n", "\n"), "\n") {
-				t := strings.TrimSpace(ln)
-				if t == "" {
-					continue
-				}
-				if strings.HasPrefix(t, "!call") || strings.HasPrefix(t, "!patch") || strings.HasPrefix(t, "!delta") || strings.HasPrefix(t, "!graph") || strings.Contains(t, "!call ") {
-					continue
-				}
-				hasProse = true
-				break
-			}
-			if !hasProse && (len(probeWire) > 0 || probeProtoErr != "") {
-				// Pure textual/malformed directive with no natural-language answer:
-				// reject via NATIVE_TOOL_CALL_REQUIRED and never execute.
-				cleanText = probeClean
-				ertbWireLines = probeWire
-				protocolError = probeProtoErr
-			} else {
-				// Natural-language final answer: strip any unfenced fake "!call" lines so
-				// they never leak into final answers or execute, while keeping prose & fenced examples.
-				cleanText = stripERTBCallLinesFromChatText(cleanText)
-				resolvedOutputMode = ertb.OutputAssistantText.String()
-				gatewayModeSource = "native_final_text"
-			}
-		}
-	} else {
-		if sanitized, stripped := ertb.StripHallucinatedToolResults(cleanText); stripped {
-			cleanText = sanitized
-			hallucinatedResultStripped = true
-			if msgMap != nil {
-				msgMap["hallucinated_tool_result_stripped"] = true
-			}
-		}
-		cleanText = stripERTBCallLinesFromChatText(cleanText)
-	}
-	for i := range toolCalls {
-		EnrichToolCallMetadata(&toolCalls[i])
-	}
-
-	if len(toolCalls) > 0 {
-		if msgMap == nil {
-			msgMap = make(map[string]any)
-		}
-		msgMap["role"] = "assistant"
-		// Trong chế độ ERTB-Ultra Unified (Native Harness 2.0), lưu đúng chỉ thị !call đã làm sạch vào history,
-		// KHÔNG tạo mảng OpenAI JSON `tool_calls` và KHÔNG giữ lại phần <tool_result> do model tự bịa!
-		if ertbActive {
-			if len(ertbWireLines) > 0 {
-				msgMap["content"] = strings.Join(ertbWireLines, "\n")
-			} else {
-				var rebuilt []string
-				for _, tc := range toolCalls {
-					rebuilt = append(rebuilt, FormatERTBDirectCallLine(tc.Name, tc.Arguments))
-				}
-				msgMap["content"] = strings.Join(rebuilt, "\n")
-			}
-			delete(msgMap, "tool_calls")
-		} else {
-			if msgMap["content"] == nil || hallucinatedResultStripped {
-				msgMap["content"] = cleanText
-			}
-			if msgMap["tool_calls"] == nil {
-				var openAIToolCalls []map[string]any
-				for _, tc := range toolCalls {
-					b, _ := json.Marshal(tc.Arguments)
-					openAIToolCalls = append(openAIToolCalls, map[string]any{
-						"id":   tc.ID,
-						"type": "function",
-						"function": map[string]any{
-							"name":      tc.Name,
-							"arguments": string(b),
-						},
-					})
-				}
-				msgMap["tool_calls"] = openAIToolCalls
-			}
-		}
-	} else if protocolError != "" && msgMap != nil {
-		msgMap["content"] = cleanText
-	}
+	norm := normalizeProviderModelOutput(ctx, cleanText, thinking, toolCalls, ertbActive, msgMap)
+	cleanText = norm.ContentText
+	thinking = norm.ThinkingText
+	toolCalls = norm.ToolCalls
+	msgMap = norm.RawMessage
 
 	var finalUsage *ModelUsage
 	if curAttempt != nil {
@@ -1947,22 +1831,23 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 	}
 
 	output := &ParsedModelOutput{
-		TurnProposal:           extractedTurnProposal,
+		TurnProposal:           norm.TurnProposal,
+		TurnContractStatus:     norm.TurnContractStatus,
+		TurnContractIssue:      norm.TurnContractIssue,
 		ThinkingText:           thinking,
 		ContentText:            cleanText,
-		ERTBWire:               strings.Join(ertbWireLines, "\n"),
+		ERTBWire:               norm.ERTBWire,
 		ToolCalls:              toolCalls,
-		ProtocolError:          protocolError,
-		RequestedOutputMode:    reqOutputMode.String(),
-		OrchestratorModeSource: orchModeSource,
-		ResolvedOutputMode:     resolvedOutputMode,
-		GatewayModeSource:      gatewayModeSource,
+		ProtocolError:          norm.ProtocolError,
+		ProtocolErrors:         norm.ProtocolErrors,
+		RejectedProtocolText:   norm.RejectedProtocolText,
+		RequestedOutputMode:    norm.RequestedOutputMode,
+		OrchestratorModeSource: norm.OrchestratorModeSource,
+		ResolvedOutputMode:     norm.ResolvedOutputMode,
+		GatewayModeSource:      norm.GatewayModeSource,
 		RawMessage:             msgMap,
 		FinishReason:           finishReason,
 		Usage:                  finalUsage,
-	}
-	if protocolError != "" {
-		output.RejectedProtocolText = protocolInput
 	}
 	if !hostOwnsModelEvidence(ctx) {
 		LogAIWireTraffic(cfg.WorkspaceRoot, reqURL, cfg.Model, sessionID, jsonData, output, duration, resp.StatusCode, nil)
@@ -2697,9 +2582,220 @@ func looksLikePartialERTBDirective(text string) bool {
 	return false
 }
 
+type normalizedProviderOutput struct {
+	TurnProposal           *TurnExecutionProposal
+	TurnContractStatus     TurnContractStatus
+	TurnContractIssue      string
+	ThinkingText           string
+	ContentText            string
+	ERTBWire               string
+	ToolCalls              []ToolCall
+	ProtocolError          string
+	ProtocolErrors         []ertb.ERTBProtocolError
+	RejectedProtocolText   string
+	RequestedOutputMode    string
+	OrchestratorModeSource string
+	ResolvedOutputMode     string
+	GatewayModeSource      string
+	RawMessage             map[string]any
+	ExtractedFromERTB      bool
+}
+
+// normalizeProviderModelOutput is the SINGLE canonical metadata normalization and protocol
+// classification boundary shared by ALL provider adapters (OpenAI-compatible Chat Completions,
+// Gemini Native, Anthropic Messages, and OpenAI Responses).
+//
+// Invariants enforced:
+//  1. Context-aware <turn_contract> normalization runs BEFORE ERTB/Native protocol parsing,
+//     handling valid inline, multiline, and fragmented-SSE headers while NEVER stripping tags
+//     inside Markdown code fences, inline backticks, blockquotes, !call JSON arguments, or
+//     ERTB patch/delta/graph bodies.
+//  2. Valid/Malformed/Conflicting <turn_contract> status is preserved explicitly on output so
+//     InspectTurnExecutionProposal never loses fail-closed status after stripping.
+//  3. Native mode never promotes textual ERTB directives into executable tool calls.
+//  4. ERTB mode preserves structured ProtocolErrors alongside formatted ProtocolError and
+//     never executes a batch when any protocol error is detected.
+func normalizeProviderModelOutput(
+	ctx context.Context,
+	rawContent string,
+	rawThinking string,
+	nativeCalls []ToolCall,
+	ertbActive bool,
+	rawMsg map[string]any,
+) normalizedProviderOutput {
+	reqOutputMode, orchModeSource := TurnOutputModeFromContext(ctx)
+	res := normalizedProviderOutput{
+		TurnContractStatus:     TurnContractAbsent,
+		ThinkingText:           rawThinking,
+		ContentText:            rawContent,
+		ToolCalls:              nativeCalls,
+		RequestedOutputMode:    reqOutputMode.String(),
+		OrchestratorModeSource: orchModeSource,
+		ResolvedOutputMode:     reqOutputMode.String(),
+		GatewayModeSource:      "native_tool_calls",
+		RawMessage:             rawMsg,
+	}
+	if res.RawMessage == nil {
+		res.RawMessage = map[string]any{"role": "assistant"}
+	}
+
+	// Step 1: Context-aware <turn_contract> metadata normalization across content & thinking.
+	cProp, cClean, cStatus, cReason := inspectTurnContractInText(rawContent)
+	tProp, tClean, tStatus, tReason := inspectTurnContractInText(rawThinking)
+	res.ContentText = cClean
+	res.ThinkingText = tClean
+
+	switch {
+	case cStatus == TurnContractMalformed || cStatus == TurnContractConflicting:
+		res.TurnContractStatus = cStatus
+		res.TurnContractIssue = cReason
+	case tStatus == TurnContractMalformed || tStatus == TurnContractConflicting:
+		res.TurnContractStatus = tStatus
+		res.TurnContractIssue = tReason
+	case cStatus == TurnContractValid && tStatus == TurnContractValid:
+		if !sameTurnProposalAuthority(cProp, tProp) {
+			res.TurnContractStatus = TurnContractConflicting
+			res.TurnContractIssue = "conflicting <turn_contract> proposals between reasoning and content"
+		} else {
+			cp := cloneTurnProposal(cProp)
+			res.TurnProposal = &cp
+			res.TurnContractStatus = TurnContractValid
+		}
+	case cStatus == TurnContractValid:
+		cp := cloneTurnProposal(cProp)
+		res.TurnProposal = &cp
+		res.TurnContractStatus = TurnContractValid
+	case tStatus == TurnContractValid:
+		cp := cloneTurnProposal(tProp)
+		res.TurnProposal = &cp
+		res.TurnContractStatus = TurnContractValid
+	}
+
+	// Step 2: Protocol classification on metadata-normalized content.
+	protocolInput := res.ContentText
+	hallucinatedResultStripped := false
+	var ertbWireLines []string
+
+	if len(res.ToolCalls) == 0 {
+		if ertbActive {
+			var extractedCalls []ToolCall
+			res.ContentText, extractedCalls, ertbWireLines, res.ProtocolError, res.ProtocolErrors, hallucinatedResultStripped, res.ResolvedOutputMode, res.GatewayModeSource =
+				extractERTBTextToolCallsAndStructuredErrorsWithMode(res.ContentText, reqOutputMode)
+			if hallucinatedResultStripped {
+				res.RawMessage["hallucinated_tool_result_stripped"] = true
+			}
+			res.ToolCalls = extractedCalls
+			if len(extractedCalls) > 0 {
+				res.ExtractedFromERTB = true
+			}
+		} else {
+			// Native tool transport: never promote textual ERTB directives into executable calls,
+			// and never let ERTBStreamingGateway wipe out a valid natural-language final answer
+			// that merely cites an example "!call" / "!patch" line.
+			if sanitized, stripped := ertb.StripHallucinatedToolResults(res.ContentText); stripped {
+				res.ContentText = sanitized
+				hallucinatedResultStripped = true
+				res.RawMessage["hallucinated_tool_result_stripped"] = true
+			}
+			probeClean, _, probeWire, probeProtoErr, probeStructErrs, _, _, _ :=
+				extractERTBTextToolCallsAndStructuredErrorsWithMode(res.ContentText, reqOutputMode)
+			hasProse := false
+			for _, ln := range strings.Split(strings.ReplaceAll(res.ContentText, "\r\n", "\n"), "\n") {
+				t := strings.TrimSpace(ln)
+				if t == "" {
+					continue
+				}
+				if strings.HasPrefix(t, "!call") || strings.HasPrefix(t, "!patch") || strings.HasPrefix(t, "!delta") || strings.HasPrefix(t, "!graph") || strings.Contains(t, "!call ") {
+					continue
+				}
+				hasProse = true
+				break
+			}
+			if !hasProse && (len(probeWire) > 0 || probeProtoErr != "") {
+				res.ContentText = probeClean
+				ertbWireLines = probeWire
+				res.ProtocolError = probeProtoErr
+				res.ProtocolErrors = probeStructErrs
+			} else {
+				res.ContentText = stripERTBCallLinesFromChatText(res.ContentText)
+				res.ResolvedOutputMode = ertb.OutputAssistantText.String()
+				res.GatewayModeSource = "native_final_text"
+			}
+		}
+	} else {
+		if sanitized, stripped := ertb.StripHallucinatedToolResults(res.ContentText); stripped {
+			res.ContentText = sanitized
+			hallucinatedResultStripped = true
+			res.RawMessage["hallucinated_tool_result_stripped"] = true
+		}
+		res.ContentText = stripERTBCallLinesFromChatText(res.ContentText)
+		res.ResolvedOutputMode = ertb.OutputToolDirective.String()
+		res.GatewayModeSource = "native_tool_calls"
+	}
+
+	for i := range res.ToolCalls {
+		EnrichToolCallMetadata(&res.ToolCalls[i])
+	}
+	res.ERTBWire = strings.Join(ertbWireLines, "\n")
+
+	if res.ProtocolError != "" {
+		res.RejectedProtocolText = protocolInput
+	}
+
+	// Step 3: Canonical RawMessage synchronization.
+	res.RawMessage["role"] = "assistant"
+	if len(res.ToolCalls) > 0 {
+		if res.ExtractedFromERTB || (ertbActive && len(nativeCalls) == 0) {
+			if len(ertbWireLines) > 0 {
+				res.RawMessage["content"] = strings.Join(ertbWireLines, "\n")
+			} else {
+				var rebuilt []string
+				for _, tc := range res.ToolCalls {
+					rebuilt = append(rebuilt, FormatERTBDirectCallLine(tc.Name, tc.Arguments))
+				}
+				res.RawMessage["content"] = strings.Join(rebuilt, "\n")
+			}
+			delete(res.RawMessage, "tool_calls")
+		} else {
+			res.RawMessage["content"] = res.ContentText
+			if res.RawMessage["tool_calls"] == nil {
+				var openAIToolCalls []map[string]any
+				for _, tc := range res.ToolCalls {
+					b, _ := json.Marshal(tc.Arguments)
+					tcMap := map[string]any{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": string(b),
+						},
+					}
+					if tc.ExtraContent != nil {
+						tcMap["extra_content"] = tc.ExtraContent
+					}
+					openAIToolCalls = append(openAIToolCalls, tcMap)
+				}
+				res.RawMessage["tool_calls"] = openAIToolCalls
+			}
+		}
+	} else {
+		res.RawMessage["content"] = res.ContentText
+	}
+	if res.ThinkingText != "" {
+		res.RawMessage["reasoning_content"] = res.ThinkingText
+	}
+	return res
+}
+
 func extractERTBTextToolCallsAndProtocolErrorsWithMode(text string, reqMode ertb.OutputMode) (cleanText string, calls []ToolCall, wireLines []string, protocolError string, hallucinatedStripped bool, resolvedMode string, modeSource string) {
+	cleanText, calls, wireLines, protocolError, _, hallucinatedStripped, resolvedMode, modeSource =
+		extractERTBTextToolCallsAndStructuredErrorsWithMode(text, reqMode)
+	return
+}
+
+func extractERTBTextToolCallsAndStructuredErrorsWithMode(text string, reqMode ertb.OutputMode) (cleanText string, calls []ToolCall, wireLines []string, protocolError string, protocolErrors []ertb.ERTBProtocolError, hallucinatedStripped bool, resolvedMode string, modeSource string) {
 	if text == "" {
-		return "", nil, nil, "", false, reqMode.String(), "empty_response"
+		return "", nil, nil, "", nil, false, reqMode.String(), "empty_response"
 	}
 	gw := ertb.NewERTBStreamingGatewayWithMode(reqMode)
 	gw.IngestChunk(text)
@@ -2707,6 +2803,9 @@ func extractERTBTextToolCallsAndProtocolErrorsWithMode(text string, reqMode ertb
 	cleanText = gwRes.CleanChatText
 	wireLines = append(append([]string(nil), gwRes.CanonicalCallLines...), gwRes.CanonicalMultilineBlocks...)
 	protocolError = gwRes.FormatProtocolErrors()
+	if len(gwRes.ProtocolErrors) > 0 {
+		protocolErrors = append(protocolErrors, gwRes.ProtocolErrors...)
+	}
 	hallucinatedStripped = gwRes.HallucinatedResultStripped
 	resolvedMode = gwRes.ResolvedMode.String()
 	modeSource = gwRes.ModeDecisionSource
@@ -2715,6 +2814,7 @@ func extractERTBTextToolCallsAndProtocolErrorsWithMode(text string, reqMode ertb
 		env, err := ertb.DecodeERTBUltraUnified(strings.Join(gwRes.CanonicalCallLines, "\n"))
 		if err != nil {
 			pe := ertb.FormatERTBProtocolError("INVALID_CALL_SYNTAX", "!call", err.Error())
+			protocolErrors = append(protocolErrors, pe)
 			if protocolError == "" {
 				protocolError = pe.FormattedMessage
 			} else {
@@ -2738,12 +2838,13 @@ func extractERTBTextToolCallsAndProtocolErrorsWithMode(text string, reqMode ertb
 				badToken,
 				"corrupted token prefix before ERTB directive at column 0; emit exact lowercase '!call <tool_name>' at column 0 or provide the final natural-language answer without tool directives",
 			)
+			protocolErrors = append(protocolErrors, pe)
 			protocolError = pe.FormattedMessage
 			resolvedMode = ertb.OutputToolDirective.String()
 			modeSource = "corrupted_column0_directive_prefix"
 		}
 	}
-	return cleanText, calls, wireLines, protocolError, hallucinatedStripped, resolvedMode, modeSource
+	return cleanText, calls, wireLines, protocolError, protocolErrors, hallucinatedStripped, resolvedMode, modeSource
 }
 
 // stripERTBCallLinesFromChatText phân tách văn bản chat qua ERTBStreamingGateway:

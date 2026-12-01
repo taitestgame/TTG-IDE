@@ -342,8 +342,16 @@ func maxInt(a, b int) int {
 
 // [DB.RecordModelUsage] Tác dụng: Ghi nhận lịch sử / số liệu Model AI thống kê mức sử dụng | Gọi tới: Exec.
 func (d *DB) RecordModelUsage(sessionID, provider, model string, promptTokens, completionTokens, totalTokens int) error {
-	_, err := d.conn.Exec(`INSERT INTO model_usage (session_id, provider, model, prompt_tokens, completion_tokens, total_tokens)
-		VALUES (?, ?, ?, ?, ?, ?)`, sessionID, provider, model, promptTokens, completionTokens, totalTokens)
+	return d.RecordModelUsageDetailed(sessionID, "", "", "", "", provider, model, promptTokens, completionTokens, totalTokens)
+}
+
+// RecordModelUsageDetailed persists a single model HTTP usage row with full wire correlation
+// metadata (root_task_id, caller_role, correlation_id, provider_response_id) so SQLite totals
+// reconcile 1-to-1 with ai_traffic.log across assistant, subagent, and background_review calls.
+func (d *DB) RecordModelUsageDetailed(sessionID, rootTaskID, callerRole, correlationID, providerResponseID, provider, model string, promptTokens, completionTokens, totalTokens int) error {
+	_, err := d.conn.Exec(`INSERT INTO model_usage (session_id, root_task_id, caller_role, correlation_id, provider_response_id, provider, model, prompt_tokens, completion_tokens, total_tokens)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, rootTaskID, callerRole, correlationID, providerResponseID, provider, model, promptTokens, completionTokens, totalTokens)
 	return err
 }
 
@@ -396,7 +404,38 @@ func (d *DB) GetAllTimeModelUsage() ([]ModelUsageSummary, error) {
 	return usage, rows.Err()
 }
 
-// [DB.SaveCronSchedule] Tác dụng: Lưu trữ dữ liệu lịch hẹn tự động (Cron) lịch trình hẹn giờ | Gọi tới: json.Marshal, Exec, UnixNano.
+// SessionRoleUsageSummary captures read-only per-role token and model telemetry for one session.
+type SessionRoleUsageSummary struct {
+	CallerRole       string
+	Provider         string
+	Model            string
+	Requests         int
+	PromptTokens     int64
+	CompletionTokens int64
+	TotalTokens      int64
+}
+
+// GetSessionModelUsageByRole returns read-only aggregated model usage strictly scoped to sessionID.
+func (d *DB) GetSessionModelUsageByRole(sessionID string) ([]SessionRoleUsageSummary, error) {
+	rows, err := d.conn.Query(`SELECT COALESCE(NULLIF(caller_role, ''), 'assistant'), provider, model, COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(total_tokens), 0)
+		FROM model_usage
+		WHERE session_id = ? OR root_task_id = ?
+		GROUP BY COALESCE(NULLIF(caller_role, ''), 'assistant'), provider, model
+		ORDER BY SUM(total_tokens) DESC`, sessionID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionRoleUsageSummary
+	for rows.Next() {
+		var item SessionRoleUsageSummary
+		if err := rows.Scan(&item.CallerRole, &item.Provider, &item.Model, &item.Requests, &item.PromptTokens, &item.CompletionTokens, &item.TotalTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
 func (d *DB) SaveCronSchedule(job termTool.CronSchedule) error {
 	if job.Timezone == "" {
 		job.Timezone = "Local"

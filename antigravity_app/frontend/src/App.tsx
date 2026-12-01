@@ -589,12 +589,9 @@ export const App: React.FC = () => {
     const handleSystemDrop = async (x: number, y: number, paths: string[]) => {
       if (paths && paths.length > 0) {
         const target = paths[0];
-        // 1. Nếu thả vào khu vực khung chat (AgentChatPanel hoặc VibeMode) -> Bắn sự kiện đính kèm vào chat
+        // Chat consumes the actual File objects before the native workspace drop sees them.
         const elem = document.elementFromPoint(x, y);
-        if (elem?.closest?.('.chat-drop-zone, .agent-chat-panel, .vibe-chat-panel, form, textarea, [data-chat-panel]')) {
-          window.dispatchEvent(new CustomEvent('ttgide-chat-drop', { detail: { path: target, paths } }));
-          return;
-        }
+        if (elem?.closest?.('[data-chat-panel], form, textarea')) return;
 
         // 2. Nếu là file code/văn bản/ảnh đơn lẻ -> Mở trong Editor thay vì đổi toàn bộ Workspace
         const ext = target.split('.').pop()?.toLowerCase() || '';
@@ -758,6 +755,8 @@ export const App: React.FC = () => {
       unsubWs();
       unsubAgent();
       unsubTelegramActivity?.();
+      runtime?.OnFileDropOff?.();
+      unsubOsDrop?.();
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('ttgide_switch_mode', handleSwitchModeEvent);
     };
@@ -2517,6 +2516,9 @@ export const App: React.FC = () => {
 
   return (
     <div
+      onDragOverCapture={event => {
+        if (isDraggingOver && (event.target as Element)?.closest?.('[data-chat-panel]')) setIsDraggingOver(false);
+      }}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -2656,11 +2658,10 @@ export const App: React.FC = () => {
               onClose={() => setShowCommandPalette(false)}
               onSwitchMode={handleModeChange}
               onOpenFolder={handleOpenProjectFolder}
-              onSaveFile={() => activeFile && handleSaveFile(activeFile, fileContent)}
+              onSaveFile={activeFile ? () => void handleSaveFile(activeFile, fileContent) : undefined}
               onOpenSettings={(tab?: string) => handleOpenSettings(tab || 'appearance')}
               onRollback={() => handleRollback()}
               onRefreshFiles={loadFiles}
-              onRunMultiAI={() => handleModeChange('multi-ai')}
             />
 
             {isDraggingOver && (

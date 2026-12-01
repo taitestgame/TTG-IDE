@@ -295,30 +295,355 @@ func ParseTurnContractText(text string) (TurnExecutionProposal, string, bool) {
 	return prop, cleaned, status == TurnContractValid
 }
 
-// StripTurnContractBlocks removes all <turn_contract>...</turn_contract> blocks (including
-// malformed or unclosed tags) from user-visible text.
+// StripTurnContractBlocks removes top-level <turn_contract>...</turn_contract> metadata
+// blocks (including malformed or unclosed top-level tags) while preserving literal examples
+// inside Markdown code fences, inline code spans, blockquotes, !call JSON arguments, and
+// ERTB multiline patch/delta/graph bodies.
 func StripTurnContractBlocks(text string) string {
 	if !strings.Contains(strings.ToLower(text), "<turn_contract>") {
 		return text
 	}
-	cleaned := turnContractAnyTagRe.ReplaceAllString(text, "")
-	cleaned = turnContractDangleRe.ReplaceAllString(cleaned, "")
-	return strings.TrimSpace(cleaned)
+	_, cleaned, _, _ := inspectTurnContractInText(text)
+	return cleaned
 }
 
+const (
+	turnContractOpenTag  = "<turn_contract>"
+	turnContractCloseTag = "</turn_contract>"
+)
+
+// indexASCIICaseInsensitive returns the exact byte offset of pure-ASCII lowercase needle
+// inside s without allocating or altering UTF-8 byte lengths (immune to U+FFFD / Turkish-I
+// length expansion when strings.ToLower is called on arbitrary byte sequences).
+func indexASCIICaseInsensitive(s, lowerNeedle string) int {
+	nLen := len(lowerNeedle)
+	if nLen == 0 {
+		return 0
+	}
+	if nLen > len(s) {
+		return -1
+	}
+	limit := len(s) - nLen
+	first := lowerNeedle[0]
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		matched := true
+		for j := 1; j < nLen; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
+func equalFoldASCII(a, lowerB string) bool {
+	if len(a) != len(lowerB) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		c := a[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerB[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isERTBDirectiveStartAt(s string) bool {
+	t := strings.TrimLeft(s, " \t")
+	if t == "" || t[0] != '!' {
+		return false
+	}
+	cls, _, _ := ertb.ClassifyERTBLineWithMode(t, ertb.OutputModeAuto)
+	if cls == ertb.ERTBLineToolCall || cls == ertb.ERTBLineMultilineDirective {
+		return true
+	}
+	// Also detect multiline !call headers whose JSON object closes on subsequent lines.
+	return strings.HasPrefix(t, "!call ") || strings.HasPrefix(t, "!call\t")
+}
+
+func extractCallJSONBodyForProtection(callLine string) string {
+	rest := strings.TrimPrefix(callLine, "!call")
+	rest = strings.TrimLeft(rest, " \t")
+	_, payload, ok := strings.Cut(rest, " ")
+	if !ok {
+		_, payload, _ = strings.Cut(rest, "\t")
+	}
+	payload = strings.TrimSpace(payload)
+	if strings.HasPrefix(payload, "{") {
+		return payload
+	}
+	return ""
+}
+
+// inspectTurnContractInText performs a single-pass, context-aware scan for top-level
+// <turn_contract>...</turn_contract> metadata blocks, synchronized directly with the
+// canonical ERTB grammar/lexer (ertb.ClassifyERTBLineWithMode + ertb.DecodeERTBUltraUnified).
+// It NEVER strips or parses <turn_contract> inside:
+//   - Markdown fenced code blocks (``` / ~~~)
+//   - Inline backtick code spans (`...`)
+//   - Markdown blockquotes (> ...)
+//   - Single-line or multiline !call JSON arguments
+//   - ERTB multiline block bodies (!patch / !delta / !graph, including custom <<<TAG/>>>TAG
+//     delimiters, len=<bytes>, and nested inner patch blocks inside !graph)
 func inspectTurnContractInText(text string) (TurnExecutionProposal, string, TurnContractStatus, string) {
-	if !strings.Contains(strings.ToLower(text), "<turn_contract>") {
+	if text == "" || indexASCIICaseInsensitive(text, turnContractOpenTag) < 0 {
 		return TurnExecutionProposal{}, text, TurnContractAbsent, ""
 	}
-	openCount := len(turnContractOpenRe.FindAllStringIndex(text, -1))
-	matches := turnContractAnyTagRe.FindAllStringSubmatch(text, -1)
-	cleaned := StripTurnContractBlocks(text)
-	if len(matches) == 0 || openCount != len(matches) {
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+
+	var outLines []string
+	var rawBodies []string
+	malformedReason := ""
+
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+
+	inERTBBlock := false
+	var ertbBlockBuf strings.Builder
+
+	inERTBMultilineCall := false
+	var ertbCallBuf strings.Builder
+
+	inContract := false
+	var contractBuf strings.Builder
+
+	for lineIdx := 0; lineIdx < len(lines); lineIdx++ {
+		line := lines[lineIdx]
+		trimmedLeft := strings.TrimLeft(line, " \t")
+
+		if inContract {
+			closeIdx := indexASCIICaseInsensitive(line, turnContractCloseTag)
+			openIdx := indexASCIICaseInsensitive(line, turnContractOpenTag)
+			if openIdx >= 0 && (closeIdx < 0 || openIdx < closeIdx) {
+				if malformedReason == "" {
+					malformedReason = "nested <turn_contract> tag"
+				}
+			}
+			if closeIdx < 0 {
+				contractBuf.WriteByte('\n')
+				contractBuf.WriteString(line)
+				continue
+			}
+			contractBuf.WriteByte('\n')
+			contractBuf.WriteString(line[:closeIdx])
+			rawBodies = append(rawBodies, contractBuf.String())
+			contractBuf.Reset()
+			inContract = false
+
+			// Process any remainder on the same line after </turn_contract> by re-entering the
+			// line loop so inline ERTB directives (!patch/!delta/!graph/!call) immediately
+			// transition into ERTB block/call protection state.
+			rest := line[closeIdx+len(turnContractCloseTag):]
+			if isERTBDirectiveStartAt(rest) {
+				rest = strings.TrimLeft(rest, " \t")
+			}
+			if strings.TrimSpace(rest) != "" {
+				lines[lineIdx] = rest
+				lineIdx--
+			}
+			continue
+		}
+
+		// 1. Track ERTB multiline blocks (!patch / !delta / !graph) using canonical ERTB decoder
+		//    (matches ERTBStreamingGateway: custom <<<TAG/>>>TAG delimiters, len=<bytes>, and
+		//    nested inner patch blocks inside !graph).
+		if inERTBBlock {
+			outLines = append(outLines, line)
+			ertbBlockBuf.WriteString(line)
+			ertbBlockBuf.WriteByte('\n')
+			trimmed := strings.TrimSpace(line)
+			if trimmed == ">>>" || strings.HasPrefix(trimmed, ">>>") {
+				block := strings.TrimSpace(ertbBlockBuf.String())
+				if _, err := ertb.DecodeERTBUltraUnified(block); err == nil {
+					inERTBBlock = false
+					ertbBlockBuf.Reset()
+				}
+			}
+			continue
+		}
+
+		// 2. Track multiline !call JSON argument continuations.
+		if inERTBMultilineCall {
+			outLines = append(outLines, line)
+			ertbCallBuf.WriteByte('\n')
+			ertbCallBuf.WriteString(line)
+			t := strings.TrimSpace(line)
+			if t == ">>>" || json.Valid([]byte(extractCallJSONBodyForProtection(ertbCallBuf.String()))) {
+				inERTBMultilineCall = false
+				ertbCallBuf.Reset()
+			}
+			continue
+		}
+
+		// 3. Track Markdown code fences (up to 3 leading spaces).
+		leadingSpaces := len(line) - len(strings.TrimLeft(line, " "))
+		if leadingSpaces <= 3 {
+			ts := strings.TrimLeft(line, " ")
+			if len(ts) >= 3 && (ts[0] == '`' || ts[0] == '~') {
+				ch := ts[0]
+				runLen := 0
+				for runLen < len(ts) && ts[runLen] == ch {
+					runLen++
+				}
+				if runLen >= 3 {
+					if !inFence {
+						inFence = true
+						fenceChar = ch
+						fenceLen = runLen
+						outLines = append(outLines, line)
+						continue
+					} else if ch == fenceChar && runLen >= fenceLen && strings.TrimSpace(ts[runLen:]) == "" {
+						inFence = false
+						fenceChar = 0
+						fenceLen = 0
+						outLines = append(outLines, line)
+						continue
+					}
+				}
+			}
+		}
+		if inFence {
+			outLines = append(outLines, line)
+			continue
+		}
+
+		// 4. Synchronize column-0 ERTB directive detection with canonical ERTB lexer/classifier.
+		if len(line) > 0 && line[0] == '!' {
+			cls, _, _ := ertb.ClassifyERTBLineWithMode(line, ertb.OutputModeAuto)
+			if cls == ertb.ERTBLineMultilineDirective {
+				inERTBBlock = true
+				ertbBlockBuf.Reset()
+				ertbBlockBuf.WriteString(line)
+				ertbBlockBuf.WriteByte('\n')
+				outLines = append(outLines, line)
+				continue
+			}
+			if cls == ertb.ERTBLineToolCall || strings.HasPrefix(line, "!call ") || strings.HasPrefix(line, "!call\t") || line == "!call" {
+				outLines = append(outLines, line)
+				if payload := extractCallJSONBodyForProtection(line); payload != "" && !json.Valid([]byte(payload)) {
+					inERTBMultilineCall = true
+					ertbCallBuf.Reset()
+					ertbCallBuf.WriteString(line)
+				}
+				continue
+			}
+		}
+
+		// 5. Protect Markdown blockquotes (> ...).
+		if strings.HasPrefix(trimmedLeft, ">") {
+			outLines = append(outLines, line)
+			continue
+		}
+
+		// 6. Scan line outside inline backtick spans for top-level <turn_contract>.
+		if indexASCIICaseInsensitive(line, turnContractOpenTag) < 0 {
+			outLines = append(outLines, line)
+			continue
+		}
+
+		var rebuilt strings.Builder
+		pos := 0
+		inBacktick := false
+		backtickLen := 0
+		lineHadContract := false
+		reprocessDirective := false
+		for pos < len(line) {
+			if line[pos] == '`' {
+				runEnd := pos
+				for runEnd < len(line) && line[runEnd] == '`' {
+					runEnd++
+				}
+				run := runEnd - pos
+				if !inBacktick {
+					inBacktick = true
+					backtickLen = run
+				} else if run == backtickLen {
+					inBacktick = false
+					backtickLen = 0
+				}
+				rebuilt.WriteString(line[pos:runEnd])
+				pos = runEnd
+				continue
+			}
+			if !inBacktick && len(line)-pos >= len(turnContractOpenTag) && equalFoldASCII(line[pos:pos+len(turnContractOpenTag)], turnContractOpenTag) {
+				lineHadContract = true
+				bodyStart := pos + len(turnContractOpenTag)
+				closeRel := indexASCIICaseInsensitive(line[bodyStart:], turnContractCloseTag)
+				nestedRel := indexASCIICaseInsensitive(line[bodyStart:], turnContractOpenTag)
+				if nestedRel >= 0 && (closeRel < 0 || nestedRel < closeRel) {
+					if malformedReason == "" {
+						malformedReason = "nested <turn_contract> tag"
+					}
+				}
+				if closeRel >= 0 {
+					rawBodies = append(rawBodies, line[bodyStart:bodyStart+closeRel])
+					pos = bodyStart + closeRel + len(turnContractCloseTag)
+					// If an ERTB directive (!patch/!delta/!graph/!call) immediately follows on
+					// the same line after a leading <turn_contract> header, trim leading horizontal
+					// whitespace and re-process it through the column-0 ERTB classifier so
+					// inERTBBlock / inERTBMultilineCall state transitions engage atomically!
+					if strings.TrimSpace(rebuilt.String()) == "" && isERTBDirectiveStartAt(line[pos:]) {
+						lines[lineIdx] = strings.TrimLeft(line[pos:], " \t")
+						lineIdx--
+						reprocessDirective = true
+						break
+					}
+					continue
+				}
+				// Multiline or unclosed <turn_contract> starting on this line.
+				inContract = true
+				contractBuf.Reset()
+				contractBuf.WriteString(line[bodyStart:])
+				pos = len(line)
+				continue
+			}
+			rebuilt.WriteByte(line[pos])
+			pos++
+		}
+		if reprocessDirective {
+			continue
+		}
+		if !lineHadContract || strings.TrimSpace(rebuilt.String()) != "" {
+			outLines = append(outLines, rebuilt.String())
+		}
+	}
+
+	cleaned := strings.TrimSpace(strings.Join(outLines, "\n"))
+	if inContract {
 		return TurnExecutionProposal{}, cleaned, TurnContractMalformed, "unclosed or truncated <turn_contract> tag"
 	}
+	if len(rawBodies) == 0 {
+		// All occurrences were inside protected code/arguments/quotes.
+		return TurnExecutionProposal{}, text, TurnContractAbsent, ""
+	}
+	if malformedReason != "" {
+		return TurnExecutionProposal{}, cleaned, TurnContractMalformed, malformedReason
+	}
+
 	var first TurnExecutionProposal
-	for i, m := range matches {
-		inner := strings.TrimSpace(m[1])
+	for i, raw := range rawBodies {
+		inner := strings.TrimSpace(raw)
 		prop, status, reason := decodeAndValidateTurnProposalJSON(inner)
 		if status != TurnContractValid {
 			return TurnExecutionProposal{}, cleaned, status, reason
@@ -350,12 +675,18 @@ func sameTurnProposalAuthority(a, b TurnExecutionProposal) bool {
 	return true
 }
 
-// InspectTurnExecutionProposal evaluates <turn_contract> declarations across TurnProposal,
-// ContentText, and ThinkingText, stripping contract tags from user-visible text and returning
-// explicit status (absent, valid, malformed, or conflicting).
+// InspectTurnExecutionProposal evaluates <turn_contract> declarations across pre-normalized
+// provider metadata (TurnContractStatus / TurnProposal), ContentText, and ThinkingText,
+// stripping top-level contract tags from user-visible text and returning explicit status
+// (absent, valid, malformed, or conflicting).
 func InspectTurnExecutionProposal(output *ParsedModelOutput) (TurnExecutionProposal, TurnContractStatus, string) {
 	if output == nil {
 		return TurnExecutionProposal{}, TurnContractAbsent, ""
+	}
+	if output.TurnContractStatus == TurnContractMalformed || output.TurnContractStatus == TurnContractConflicting {
+		output.ContentText = StripTurnContractBlocks(output.ContentText)
+		output.ThinkingText = StripTurnContractBlocks(output.ThinkingText)
+		return TurnExecutionProposal{}, output.TurnContractStatus, output.TurnContractIssue
 	}
 	var candidates []TurnExecutionProposal
 	if output.TurnProposal != nil {

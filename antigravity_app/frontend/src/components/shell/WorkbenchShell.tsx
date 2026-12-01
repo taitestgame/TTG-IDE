@@ -6,6 +6,8 @@
 // ============================================================================
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Minus, Square, X } from 'lucide-react';
+import { Quit, WindowMinimise, WindowToggleMaximise } from '../../../wailsjs/runtime/runtime';
 import './WorkbenchShell.css';
 
 export const SIDEBAR_AUTO_COLLAPSE = 1024;
@@ -168,6 +170,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
     <div
       className="ttg-shell-frame workbench-shell"
       data-shell="halyard-workbench"
+      data-window-controls={'runtime' in window && 'go' in window}
       data-mode={modeKey}
       data-wallpaper={Boolean(wallpaperUrl)}
       data-focus-mode={focusMode ? 'true' : 'false'}
@@ -190,6 +193,13 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         glass.style.setProperty('--ttg-lens-y', `${(event.clientY - bounds.top) * 100 / bounds.height}%`);
       }}
     >
+      {'runtime' in window && 'go' in window && (
+        <div className="ttg-window-controls" role="group" aria-label="Điều khiển cửa sổ">
+          <button type="button" title="Thu nhỏ" aria-label="Thu nhỏ cửa sổ" onClick={WindowMinimise}><Minus size={14} /></button>
+          <button type="button" title="Phóng to hoặc khôi phục" aria-label="Phóng to hoặc khôi phục cửa sổ" onClick={WindowToggleMaximise}><Square size={12} /></button>
+          <button type="button" title="Đóng" aria-label="Đóng cửa sổ" onClick={Quit}><X size={14} /></button>
+        </div>
+      )}
       <aside className="ttg-shell-sidebar-col" aria-label="Thanh điều hướng chính" aria-hidden={focusMode}>
         {sidebar}
       </aside>

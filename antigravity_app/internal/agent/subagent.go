@@ -173,6 +173,7 @@ func (h *AgentRuntime) registerSystemTools() {
 		return
 	}
 	agenttools.RegisterAgentTools(h.capManager, h)
+	h.registerSelfDiagnosticsTool()
 	if h.contextEngine != nil {
 		agenttools.RegisterMemoryTool(h.capManager, h.contextEngine.GetMemoryManager())
 	}

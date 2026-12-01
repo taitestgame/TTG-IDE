@@ -10,12 +10,9 @@ import {
   Terminal as TerminalIcon,
   Plus,
   Trash2,
-  ChevronDown,
-  Columns,
   Maximize2,
   Minimize2,
   X,
-  MoreHorizontal,
 } from 'lucide-react';
 import { WailsService } from '../../services/wailsBridge';
 
@@ -150,239 +147,51 @@ export const VSCodeTerminal: React.FC<VSCodeTerminalProps> = ({
         userSelect: 'text',
       }}
     >
-      {/* 1. VS CODE TERMINAL HEADER */}
-      <div
-        style={{
-          height: '32px',
-          background: 'var(--ag-bg-surface, #18181b)',
-          borderBottom: '1px solid var(--ag-border, #27272a)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 8px',
-          userSelect: 'none',
-          flexShrink: 0,
-        }}
-      >
-        {/* Left Tabs: Problems (1), Terminal, ... */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-          {/* Problems Tab */}
-          <button
-            onClick={() => setActiveTab('problems')}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              padding: '6px 10px',
-              background: 'none',
-              border: 'none',
-              borderBottom: activeTab === 'problems' ? '2px solid #38bdf8' : '2px solid transparent',
-              color: activeTab === 'problems' ? '#ffffff' : '#94a3b8',
-              fontSize: '11px',
-              fontWeight: 500,
-              cursor: 'pointer',
-              transition: 'all 0.15s ease',
-            }}
-          >
-            <span>Problems</span>
-            <span
-              style={{
-                background: '#0284c7',
-                color: '#ffffff',
-                borderRadius: '10px',
-                padding: '0 6px',
-                fontSize: '10px',
-                fontWeight: 700,
-                minWidth: '16px',
-                textAlign: 'center',
-              }}
-            >
-              0
-            </span>
+      <div className="ttg-terminal-header">
+        <div className="ttg-terminal-tabs" role="group" aria-label="Bảng điều khiển IDE">
+          <button type="button" className="ttg-terminal-tab" aria-pressed={activeTab === 'problems'} onClick={() => setActiveTab('problems')}>
+            <AlertCircle size={14} strokeWidth={1.7} />
+            <span>Vấn đề</span>
           </button>
-
-          {/* Terminal Tab */}
-          <button
-            onClick={() => setActiveTab('terminal')}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              padding: '6px 10px',
-              background: 'none',
-              border: 'none',
-              borderBottom: activeTab === 'terminal' ? '2px solid #38bdf8' : '2px solid transparent',
-              color: activeTab === 'terminal' ? '#ffffff' : '#94a3b8',
-              fontSize: '11px',
-              fontWeight: 600,
-              cursor: 'pointer',
-              transition: 'all 0.15s ease',
-            }}
-          >
+          <button type="button" className="ttg-terminal-tab" aria-pressed={activeTab === 'terminal'} onClick={() => setActiveTab('terminal')}>
+            <TerminalIcon size={14} strokeWidth={1.7} />
             <span>Terminal</span>
           </button>
-
-          <span style={{ color: '#64748b', fontSize: '11px', cursor: 'pointer', padding: '0 4px' }}>
-            •••
-          </span>
         </div>
-
-        {/* Right Toolbar Icons: >_ powershell, +, v, @, [], trash, ..., X */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#94a3b8' }}>
-          {/* PowerShell Selector Pill */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '5px',
-              background: '#27272a',
-              padding: '3px 8px',
-              borderRadius: '4px',
-              fontSize: '11px',
-              color: '#e4e4e7',
-              cursor: 'pointer',
-              marginRight: '4px',
-            }}
-            title="Active Shell: Windows PowerShell"
-          >
-            <span style={{ color: '#38bdf8', fontWeight: 700 }}>&gt;_</span>
-            <span>powershell</span>
-            <ChevronDown size={11} color="#a1a1aa" />
-          </div>
-
-          {/* Plus icon (New Terminal / Reset) */}
+        <div className="ttg-terminal-toolbar" role="group" aria-label="Điều khiển Terminal">
+          <span className="ttg-terminal-shell" title="Windows PowerShell">
+            <TerminalIcon size={14} strokeWidth={1.7} />
+            PowerShell
+          </span>
           <button
+            type="button"
+            className="ttg-sidebar-icon-btn"
             onClick={() => {
               setHistory([]);
               setInputVal('');
-              if (inputRef.current) inputRef.current.focus();
+              inputRef.current?.focus();
             }}
-            style={{
-              background: 'none',
-              border: 'none',
-              color: '#94a3b8',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-              borderRadius: '3px',
-            }}
-            className="hover:bg-white/10 hover:text-white"
-            title="Tạo phiên Terminal mới (+)"
+            title="Đặt lại Terminal"
+            aria-label="Đặt lại Terminal"
           >
-            <Plus size={14} />
+            <Plus size={15} strokeWidth={1.7} />
           </button>
-
-          {/* Dropdown Chevron */}
+          <button type="button" className="ttg-sidebar-icon-btn" onClick={() => setHistory([])} title="Xóa đầu ra" aria-label="Xóa đầu ra">
+            <Trash2 size={15} strokeWidth={1.7} />
+          </button>
           <button
-            style={{
-              background: 'none',
-              border: 'none',
-              color: '#94a3b8',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-              borderRadius: '3px',
-            }}
-            className="hover:bg-white/10 hover:text-white"
-            title="Tùy chọn Shell"
+            type="button"
+            className="ttg-sidebar-icon-btn"
+            onClick={() => setIsMaximized(prev => !prev)}
+            aria-pressed={isMaximized}
+            title={isMaximized ? 'Thu nhỏ Terminal' : 'Phóng to Terminal'}
+            aria-label={isMaximized ? 'Thu nhỏ Terminal' : 'Phóng to Terminal'}
           >
-            <ChevronDown size={14} />
+            {isMaximized ? <Minimize2 size={15} strokeWidth={1.7} /> : <Maximize2 size={15} strokeWidth={1.7} />}
           </button>
-
-          {/* Split icon (@ / Columns) */}
-          <button
-            style={{
-              background: 'none',
-              border: 'none',
-              color: '#94a3b8',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-              borderRadius: '3px',
-            }}
-            className="hover:bg-white/10 hover:text-white"
-            title="Chia đôi Terminal (Split Terminal)"
-          >
-            <Columns size={13} />
-          </button>
-
-          {/* Trash Icon (Clear output) */}
-          <button
-            onClick={() => setHistory([])}
-            style={{
-              background: 'none',
-              border: 'none',
-              color: '#94a3b8',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-              borderRadius: '3px',
-            }}
-            className="hover:bg-white/10 hover:text-white"
-            title="Xóa toàn bộ nội dung dòng lệnh (Clear Output)"
-          >
-            <Trash2 size={13} />
-          </button>
-
-          {/* More actions (...) */}
-          <button
-            style={{
-              background: 'none',
-              border: 'none',
-              color: '#94a3b8',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-              borderRadius: '3px',
-            }}
-            className="hover:bg-white/10 hover:text-white"
-            title="Tùy chọn khác"
-          >
-            <MoreHorizontal size={14} />
-          </button>
-
-          {/* Maximize/Restore Toggle */}
-          <button
-            onClick={() => setIsMaximized((prev) => !prev)}
-            style={{
-              background: 'none',
-              border: 'none',
-              color: '#94a3b8',
-              cursor: 'pointer',
-              padding: '4px',
-              display: 'flex',
-              alignItems: 'center',
-              borderRadius: '3px',
-            }}
-            className="hover:bg-white/10 hover:text-white"
-            title={isMaximized ? 'Thu nhỏ panel' : 'Phóng to panel'}
-          >
-            {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-          </button>
-
-          {/* Close Panel (X) */}
           {onClose && (
-            <button
-              onClick={onClose}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: '#94a3b8',
-                cursor: 'pointer',
-                padding: '4px',
-                display: 'flex',
-                alignItems: 'center',
-                borderRadius: '3px',
-              }}
-              className="hover:bg-red-500/20 hover:text-red-400"
-              title="Đóng bảng điều khiển Terminal (Ctrl+`)"
-            >
-              <X size={14} />
+            <button type="button" className="ttg-sidebar-icon-btn" onClick={onClose} title="Đóng Terminal" aria-label="Đóng Terminal">
+              <X size={15} strokeWidth={1.7} />
             </button>
           )}
         </div>

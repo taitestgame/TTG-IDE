@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -687,4 +688,209 @@ func composeHostGroundedAnswer(r *HostAuthoritativeReport) string {
 	}
 	sb.WriteString(aiText)
 	return sb.String()
+}
+
+// HostStructuredEvidenceRecord is one deduplicated, host-verified structured item
+// observed directly in a verified tool receipt (e.g., fetch_web_request JSON response).
+type HostStructuredEvidenceRecord struct {
+	Identity      string `json:"identity,omitempty"`
+	URL           string `json:"url,omitempty"`
+	CreatedAt     string `json:"created_at,omitempty"`
+	UpdatedAt     string `json:"updated_at,omitempty"`
+	PublishedAt   string `json:"published_at,omitempty"`
+	Description   string `json:"description,omitempty"`
+	SourceURL     string `json:"source_url,omitempty"`
+	ReceiptCallID string `json:"receipt_call_id,omitempty"`
+	CanonicalTool string `json:"canonical_tool,omitempty"`
+}
+
+// HostStructuredEvidenceLedger aggregates host-observed structured retrieval receipts
+// across a run without relying on regex validation over natural-language prose.
+type HostStructuredEvidenceLedger struct {
+	HostObserved               bool                           `json:"hostObserved"`
+	SearchRequestedCount       int                            `json:"searchRequestedCount,omitempty"`
+	SearchRetrievedCount       int                            `json:"searchRetrievedCount,omitempty"`
+	SearchVerifiedMatchedCount int                            `json:"searchVerifiedMatchedCount,omitempty"`
+	SearchUnverifiedCount      int                            `json:"searchUnverifiedCount,omitempty"`
+	SearchTimeRange            string                         `json:"searchTimeRange,omitempty"`
+	FetchCalls                 int                            `json:"fetchCalls,omitempty"`
+	FetchTruncatedCalls        int                            `json:"fetchTruncatedCalls,omitempty"`
+	FetchItemsReceivedTotal    int                            `json:"fetchItemsReceivedTotal,omitempty"`
+	FetchItemsDeliveredTotal   int                            `json:"fetchItemsDeliveredTotal,omitempty"`
+	NextOffsetHint             int                            `json:"nextOffsetHint,omitempty"`
+	LastTruncatedFetchURL      string                         `json:"lastTruncatedFetchUrl,omitempty"`
+	AnyTruncatedShortfall      bool                           `json:"anyTruncatedShortfall,omitempty"`
+	UniqueVerifiedRecords      int                            `json:"uniqueVerifiedRecords"`
+	Records                    []HostStructuredEvidenceRecord `json:"records,omitempty"`
+}
+
+// BuildHostStructuredEvidenceLedger deterministically aggregates host-verified structured
+// retrieval metadata from ExecutionReceipts (zero regex over AI prose).
+func BuildHostStructuredEvidenceLedger(receipts []ExecutionReceipt) *HostStructuredEvidenceLedger {
+	ledger := &HostStructuredEvidenceLedger{}
+	seen := make(map[string]bool)
+	hasAny := false
+
+	for _, rec := range receipts {
+		if !rec.Success || !rec.Verified || rec.Metadata == nil {
+			continue
+		}
+		if rec.Metadata["search_evidence_present"] == "true" {
+			hasAny = true
+			var req, ret, ver, unver int
+			_, _ = fmt.Sscanf(rec.Metadata["search_requested_count"], "%d", &req)
+			_, _ = fmt.Sscanf(rec.Metadata["search_retrieved_count"], "%d", &ret)
+			_, _ = fmt.Sscanf(rec.Metadata["search_verified_matched_count"], "%d", &ver)
+			_, _ = fmt.Sscanf(rec.Metadata["search_unverified_count"], "%d", &unver)
+			if req > ledger.SearchRequestedCount {
+				ledger.SearchRequestedCount = req
+			}
+			ledger.SearchRetrievedCount += ret
+			ledger.SearchVerifiedMatchedCount += ver
+			ledger.SearchUnverifiedCount += unver
+			if tr := strings.TrimSpace(rec.Metadata["search_time_range"]); tr != "" && tr != "any" {
+				ledger.SearchTimeRange = tr
+			}
+		}
+		if rec.Metadata["fetch_evidence_present"] == "true" {
+			hasAny = true
+			ledger.FetchCalls++
+			var rcv, dlv, nextOff int
+			_, _ = fmt.Sscanf(rec.Metadata["fetch_items_received"], "%d", &rcv)
+			_, _ = fmt.Sscanf(rec.Metadata["fetch_items_delivered"], "%d", &dlv)
+			_, _ = fmt.Sscanf(rec.Metadata["fetch_next_offset"], "%d", &nextOff)
+			ledger.FetchItemsReceivedTotal += rcv
+			ledger.FetchItemsDeliveredTotal += dlv
+			isTrunc := rec.Metadata["fetch_truncated"] == "true"
+			if isTrunc {
+				ledger.FetchTruncatedCalls++
+				if dlv < rcv {
+					ledger.AnyTruncatedShortfall = true
+					ledger.NextOffsetHint = nextOff
+					ledger.LastTruncatedFetchURL = rec.Metadata["fetch_final_url"]
+				}
+			}
+			if rawRecs := strings.TrimSpace(rec.Metadata["fetch_extracted_records_json"]); rawRecs != "" {
+				var parsed []HostStructuredEvidenceRecord
+				if json.Unmarshal([]byte(rawRecs), &parsed) == nil {
+					for _, item := range parsed {
+						key := strings.ToLower(strings.TrimSpace(item.URL))
+						if key == "" {
+							key = strings.ToLower(strings.TrimSpace(item.Identity))
+						}
+						if key == "" || seen[key] {
+							continue
+						}
+						seen[key] = true
+						item.SourceURL = rec.Metadata["fetch_final_url"]
+						item.ReceiptCallID = rec.CallID
+						item.CanonicalTool = rec.CanonicalID
+						ledger.Records = append(ledger.Records, item)
+					}
+				}
+			}
+		}
+	}
+
+	if !hasAny {
+		return nil
+	}
+	ledger.HostObserved = true
+	ledger.UniqueVerifiedRecords = len(ledger.Records)
+	// Clear truncated shortfall only if caller explicitly requested a count and unique verified records already met or exceeded it.
+	if ledger.AnyTruncatedShortfall && ledger.SearchRequestedCount > 0 && ledger.UniqueVerifiedRecords >= ledger.SearchRequestedCount {
+		ledger.AnyTruncatedShortfall = false
+	}
+	return ledger
+}
+
+// NeedsHostEvidenceDisclosure returns true when host receipts show truncation shortfall or
+// verified structured records are strictly below the requested count.
+func (l *HostStructuredEvidenceLedger) NeedsHostEvidenceDisclosure() bool {
+	if l == nil || !l.HostObserved {
+		return false
+	}
+	if l.AnyTruncatedShortfall {
+		return true
+	}
+	if l.SearchRequestedCount > 0 {
+		verifiedTotal := l.UniqueVerifiedRecords
+		if l.SearchVerifiedMatchedCount > verifiedTotal {
+			verifiedTotal = l.SearchVerifiedMatchedCount
+		}
+		if verifiedTotal < l.SearchRequestedCount {
+			return true
+		}
+	}
+	return false
+}
+
+// RenderHostStructuredEvidenceDisclosure renders a concise, host-verified provenance summary
+// (without regex prose checking) when tool outputs were truncated or delivered fewer verified
+// structured items than requested, preventing silent hallucination of missing records.
+func RenderHostStructuredEvidenceDisclosure(l *HostStructuredEvidenceLedger, userGoal, aiAnswer string) string {
+	if l == nil || !l.NeedsHostEvidenceDisclosure() {
+		return ""
+	}
+	lang := detectHostReportLanguage(userGoal, aiAnswer)
+	isVI := lang == HostReportLangVietnamese
+	var sb strings.Builder
+	if isVI {
+		sb.WriteString("\n\n---\n**Ghi nhận bằng chứng thực tế từ Host (Chống suy diễn thiếu dữ liệu)**\n")
+		if l.SearchRequestedCount > 0 {
+			sb.WriteString(fmt.Sprintf("- Số mục yêu cầu: `%d` | Bản ghi có cấu trúc đã xác minh duy nhất từ công cụ: `%d` (từ `search_web` xác minh thời gian: `%d`, chưa xác minh thời gian: `%d`).\n",
+				l.SearchRequestedCount, l.UniqueVerifiedRecords, l.SearchVerifiedMatchedCount, l.SearchUnverifiedCount))
+		} else {
+			sb.WriteString(fmt.Sprintf("- Bản ghi có cấu trúc đã xác minh duy nhất từ công cụ: `%d` (đã nhận `%d`, đã chuyển giao `%d`).\n",
+				l.UniqueVerifiedRecords, l.FetchItemsReceivedTotal, l.FetchItemsDeliveredTotal))
+		}
+		if l.AnyTruncatedShortfall {
+			sb.WriteString(fmt.Sprintf("- **Cảnh báo cắt bớt dữ liệu (`PARTIAL_TRUNCATED`)**: Phản hồi công cụ đã bị cắt bớt (`truncated=true`, `next_offset=%d`). Các mục ngoài danh sách dưới đây **chưa** được host xác minh.\n", l.NextOffsetHint))
+		}
+		if len(l.Records) > 0 {
+			sb.WriteString("- **Danh sách bản ghi đã được Host xác minh từ dữ liệu công cụ**:\n")
+		}
+	} else {
+		sb.WriteString("\n\n---\n**Host-Verified Tool Evidence Ledger (Anti-Fabrication Notice)**\n")
+		if l.SearchRequestedCount > 0 {
+			sb.WriteString(fmt.Sprintf("- Requested count: `%d` | Unique structured records verified from tools: `%d` (`search_web` time-verified: `%d`, unverified timestamps: `%d`).\n",
+				l.SearchRequestedCount, l.UniqueVerifiedRecords, l.SearchVerifiedMatchedCount, l.SearchUnverifiedCount))
+		} else {
+			sb.WriteString(fmt.Sprintf("- Unique structured records verified from tools: `%d` (received `%d`, delivered `%d`).\n",
+				l.UniqueVerifiedRecords, l.FetchItemsReceivedTotal, l.FetchItemsDeliveredTotal))
+		}
+		if l.AnyTruncatedShortfall {
+			sb.WriteString(fmt.Sprintf("- **Truncation Notice (`PARTIAL_TRUNCATED`)**: A tool payload was truncated (`truncated=true`, `next_offset=%d`). Any items outside the verified list below are **unverified** by the host.\n", l.NextOffsetHint))
+		}
+		if len(l.Records) > 0 {
+			sb.WriteString("- **Host-Verified Structured Records**:\n")
+		}
+	}
+	limit := len(l.Records)
+	if limit > 25 {
+		limit = 25
+	}
+	for i := 0; i < limit; i++ {
+		r := l.Records[i]
+		ts := r.CreatedAt
+		if ts == "" {
+			ts = r.PublishedAt
+		}
+		if ts == "" {
+			ts = r.UpdatedAt
+		}
+		if ts == "" {
+			ts = "timestamp_unknown"
+		}
+		label := r.Identity
+		if label == "" {
+			label = r.URL
+		}
+		if r.URL != "" {
+			sb.WriteString(fmt.Sprintf("  %d. `%s` — %s (`time=%s`)\n", i+1, label, r.URL, ts))
+		} else {
+			sb.WriteString(fmt.Sprintf("  %d. `%s` (`time=%s`)\n", i+1, label, ts))
+		}
+	}
+	return strings.TrimRight(sb.String(), "\n")
 }

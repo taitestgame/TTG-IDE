@@ -44,6 +44,7 @@ import { ReasoningEffortSelector } from './ReasoningEffortSelector';
 import { PermissionSelector, PermissionMode } from '../common/PermissionSelector';
 import { TrajectoryStream, WorkingIndicator } from './TrajectoryStream';
 import { WailsService } from '../../services/wailsBridge';
+import { useChatAttachments } from '../../services/chatAttachments';
 import { ToolCallCard } from './ToolCallCard';
 import { PlanCard } from './PlanCard';
 import { MessageActionBar } from './MessageActionBar';
@@ -305,6 +306,12 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     setIsDraggingOverChat(false);
   };
 
+  const chatAttachments = useChatAttachments(
+    currentSessionId || '',
+    paths => setAttachedFiles(prev => Array.from(new Set([...prev, ...paths]))),
+    images => replaceAttachedImages([...attachedImagesRef.current, ...images]),
+  );
+
   const handleChatDrop = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -313,21 +320,14 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     // 1. Tệp kéo từ Sidebar IDE
     const sidebarFile = e.dataTransfer.getData('application/x-ttgide-file');
     if (sidebarFile) {
-      const fName = sidebarFile.split(/[/\\]/).pop() || sidebarFile;
-      setInput((prev) => (prev ? `${prev} @${fName} ` : `@${fName} `));
+      setAttachedFiles(prev => Array.from(new Set([...prev, sidebarFile])));
       return;
     }
 
     // 2. Tệp kéo từ Windows Explorer
     const droppedFiles = Array.from(e.dataTransfer.files || []);
     if (droppedFiles.length > 0) {
-      for (const file of droppedFiles) {
-        if (file.type.startsWith('image/')) {
-          void readAttachedImage(file);
-        } else {
-          setInput((prev) => (prev ? `${prev} @${file.name} ` : `@${file.name} `));
-        }
-      }
+      void chatAttachments.attach(droppedFiles);
       return;
     }
 
@@ -347,26 +347,6 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     }
   };
 
-  useEffect(() => {
-    const handleNativeChatDrop = async (e: any) => {
-      const detail = e.detail;
-      if (!detail?.path) return;
-      const p = detail.path as string;
-      const ext = p.split('.').pop()?.toLowerCase() || '';
-      const imgExts = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
-      if (imgExts.includes(ext)) {
-        const dataURL = await WailsService.readImageDataURL(p).catch(() => '');
-        if (dataURL) replaceAttachedImages([...attachedImagesRef.current, dataURL]);
-        else setInput((prev) => (prev ? `${prev} [Ảnh: ${p}]` : `[Ảnh: ${p}]`));
-      } else {
-        const fName = p.split(/[/\\]/).pop() || p;
-        setInput((prev) => (prev ? `${prev} @${fName} ` : `@${fName} `));
-      }
-    };
-    window.addEventListener('ttgide-chat-drop', handleNativeChatDrop);
-    return () => window.removeEventListener('ttgide-chat-drop', handleNativeChatDrop);
-  }, []);
-
   const handleCopyMessage = (id: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopiedId(id);
@@ -383,14 +363,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = e.target.files;
-    if (!selected || selected.length === 0) return;
-    for (let i = 0; i < selected.length; i++) {
-      const file = selected[i];
-      if (file.name) {
-        setInput((prev) => (prev ? `${prev} @${file.name} ` : `@${file.name} `));
-      }
-    }
+    void chatAttachments.attach(Array.from(e.target.files || []));
     e.target.value = '';
   };
 
@@ -452,6 +425,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
   };
 
   const handleSend = async (e?: React.FormEvent) => {
+    if (chatAttachments.busy) { e?.preventDefault(); return; }
     if (e) e.preventDefault();
     if (!input.trim() && attachedImagesRef.current.length === 0 && pendingImageReadsRef.current.length === 0 && attachedFiles.length === 0) return;
 
@@ -595,6 +569,10 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
 
   return (
     <div
+      data-chat-panel="true"
+      onDrop={handleChatDrop}
+      onDragOver={handleChatDragOver}
+      onDragLeave={handleChatDragLeave}
       style={{
         width: `${width}px`,
         minWidth: '280px',
@@ -609,6 +587,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
       }}
     >
       <header className="agent-panel-header"><div className="agent-panel-tabs"><button type="button" aria-pressed={true} onClick={() => setPanelTab('chat')}>Hội thoại</button></div><div className="agent-panel-actions"><button type="button" title="Cuộc trò chuyện mới" aria-label="Cuộc trò chuyện mới" onClick={handleNewChat}><Plus size={14}/></button><button type="button" title="Lịch sử hội thoại" aria-label="Lịch sử hội thoại" aria-expanded={showHistory} onClick={handleToggleHistory}><History size={14}/></button>{onClose && <button type="button" title="Đóng khung hội thoại" aria-label="Đóng khung hội thoại" onClick={onClose}><X size={14}/></button>}</div></header>
+        {(chatAttachments.busy || chatAttachments.error) && (<div className="ttg-chat-attachment-status" role="status">{chatAttachments.busy ? 'Đang đính kèm tệp…' : chatAttachments.error}</div>)}
       <div className="agent-panel-conversation" title={activeConversationTitle}>{activeConversationTitle || 'Cuộc trò chuyện mới'}</div>
 
       {/* 1.1 SESSION HISTORY DRAWER / POPOVER */}
@@ -1628,7 +1607,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                     return (
                       <button
                         type="submit"
-                        disabled={!hasContent}
+                        disabled={!hasContent || chatAttachments.busy}
                         title={loading ? 'Gửi chỉ dẫn bổ sung vào phiên đang chạy (Enter)' : (hasContent ? 'Gửi tin nhắn (Enter)' : 'Nhập tin nhắn để gửi')}
                         style={{
                           width: '28px',

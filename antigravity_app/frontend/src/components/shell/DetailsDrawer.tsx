@@ -7,7 +7,6 @@
 import React, { memo } from 'react';
 import {
   Activity,
-  FileCode,
   GitCompare,
   Pin,
   PinOff,
@@ -16,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { VI } from '../../services/i18n';
+import { StandardFileIcon } from '../common/StandardFileIcon';
 
 export interface DetailsDrawerPayload {
   kind: 'tool' | 'diff' | 'file' | 'trajectory' | 'evidence';
@@ -60,7 +60,7 @@ export const DetailsDrawer: React.FC<DetailsDrawerProps> = memo(({
     payload?.kind === 'diff' ? (
       <GitCompare size={14} style={{ color: 'var(--ttg-accent)', flexShrink: 0 }} />
     ) : payload?.kind === 'file' ? (
-      <FileCode size={14} style={{ color: 'var(--ttg-accent)', flexShrink: 0 }} />
+      <StandardFileIcon filename={payload.title} size={17} />
     ) : payload?.kind === 'evidence' ? (
       <Terminal size={14} style={{ color: 'var(--ttg-accent)', flexShrink: 0 }} />
     ) : payload?.kind === 'trajectory' ? (
@@ -74,10 +74,12 @@ export const DetailsDrawer: React.FC<DetailsDrawerProps> = memo(({
       <header className="ttg-details-header">
         <div className="ttg-details-title">
           {icon}
-          <div style={{ minWidth: 0 }}>
+          <div className="ttg-details-heading">
             <div className="ttg-details-kicker">{kindLabel}</div>
-            <strong>{payload?.title || VI.inspector.title}</strong>
-            {payload?.subtitle && <div className="ttg-details-subtitle">{payload.subtitle}</div>}
+            <strong title={payload?.title}>{payload?.title || VI.inspector.title}</strong>
+            {payload?.subtitle && payload.kind !== 'file' && (
+              <div className="ttg-details-subtitle" title={payload.subtitle}>{payload.subtitle}</div>
+            )}
           </div>
         </div>
         <div className="ttg-details-actions">
@@ -106,6 +108,12 @@ export const DetailsDrawer: React.FC<DetailsDrawerProps> = memo(({
       </header>
       <div className="ttg-details-body">
         {children}
+        {payload?.kind === 'file' && payload.subtitle && (
+          <div className="ttg-details-file-location">
+            <span>Đường dẫn</span>
+            <div>{payload.subtitle}</div>
+          </div>
+        )}
         {payload?.meta && Object.keys(payload.meta).length > 0 && (
           <div className="ttg-details-meta-grid">
             {Object.entries(payload.meta).map(([k, v]) =>

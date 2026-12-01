@@ -9,18 +9,20 @@ import "strings"
 
 var (
 	assistantFullCoreTools = map[string]bool{
-		"tool_search":   true,
-		"tool_describe": true,
-		"ask_question":  true,
-		"read_file":     true,
-		"write_file":    true,
-		"send_file":     true,
-		"list_dir":      true,
-		"run_command":   true,
-		"execute_code":  true,
-		"ide_control":   true,
-		"search_web":    true,
-		"skill_view":    true,
+		"tool_search":       true,
+		"tool_describe":     true,
+		"ask_question":      true,
+		"read_file":         true,
+		"write_file":        true,
+		"send_file":         true,
+		"list_dir":          true,
+		"run_command":       true,
+		"execute_code":      true,
+		"ide_control":       true,
+		"search_web":        true,
+		"fetch_web_request": true,
+		"diagnose_session":  true,
+		"skill_view":        true,
 	}
 
 	assistantCompactCoreTools = map[string]bool{

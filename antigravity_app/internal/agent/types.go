@@ -105,10 +105,11 @@ type Plan struct {
 	SemanticQuality           string                   `json:"semanticQuality,omitempty"`
 	VerificationCoverage      string                   `json:"verificationCoverage,omitempty"`
 	UnknownOutcome            bool                     `json:"unknownOutcome,omitempty"`
-	CompletionContract        *CompletionContract      `json:"completionContract,omitempty"`
-	CompletionVerdict         *CompletionVerdict       `json:"completionVerdict,omitempty"`
-	AuthoritativeReport       *HostAuthoritativeReport `json:"authoritativeReport,omitempty"`
-	ReasoningTelemetry        map[string]any           `json:"reasoningTelemetry,omitempty"`
+	CompletionContract        *CompletionContract           `json:"completionContract,omitempty"`
+	CompletionVerdict         *CompletionVerdict            `json:"completionVerdict,omitempty"`
+	AuthoritativeReport       *HostAuthoritativeReport      `json:"authoritativeReport,omitempty"`
+	StructuredEvidence        *HostStructuredEvidenceLedger `json:"structuredEvidence,omitempty"`
+	ReasoningTelemetry        map[string]any                `json:"reasoningTelemetry,omitempty"`
 	// Artifacts are files written by a mutating tool during this run only.
 	// Callers send these outward; nothing else is inferred from answer text.
 	Artifacts []string  `json:"artifacts,omitempty"`
@@ -351,10 +352,11 @@ type AgentRuntimeConfig struct {
 	// ERTBCanaryEnabled controls Phase 2 Canary execution of ERTB-Ultra Unified via hanesstool Legacy Adapter (default false).
 	ERTBCanaryEnabled bool `json:"ertbCanaryEnabled,omitempty"`
 	// Native transport keeps ERTB execution/authorization while removing model-authored text framing.
-	ERTBToolTransport      string `json:"ertbToolTransport,omitempty"`
-	AssistantPromptProfile string `json:"assistantPromptProfile,omitempty"`
-	ImageBackendConfigured bool   `json:"imageBackendConfigured,omitempty"`
-	SchedulerConfigured    bool   `json:"schedulerConfigured,omitempty"`
+	ERTBToolTransport      string                      `json:"ertbToolTransport,omitempty"`
+	AssistantPromptProfile string                      `json:"assistantPromptProfile,omitempty"`
+	AssistantPersonality   *AssistantPersonalityConfig `json:"assistantPersonality,omitempty"`
+	ImageBackendConfigured bool                        `json:"imageBackendConfigured,omitempty"`
+	SchedulerConfigured    bool                        `json:"schedulerConfigured,omitempty"`
 }
 
 // DefaultAgentRuntimeConfig returns the default AI bridge configuration.

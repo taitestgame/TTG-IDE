@@ -321,6 +321,7 @@ export const IDEMode: React.FC<IDEModeProps> = ({
               return (
                 <div
                   key={t.path}
+                  className="ttg-ide-tab"
                   onClick={() => onSelectFile(t.path)}
                   title={t.path}
                   style={{
@@ -341,34 +342,23 @@ export const IDEMode: React.FC<IDEModeProps> = ({
                   }}
                 >
                   <StandardFileIcon filename={t.name} size={14} />
-                  <span>{t.name}</span>
-                  {isDirty ? (
-                    <span
-                      title="Chưa lưu (Nhấn để đóng)"
-                      style={{
-                        width: '7px',
-                        height: '7px',
-                        borderRadius: '50%',
-                        background: 'var(--ttg-accent)',
-                        display: 'inline-block',
-                        marginLeft: '2px',
-                      }}
-                      onClick={(e) => handleCloseTab(e, t.path)}
-                    />
-                  ) : (
-                    <X
-                      size={13}
-                      style={{ marginLeft: '2px', cursor: 'pointer', color: 'var(--ttg-text-muted)', opacity: 0.8 }}
-                      onClick={(e) => handleCloseTab(e, t.path)}
-                    />
-                  )}
+                  <span className="ttg-ide-tab-label">{t.name}</span>
+                  <button
+                    type="button"
+                    className="ttg-ide-tab-close"
+                    aria-label={`Đóng ${t.name}${isDirty ? ' (chưa lưu)' : ''}`}
+                    title={isDirty ? 'Chưa lưu (Nhấn để đóng)' : 'Đóng thẻ'}
+                    onClick={(e) => handleCloseTab(e, t.path)}
+                  >
+                    {isDirty ? <span className="ttg-ide-tab-dirty" /> : <X size={13} strokeWidth={1.7} />}
+                  </button>
                 </div>
               );
             })}
           </div>
 
           {/* Right: Single Unified Layout Toolbar */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+          <div className="ttg-ide-toolbar" style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
             {notificationControl}
             {activeFile.endsWith('.go') && (
               <>
@@ -464,6 +454,7 @@ export const IDEMode: React.FC<IDEModeProps> = ({
         {/* Breadcrumb bar when a file is active */}
         {activeFile && (
           <div
+            className="ttg-ide-breadcrumb"
             style={{
               height: '26px',
               padding: '0 14px',

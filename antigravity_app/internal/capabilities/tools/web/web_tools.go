@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 	"ttgide/internal/capabilities"
@@ -48,6 +49,356 @@ func RegisterWebTools(m *capabilities.Manager, workspaceRoot string, controllers
 	m.RegisterAlias("google_search", "search_web")
 }
 
+// FetchStructuredRecord captures a generic, domain-agnostic item extracted from a structured JSON response.
+type FetchStructuredRecord struct {
+	Identity    string `json:"identity,omitempty"`
+	URL         string `json:"url,omitempty"`
+	CreatedAt   string `json:"created_at,omitempty"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
+	PublishedAt string `json:"published_at,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// FetchWebMetadata reports deterministic host-verified payload, compaction, and truncation metadata.
+type FetchWebMetadata struct {
+	FinalURL         string                  `json:"final_url"`
+	StatusCode       int                     `json:"status_code"`
+	ContentType      string                  `json:"content_type"`
+	RawBytes         int                     `json:"raw_bytes"`
+	DeliveredBytes   int                     `json:"delivered_bytes"`
+	Truncated        bool                    `json:"truncated"`
+	Compacted        bool                    `json:"compacted"`
+	JSONStructured   bool                    `json:"json_structured"`
+	JSONArrayKey     string                  `json:"json_array_key,omitempty"`
+	JSONTotalCount   int                     `json:"json_total_count,omitempty"`
+	ItemsReceived    int                     `json:"items_received,omitempty"`
+	ItemsDelivered   int                     `json:"items_delivered,omitempty"`
+	Offset           int                     `json:"offset,omitempty"`
+	NextOffset       int                     `json:"next_offset,omitempty"`
+	ExtractedRecords []FetchStructuredRecord `json:"extracted_records,omitempty"`
+}
+
+func firstNonEmptyStringField(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func firstHTTPURLField(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok {
+				s = strings.TrimSpace(s)
+				lower := strings.ToLower(s)
+				if (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) && !strings.Contains(s, "{") {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractGenericStructuredRecord(m map[string]any) FetchStructuredRecord {
+	rec := FetchStructuredRecord{
+		Identity:    firstNonEmptyStringField(m, "full_name", "name", "title", "slug", "login", "handle", "key", "package"),
+		URL:         firstHTTPURLField(m, "html_url", "web_url", "url", "link", "permalink", "homepage"),
+		CreatedAt:   firstNonEmptyStringField(m, "created_at", "createdAt", "created", "date_created"),
+		UpdatedAt:   firstNonEmptyStringField(m, "updated_at", "updatedAt", "updated", "pushed_at", "modified_at", "last_modified"),
+		PublishedAt: firstNonEmptyStringField(m, "published_at", "publishedAt", "pubDate", "date_published", "date"),
+		Description: firstNonEmptyStringField(m, "description", "summary", "excerpt", "snippet", "abstract"),
+	}
+	if rec.Identity == "" {
+		if idVal, ok := m["id"]; ok && idVal != nil {
+			rec.Identity = strings.TrimSpace(fmt.Sprint(idVal))
+		}
+	}
+	if len(rec.Description) > 240 {
+		rec.Description = strings.TrimSpace(rec.Description[:240]) + "..."
+	}
+	return rec
+}
+
+func isBoilerplateAuxiliaryURLField(key string, val any) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "html_url" || lk == "url" || lk == "web_url" || lk == "homepage" || lk == "link" || lk == "permalink" {
+		if s, ok := val.(string); ok && strings.Contains(s, "{") {
+			return true
+		}
+		return false
+	}
+	if strings.HasSuffix(lk, "_url") || strings.HasSuffix(lk, "url") {
+		if s, ok := val.(string); ok {
+			if strings.Contains(s, "{") || strings.HasSuffix(lk, "_url") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func compactGenericJSONItem(m map[string]any, requestedFields map[string]bool) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		if len(requestedFields) > 0 {
+			if !requestedFields[strings.ToLower(k)] {
+				continue
+			}
+			out[k] = v
+			continue
+		}
+		if v == nil || isBoilerplateAuxiliaryURLField(k, v) {
+			continue
+		}
+		switch tv := v.(type) {
+		case string:
+			if strings.Contains(tv, "{/") || strings.Contains(tv, "{?") {
+				continue
+			}
+			if len(tv) > 400 {
+				out[k] = tv[:400] + "..."
+			} else {
+				out[k] = tv
+			}
+		case map[string]any:
+			// Keep compact identity fields from nested objects (e.g. owner/author/license) instead of 15+ auxiliary *_url links.
+			sub := make(map[string]any)
+			for _, sk := range []string{"login", "name", "id", "full_name", "title", "type", "html_url", "spdx_id", "key"} {
+				if sv, ok := tv[sk]; ok && sv != nil {
+					sub[sk] = sv
+				}
+			}
+			if len(sub) > 0 {
+				out[k] = sub
+			}
+		case []any:
+			if len(tv) <= 12 {
+				out[k] = tv
+			} else {
+				out[k] = tv[:12]
+			}
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func findPrimaryJSONObjectSlice(parsed any) (arrayKey string, items []map[string]any, totalCount int, wrapper map[string]any) {
+	switch root := parsed.(type) {
+	case []any:
+		for _, el := range root {
+			if obj, ok := el.(map[string]any); ok {
+				items = append(items, obj)
+			}
+		}
+		return "", items, len(items), nil
+	case map[string]any:
+		// Detect generic numeric total-count metadata if present.
+		for _, ck := range []string{"total_count", "total", "totalResults", "nbHits", "count"} {
+			if raw, ok := root[ck]; ok {
+				if f, ok := raw.(float64); ok && f >= 0 {
+					totalCount = int(f)
+					break
+				}
+			}
+		}
+		// Find the largest slice of JSON objects structurally (deterministic tie-break by key name).
+		keys := make([]string, 0, len(root))
+		for k := range root {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		bestKey := ""
+		var bestItems []map[string]any
+		for _, k := range keys {
+			arr, ok := root[k].([]any)
+			if !ok || len(arr) == 0 {
+				continue
+			}
+			var objs []map[string]any
+			for _, el := range arr {
+				if obj, ok := el.(map[string]any); ok {
+					objs = append(objs, obj)
+				}
+			}
+			if len(objs) > len(bestItems) {
+				bestKey = k
+				bestItems = objs
+			}
+		}
+		return bestKey, bestItems, totalCount, root
+	default:
+		return "", nil, 0, nil
+	}
+}
+
+func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems int, fields []string) (rendered string, meta FetchWebMetadata, ok bool) {
+	var parsed any
+	if err := json.Unmarshal([]byte(bodyStr), &parsed); err != nil {
+		return "", meta, false
+	}
+	meta.JSONStructured = true
+	meta.RawBytes = len(bodyStr)
+	meta.Offset = offset
+
+	reqFields := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		if tf := strings.ToLower(strings.TrimSpace(f)); tf != "" {
+			reqFields[tf] = true
+		}
+	}
+
+	arrayKey, allItems, totalCount, wrapper := findPrimaryJSONObjectSlice(parsed)
+	meta.JSONArrayKey = arrayKey
+	meta.JSONTotalCount = totalCount
+	meta.ItemsReceived = len(allItems)
+
+	if len(allItems) == 0 {
+		// Valid JSON without an object collection (e.g., single repo/package/object response).
+		if obj, isObj := parsed.(map[string]any); isObj {
+			rec := extractGenericStructuredRecord(obj)
+			if rec.Identity != "" || rec.URL != "" {
+				meta.ItemsReceived = 1
+				meta.ItemsDelivered = 1
+				meta.ExtractedRecords = []FetchStructuredRecord{rec}
+			}
+			if len(bodyStr) > maxBudget || len(reqFields) > 0 {
+				compacted := compactGenericJSONItem(obj, reqFields)
+				if b, err := json.MarshalIndent(compacted, "", "  "); err == nil {
+					meta.Compacted = true
+					s := string(b)
+					if len(s) > maxBudget {
+						s = s[:maxBudget] + "\n...[Content truncated to optimize token budget]..."
+						meta.Truncated = true
+					}
+					meta.DeliveredBytes = len(s)
+					return s, meta, true
+				}
+			}
+		}
+		s := bodyStr
+		if len(s) > maxBudget {
+			s = s[:maxBudget] + "\n...[Content truncated to optimize token budget]..."
+			meta.Truncated = true
+		}
+		meta.DeliveredBytes = len(s)
+		return s, meta, true
+	}
+
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(allItems) {
+		offset = len(allItems)
+	}
+	if maxItems <= 0 {
+		maxItems = 20
+	}
+	if maxItems > 50 {
+		maxItems = 50
+	}
+	end := offset + maxItems
+	if end > len(allItems) {
+		end = len(allItems)
+	}
+	sliceItems := allItems[offset:end]
+
+	// Determine whether compaction is needed (raw payload exceeds budget, explicit fields, or explicit pagination).
+	needsCompaction := len(bodyStr) > maxBudget || len(reqFields) > 0 || offset > 0 || end < len(allItems)
+	compactedItems := make([]map[string]any, 0, len(sliceItems))
+	extracted := make([]FetchStructuredRecord, 0, len(sliceItems))
+
+	// Serialize strictly on complete item boundaries so NO structured record is ever sliced mid-object.
+	budgetForItems := maxBudget - 512
+	if budgetForItems < 2048 {
+		budgetForItems = maxBudget
+	}
+	runningBytes := 0
+	for _, item := range sliceItems {
+		cand := item
+		if needsCompaction {
+			cand = compactGenericJSONItem(item, reqFields)
+		}
+		encoded, err := json.MarshalIndent(cand, "    ", "  ")
+		if err != nil {
+			continue
+		}
+		if len(compactedItems) > 0 && runningBytes+len(encoded)+8 > budgetForItems {
+			meta.Truncated = true
+			break
+		}
+		compactedItems = append(compactedItems, cand)
+		runningBytes += len(encoded) + 8
+		rec := extractGenericStructuredRecord(item)
+		if rec.Identity != "" || rec.URL != "" {
+			extracted = append(extracted, rec)
+		}
+	}
+
+	buildOutObj := func(items []map[string]any) any {
+		if wrapper != nil && arrayKey != "" {
+			envelope := make(map[string]any, 6)
+			for k, v := range wrapper {
+				if k == arrayKey {
+					continue
+				}
+				switch v.(type) {
+				case string, float64, bool:
+					envelope[k] = v
+				}
+			}
+			envelope[arrayKey] = items
+			return envelope
+		}
+		return items
+	}
+
+	b, err := json.MarshalIndent(buildOutObj(compactedItems), "", "  ")
+	if err != nil {
+		return "", meta, false
+	}
+	// Guarantee exact item-boundary fit under maxBudget without mid-object slicing.
+	for len(b) > maxBudget && len(compactedItems) > 1 {
+		compactedItems = compactedItems[:len(compactedItems)-1]
+		if len(extracted) > len(compactedItems) {
+			extracted = extracted[:len(compactedItems)]
+		}
+		meta.Truncated = true
+		if nextB, err := json.MarshalIndent(buildOutObj(compactedItems), "", "  "); err == nil {
+			b = nextB
+		} else {
+			break
+		}
+	}
+
+	meta.Compacted = needsCompaction
+	meta.ItemsDelivered = len(compactedItems)
+	meta.ExtractedRecords = extracted
+	if offset+meta.ItemsDelivered < len(allItems) {
+		meta.NextOffset = offset + meta.ItemsDelivered
+		if meta.ItemsDelivered < len(sliceItems) {
+			meta.Truncated = true
+		}
+	}
+
+	s := string(b)
+	if len(s) > maxBudget {
+		s = s[:maxBudget] + "\n...[Content truncated to optimize token budget]..."
+		meta.Truncated = true
+	}
+	meta.DeliveredBytes = len(s)
+	return s, meta, true
+}
+
 // --- fetch_web_request.go ---
 // RegisterHTTPRequestTool đăng ký công cụ cào web / tải nội dung thông qua HTTP Request thông thường (nhanh, nhẹ)
 // [RegisterHTTPRequestTool] Tác dụng: Đăng ký năng lực / công cụ http request công cụ (Tool Call) | Gọi tới: m.Register, validateBrowserURL, safeLocalWebClient, http.NewRequestWithContext, Set, client.Do, Close, io.ReadAll, stripHTML.
@@ -55,14 +406,17 @@ func RegisterHTTPRequestTool(m *capabilities.Manager) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:         "fetch_web_request",
-			Description:  "Fetch and extract text/markdown content from a URL via fast HTTP request. Suggests switching to fetch_web_browser if blocked.",
+			Description:  "Fetch a public URL via read-only HTTP GET (supports JSON APIs with automatic item-boundary compaction and pagination, XML/RSS, plain text, and HTML pages with strict SSRF and redirect validation). Suggests switching to fetch_web_browser if blocked by JavaScript/anti-bot.",
 			Category:     "web",
 			RequiresAuth: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"url":     map[string]any{"type": "string", "minLength": 1, "description": "Target URL to fetch (must start with http:// or https://)"},
-					"timeout": map[string]any{"type": "integer", "minimum": 1, "description": "Maximum request timeout in seconds (optional, default: 15)"},
+					"url":         map[string]any{"type": "string", "minLength": 1, "description": "Target public URL to fetch (must start with http:// or https://)"},
+					"timeout":     map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum request timeout in seconds (optional, default: 15, max: 30)"},
+					"max_items":   map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "For JSON collections, maximum items to return on clean item boundaries (optional, default: 20, max: 50)"},
+					"offset":      map[string]any{"type": "integer", "minimum": 0, "description": "For JSON collections, zero-based item offset for pagination (optional, default: 0)"},
+					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of JSON field names to retain per item when compacting large JSON arrays"},
 				},
 				"required": []string{"url"},
 			},
@@ -80,6 +434,25 @@ func RegisterHTTPRequestTool(m *capabilities.Manager) {
 			if t, ok := args["timeout"].(float64); ok && t > 0 {
 				timeoutSec = int(t)
 			}
+			if timeoutSec > 30 {
+				timeoutSec = 30
+			}
+			maxItems := 20
+			if mi, ok := args["max_items"].(float64); ok && mi > 0 {
+				maxItems = int(mi)
+			}
+			offset := 0
+			if off, ok := args["offset"].(float64); ok && off > 0 {
+				offset = int(off)
+			}
+			var jsonFields []string
+			if rawFields, ok := args["json_fields"].([]any); ok {
+				for _, rf := range rawFields {
+					if s, ok := rf.(string); ok && strings.TrimSpace(s) != "" {
+						jsonFields = append(jsonFields, strings.TrimSpace(s))
+					}
+				}
+			}
 
 			client := safeLocalWebClient(time.Duration(timeoutSec) * time.Second)
 
@@ -88,8 +461,8 @@ func RegisterHTTPRequestTool(m *capabilities.Manager) {
 				return "", fmt.Errorf("failed to create HTTP request: %w", err)
 			}
 
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-			req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+			req.Header.Set("User-Agent", "TTG-IDE-Assistant/1.0 (+https://github.com) Mozilla/5.0")
+			req.Header.Set("Accept", "application/json, text/html, application/xhtml+xml, application/xml;q=0.9, text/plain;q=0.8, */*;q=0.5")
 			req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
 			resp, err := client.Do(req)
@@ -98,36 +471,100 @@ func RegisterHTTPRequestTool(m *capabilities.Manager) {
 			}
 			defer resp.Body.Close()
 
-			bodyBytes, err := io.ReadAll(resp.Body)
+			const maxFetchBodyBytes = 2 << 20 // 2 MiB hard response cap
+			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBodyBytes+1))
 			if err != nil {
 				return "", fmt.Errorf("failed to read response data: %w", err)
 			}
+			bodyClipped := len(bodyBytes) > maxFetchBodyBytes
+			if bodyClipped {
+				bodyBytes = bodyBytes[:maxFetchBodyBytes]
+			}
 			bodyStr := string(bodyBytes)
+			contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+			lowerCT := strings.ToLower(contentType)
+			finalURL := rawURL
+			if resp.Request != nil && resp.Request.URL != nil {
+				finalURL = resp.Request.URL.String()
+			}
 
 			// 1. Check HTTP response status
 			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
 				return "", fmt.Errorf("REQUEST_BLOCKED (Status %d): Website blocks raw HTTP requests. Use tool 'fetch_web_browser' instead", resp.StatusCode)
 			}
-
-			// 2. Check JavaScript required or anti-bot shield
-			lowerBody := strings.ToLower(bodyStr)
-			isAntiBot := strings.Contains(lowerBody, "cloudflare") ||
-				strings.Contains(lowerBody, "checking your browser") ||
-				strings.Contains(lowerBody, "enable javascript to run this app") ||
-				strings.Contains(lowerBody, "please enable javascript") ||
-				strings.Contains(lowerBody, "just a moment...") ||
-				strings.Contains(lowerBody, "captcha")
-
-			if isAntiBot {
-				return "", fmt.Errorf("REQUEST_BLOCKED: Website requires JavaScript execution or triggered anti-bot protection. Use tool 'fetch_web_browser' instead")
+			if resp.StatusCode >= 400 {
+				return "", fmt.Errorf("HTTP_ERROR (Status %d) fetching %s", resp.StatusCode, finalURL)
 			}
 
-			cleanText := stripHTML(bodyStr)
-			if len(cleanText) > 10000 {
-				cleanText = cleanText[:10000] + "\n\n...[Content truncated to optimize token budget]..."
+			isJSONPayload := strings.Contains(lowerCT, "application/json") || strings.Contains(lowerCT, "+json")
+			isStructuredPayload := isJSONPayload ||
+				strings.Contains(lowerCT, "text/plain") ||
+				strings.Contains(lowerCT, "application/xml") ||
+				strings.Contains(lowerCT, "application/rss+xml") ||
+				strings.Contains(lowerCT, "application/atom+xml")
+
+			// 2. Check JavaScript required or anti-bot shield for HTML pages only
+			if !isStructuredPayload {
+				lowerBody := strings.ToLower(bodyStr)
+				isAntiBot := strings.Contains(lowerBody, "cloudflare") ||
+					strings.Contains(lowerBody, "checking your browser") ||
+					strings.Contains(lowerBody, "enable javascript to run this app") ||
+					strings.Contains(lowerBody, "please enable javascript") ||
+					strings.Contains(lowerBody, "just a moment...") ||
+					strings.Contains(lowerBody, "captcha")
+
+				if isAntiBot {
+					return "", fmt.Errorf("REQUEST_BLOCKED: Website requires JavaScript execution or triggered anti-bot protection. Use tool 'fetch_web_browser' instead")
+				}
 			}
 
-			return fmt.Sprintf("=== HTTP FETCH: %s ===\n%s", rawURL, cleanText)+pageImageReferences(resp.Request.URL.String(),bodyStr), nil
+			const maxCleanBudget = 12000
+			fetchMeta := FetchWebMetadata{
+				FinalURL:    finalURL,
+				StatusCode:  resp.StatusCode,
+				ContentType: contentType,
+				RawBytes:    len(bodyBytes),
+				Truncated:   bodyClipped,
+			}
+
+			cleanText := bodyStr
+			if isJSONPayload {
+				if compactedText, jsonMeta, ok := compactStructuredJSONPayload(bodyStr, maxCleanBudget, offset, maxItems, jsonFields); ok {
+					cleanText = compactedText
+					jsonMeta.FinalURL = finalURL
+					jsonMeta.StatusCode = resp.StatusCode
+					jsonMeta.ContentType = contentType
+					if bodyClipped {
+						jsonMeta.Truncated = true
+					}
+					fetchMeta = jsonMeta
+				} else {
+					if len(cleanText) > maxCleanBudget {
+						cleanText = cleanText[:maxCleanBudget] + "\n\n...[Content truncated to optimize token budget]..."
+						fetchMeta.Truncated = true
+					}
+					fetchMeta.DeliveredBytes = len(cleanText)
+				}
+			} else {
+				if !isStructuredPayload {
+					cleanText = stripHTML(bodyStr)
+				}
+				if len(cleanText) > maxCleanBudget {
+					cleanText = cleanText[:maxCleanBudget] + "\n\n...[Content truncated to optimize token budget]..."
+					fetchMeta.Truncated = true
+				}
+				fetchMeta.DeliveredBytes = len(cleanText)
+			}
+
+			metaJSON, _ := json.Marshal(fetchMeta)
+			header := fmt.Sprintf(
+				"=== HTTP FETCH: %s ===\nstatus_code=%d | content_type=%s | final_url=%s | truncated=%v | compacted=%v | items_received=%d | items_delivered=%d\n<fetch_web_metadata_json>\n%s\n</fetch_web_metadata_json>\n",
+				rawURL, resp.StatusCode, contentType, finalURL, fetchMeta.Truncated, fetchMeta.Compacted, fetchMeta.ItemsReceived, fetchMeta.ItemsDelivered, string(metaJSON),
+			)
+			if isStructuredPayload {
+				return header + cleanText, nil
+			}
+			return header + cleanText + pageImageReferences(finalURL, bodyStr), nil
 		},
 	})
 }
@@ -314,19 +751,26 @@ var (
 	reRSSDesc    = regexp.MustCompile(`(?s)<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>`)
 )
 
-// RegisterSearchWebTool đăng ký công cụ tìm kiếm trên Internet (Google/DuckDuckGo Engine)
-// [RegisterSearchWebTool] Tác dụng: Đăng ký năng lực / công cụ search web công cụ (Tool Call) | Gọi tới: m.Register, m.Execute, executeWebSearch, sb.WriteString, sb.String.
+// searchWebClock allows deterministic offline time-window testing.
+var searchWebClock = time.Now
+
+// RegisterSearchWebTool đăng ký công cụ tìm kiếm trên Internet có cấu trúc & kiểm chứng độ mới.
 func RegisterSearchWebTool(m *capabilities.Manager) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:        "search_web",
-			Description: "Search the web for technical documentation, libraries, source code, and solutions. Returns titles, URLs, and snippets.",
+			Description: "Structured web search returning canonical URLs, source provenance, result types, distinct timestamps (published/created/updated), freshness verification status, and explicit retrieved_count vs verified_matched_count vs unverified_count. Distinguishes today (calendar day) from 24h (rolling 24 hours), fails closed on invalid timezone or backend HTTP errors, and never silently pads with stale or off-type news RSS items.",
 			Category:    "web",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"query":       map[string]any{"type": "string", "minLength": 1, "description": "Search query or keywords"},
-					"num_results": map[string]any{"type": "integer", "minimum": 1, "maximum": 10, "description": "Number of results to return (optional, default: 5, max: 10)"},
+					"query":               map[string]any{"type": "string", "minLength": 1, "description": "Search query or keywords"},
+					"num_results":         map[string]any{"type": "integer", "minimum": 1, "maximum": 10, "description": "Requested number of results (optional, default: 5, max: 10)"},
+					"time_range":          map[string]any{"type": "string", "enum": []string{"any", "today", "24h", "day", "week", "month", "year"}, "description": "Optional recency filter window: today (calendar day since 00:00 in timezone), 24h (rolling last 24 hours), week, month, year, or any"},
+					"date_field":          map[string]any{"type": "string", "enum": []string{"any", "published", "created", "updated"}, "description": "Optional timestamp semantic to verify: published, created, updated, or any (default: any)"},
+					"timezone":            map[string]any{"type": "string", "description": "Optional valid IANA timezone (e.g. Asia/Ho_Chi_Minh, UTC) for calendar-day window calculation; invalid timezones fail closed instead of silently falling back"},
+					"result_type":         map[string]any{"type": "string", "enum": []string{"any", "webpage", "repository", "documentation", "news_article"}, "description": "Optional expected result type filter (default: any)"},
+					"allow_news_fallback": map[string]any{"type": "boolean", "description": "Allow time-filtered Google News RSS fallback when primary search returns fewer items (default: false; never pads with stale or wrong-type items)"},
 				},
 				"required": []string{"query"},
 			},
@@ -334,13 +778,11 @@ func RegisterSearchWebTool(m *capabilities.Manager) {
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			query, _ := args["query"].(string)
 			if query == "" {
-				// Fallback nếu model dùng tham số 'q' hoặc 'search' hoặc 'url'
 				if q, ok := args["q"].(string); ok && q != "" {
 					query = q
 				} else if s, ok := args["search"].(string); ok && s != "" {
 					query = s
 				} else if u, ok := args["url"].(string); ok && u != "" {
-					// Nếu truyền nhầm URL, điều hướng sang fetch_web_request
 					return m.Execute(ctx, "fetch_web_request", map[string]any{"url": u})
 				}
 			}
@@ -353,126 +795,635 @@ func RegisterSearchWebTool(m *capabilities.Manager) {
 			numResults := 5
 			if n, ok := args["num_results"].(float64); ok && n > 0 {
 				numResults = int(n)
+			} else if n, ok := args["num_results"].(int); ok && n > 0 {
+				numResults = n
 			}
 			if numResults > 10 {
 				numResults = 10
 			}
 
-			results, err := executeWebSearch(ctx, query, numResults)
+			rawTimeRange := ""
+			if args["time_range"] != nil {
+				rawTimeRange = fmt.Sprint(args["time_range"])
+			}
+			rawDateField := ""
+			if args["date_field"] != nil {
+				rawDateField = fmt.Sprint(args["date_field"])
+			}
+			rawTZ := ""
+			if args["timezone"] != nil {
+				rawTZ = strings.TrimSpace(fmt.Sprint(args["timezone"]))
+			}
+			rawType := ""
+			if args["result_type"] != nil {
+				rawType = fmt.Sprint(args["result_type"])
+			}
+
+			opts := SearchWebOptions{
+				TimeRange:         normalizeSearchTimeRange(rawTimeRange),
+				DateField:         normalizeSearchDateField(rawDateField),
+				Timezone:          rawTZ,
+				ExpectedType:      normalizeExpectedResultType(rawType),
+				AllowNewsFallback: false,
+			}
+			if allow, ok := args["allow_news_fallback"].(bool); ok {
+				opts.AllowNewsFallback = allow
+			}
+			if opts.ExpectedType == "news_article" {
+				opts.AllowNewsFallback = true
+			}
+
+			report, err := executeStructuredWebSearch(ctx, query, numResults, opts)
 			if err != nil {
 				return "", fmt.Errorf("web search error: %w", err)
 			}
 
-			if len(results) == 0 {
-				return fmt.Sprintf("No relevant search results found for: %q. Try refining the query.", query), nil
-			}
-
-			var sb strings.Builder
-			sb.WriteString(fmt.Sprintf("### Search Results for: %q\n\n", query))
-			for i, r := range results {
-				sb.WriteString(fmt.Sprintf("%d. **[%s](%s)**\n", i+1, r.Title, r.URL))
-				if r.Snippet != "" {
-					sb.WriteString(fmt.Sprintf("   > %s\n\n", r.Snippet))
-				} else {
-					sb.WriteString("\n")
-				}
-			}
-
-			return sb.String(), nil
+			return formatSearchWebReport(report), nil
 		},
 	})
 }
 
-// [SearchResultItem] Cấu trúc dữ liệu (struct) biểu diễn search result item (internal/capabilities/tools/web/web_tools.go).
-type SearchResultItem struct {
-	Title   string
-	URL     string
-	Snippet string
+// SearchWebOptions configures structured web search filtering and provenance controls.
+type SearchWebOptions struct {
+	TimeRange         string
+	DateField         string
+	Timezone          string
+	ExpectedType      string
+	AllowNewsFallback bool
 }
 
-// [executeWebSearch] Tác dụng: Thực thi tác vụ web search | Gọi tới: url.QueryEscape, http.NewRequestWithContext, Set, client.Do, io.ReadAll, Close, reSnippet.FindAllStringSubmatch, reResultLink.FindAllStringSubmatch, html.UnescapeString, extractDuckDuckGoTargetURL, url.Parse, searchGoogleNewsRSS.
+// SearchResultItem holds a single structured, provenance-attributed search result.
+type SearchResultItem struct {
+	Title                string `json:"title"`
+	URL                  string `json:"url"`
+	CanonicalURL         string `json:"canonical_url"`
+	URLResolved          bool   `json:"url_resolved"`
+	SourceBackend        string `json:"source_backend"`
+	ResultType           string `json:"result_type"`
+	PublishedAt          string `json:"published_at,omitempty"`
+	CreatedAt            string `json:"created_at,omitempty"`
+	UpdatedAt            string `json:"updated_at,omitempty"`
+	VerifiedTimestampRef string `json:"verified_timestamp_field,omitempty"`
+	FreshnessStatus      string `json:"freshness_status"`
+	Snippet              string `json:"snippet,omitempty"`
+}
+
+// SearchWebReport is the structured, machine-verifiable envelope returned by search_web.
+// It strictly separates retrieved_count from verified_matched_count and unverified_count so
+// timestamp_unknown items are NEVER counted as time-verified matches.
+type SearchWebReport struct {
+	Query                       string             `json:"query"`
+	TimeRange                   string             `json:"time_range"`
+	DateField                   string             `json:"date_field"`
+	Timezone                    string             `json:"timezone"`
+	CutoffISO                   string             `json:"cutoff_iso,omitempty"`
+	RequestedCount              int                `json:"requested_count"`
+	RetrievedCount              int                `json:"retrieved_count"`
+	VerifiedMatchedCount        int                `json:"verified_matched_count"`
+	UnverifiedCount             int                `json:"unverified_count"`
+	ActualMatchedCount          int                `json:"actual_matched_count"`
+	DeduplicatedCount           int                `json:"deduplicated_count"`
+	ExcludedStaleCount          int                `json:"excluded_stale_count"`
+	ExcludedWrongTypeCount      int                `json:"excluded_wrong_type_count"`
+	PartialResult               bool               `json:"partial_result"`
+	FallbackUsed                bool               `json:"fallback_used"`
+	FallbackStatus              string             `json:"fallback_status"`
+	FreshnessVerificationStatus string             `json:"freshness_verification_status"`
+	BackendsQueried             []string           `json:"backends_queried"`
+	BackendErrors               []string           `json:"backend_errors,omitempty"`
+	LimitationNote              string             `json:"limitation_note,omitempty"`
+	Results                     []SearchResultItem `json:"results"`
+}
+
+func normalizeSearchTimeRange(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "today", "day", "d":
+		return "today"
+	case "24h", "last_24h", "24hours":
+		return "24h"
+	case "week", "7d", "w":
+		return "week"
+	case "month", "30d", "m":
+		return "month"
+	case "year", "365d", "y":
+		return "year"
+	default:
+		return "any"
+	}
+}
+
+func normalizeSearchDateField(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "published", "published_at":
+		return "published"
+	case "created", "created_at":
+		return "created"
+	case "updated", "updated_at":
+		return "updated"
+	default:
+		return "any"
+	}
+}
+
+func normalizeExpectedResultType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "webpage", "repository", "documentation", "news_article":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return "any"
+	}
+}
+
+func resolveSearchTimezoneAndCutoff(timeRange, tzName string, now time.Time) (*time.Location, string, time.Time, string, error) {
+	loc := time.Local
+	if tzName != "" {
+		loaded, err := time.LoadLocation(tzName)
+		if err != nil || loaded == nil {
+			return nil, "", time.Time{}, "", fmt.Errorf("invalid timezone %q: %w", tzName, err)
+		}
+		loc = loaded
+	}
+	localNow := now.In(loc)
+	resolvedTZ := localNow.Location().String()
+	if resolvedTZ == "" || resolvedTZ == "Local" {
+		resolvedTZ = localNow.Format("-07:00")
+	}
+	var cutoff time.Time
+	switch timeRange {
+	case "today":
+		// Calendar day start (00:00:00 in resolved timezone).
+		cutoff = time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	case "24h":
+		// Rolling last 24 hours from current instant.
+		cutoff = localNow.Add(-24 * time.Hour)
+	case "week":
+		cutoff = localNow.AddDate(0, 0, -7)
+	case "month":
+		cutoff = localNow.AddDate(0, -1, 0)
+	case "year":
+		cutoff = localNow.AddDate(-1, 0, 0)
+	}
+	cutoffISO := ""
+	if !cutoff.IsZero() {
+		cutoffISO = cutoff.Format(time.RFC3339)
+	}
+	return loc, resolvedTZ, cutoff, cutoffISO, nil
+}
+
+func duckDuckGoDateFilterParam(timeRange string) string {
+	switch timeRange {
+	case "today", "24h":
+		return "d"
+	case "week":
+		return "w"
+	case "month":
+		return "m"
+	case "year":
+		return "y"
+	default:
+		return ""
+	}
+}
+
+// selectTimestampForDateField returns the exact timestamp string and field name matching
+// the caller's requested date_field semantic without conflating published_at with created_at/updated_at.
+func selectTimestampForDateField(item SearchResultItem, dateField string) (tsStr string, fieldName string) {
+	switch dateField {
+	case "created":
+		return strings.TrimSpace(item.CreatedAt), "created_at"
+	case "updated":
+		return strings.TrimSpace(item.UpdatedAt), "updated_at"
+	case "published":
+		return strings.TrimSpace(item.PublishedAt), "published_at"
+	default:
+		if s := strings.TrimSpace(item.CreatedAt); s != "" {
+			return s, "created_at"
+		}
+		if s := strings.TrimSpace(item.UpdatedAt); s != "" {
+			return s, "updated_at"
+		}
+		if s := strings.TrimSpace(item.PublishedAt); s != "" {
+			return s, "published_at"
+		}
+		return "", ""
+	}
+}
+
+// canonicalizeSearchURL strips tracking parameters and fragments to produce a stable dedup key.
+func canonicalizeSearchURL(raw string) (canonical string, resolved bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw, false
+	}
+	u.Host = strings.ToLower(u.Host)
+	u.Fragment = ""
+	if u.Host == "news.google.com" && strings.Contains(u.Path, "/rss/articles/") {
+		return u.String(), false
+	}
+	q := u.Query()
+	for key := range q {
+		lk := strings.ToLower(key)
+		if strings.HasPrefix(lk, "utm_") || lk == "fbclid" || lk == "gclid" || lk == "ref" || lk == "ref_src" {
+			q.Del(key)
+		}
+	}
+	u.RawQuery = q.Encode()
+	if len(u.Path) > 1 {
+		u.Path = strings.TrimRight(u.Path, "/")
+	}
+	return u.String(), true
+}
+
+// classifySearchResultType classifies a search hit using generic URL structure and source provenance.
+func classifySearchResultType(rawURL, sourceBackend, title string) string {
+	if sourceBackend == "google_news_rss" {
+		return "news_article"
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "webpage"
+	}
+	host := strings.ToLower(u.Hostname())
+	segs := make([]string, 0, 4)
+	for _, s := range strings.Split(strings.Trim(u.Path, "/"), "/") {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	if strings.HasPrefix(host, "docs.") || (len(segs) > 0 && (strings.EqualFold(segs[0], "docs") || strings.EqualFold(segs[0], "documentation") || strings.EqualFold(segs[0], "wiki"))) {
+		return "documentation"
+	}
+	if host == "github.com" || host == "gitlab.com" || host == "codeberg.org" || host == "bitbucket.org" {
+		if len(segs) == 0 {
+			return "listing_or_topic"
+		}
+		firstLower := strings.ToLower(segs[0])
+		switch firstLower {
+		case "trending", "topics", "explore", "collections", "search", "marketplace", "sponsors", "features", "orgs":
+			return "listing_or_topic"
+		}
+		if len(segs) >= 3 {
+			thirdLower := strings.ToLower(segs[2])
+			if thirdLower == "issues" || thirdLower == "pull" || thirdLower == "pulls" || thirdLower == "merge_requests" || thirdLower == "discussions" {
+				return "issue_or_pr"
+			}
+		}
+		if len(segs) == 2 {
+			return "repository"
+		}
+	}
+	if strings.Contains(strings.ToLower(title), "trending") && len(segs) <= 1 {
+		return "listing_or_topic"
+	}
+	return "webpage"
+}
+
+func parseRSSPubDate(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC1123Z,
+		time.RFC1123,
+		time.RFC822Z,
+		time.RFC822,
+		time.RFC3339,
+		"Mon, 2 Jan 2006 15:04:05 MST",
+		"Mon, 2 Jan 2006 15:04:05 -0700",
+	}
+	for _, layout := range layouts {
+		if ts, err := time.Parse(layout, raw); err == nil {
+			return ts, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// executeWebSearch preserves the legacy slice signature for internal callers by delegating
+// to executeStructuredWebSearch with safe default options.
 func executeWebSearch(ctx context.Context, query string, maxResults int) ([]SearchResultItem, error) {
+	report, err := executeStructuredWebSearch(ctx, query, maxResults, SearchWebOptions{TimeRange: "any", DateField: "any", ExpectedType: "any"})
+	if err != nil {
+		return nil, err
+	}
+	return report.Results, nil
+}
+
+// executeStructuredWebSearch runs primary search (DuckDuckGo HTML with optional df recency param),
+// deduplicates canonical URLs, classifies result types and timestamp provenance, fails closed on
+// invalid timezone or backend HTTP errors, and NEVER counts timestamp_unknown results as
+// time-verified matches or silently pads with stale Google News RSS articles.
+func executeStructuredWebSearch(ctx context.Context, query string, maxResults int, opts SearchWebOptions) (SearchWebReport, error) {
+	if opts.TimeRange == "" {
+		opts.TimeRange = "any"
+	}
+	if opts.DateField == "" {
+		opts.DateField = "any"
+	}
+	now := searchWebClock()
+	loc, tzLabel, cutoff, cutoffISO, tzErr := resolveSearchTimezoneAndCutoff(opts.TimeRange, opts.Timezone, now)
+	if tzErr != nil {
+		return SearchWebReport{}, tzErr
+	}
+
+	report := SearchWebReport{
+		Query:           query,
+		TimeRange:       opts.TimeRange,
+		DateField:       opts.DateField,
+		Timezone:        tzLabel,
+		CutoffISO:       cutoffISO,
+		RequestedCount:  maxResults,
+		FallbackStatus:  "none",
+		BackendsQueried: []string{"duckduckgo_html"},
+		Results:         make([]SearchResultItem, 0, maxResults),
+	}
+
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 	}
 
-	var items []SearchResultItem
-	seen := make(map[string]bool)
+	seenCanonical := make(map[string]bool)
+	primarySucceeded := false
 
 	searchURL := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(query)
-	if req, err := http.NewRequestWithContext(ctx, "GET", searchURL, nil); err == nil {
+	if df := duckDuckGoDateFilterParam(opts.TimeRange); df != "" {
+		searchURL += "&df=" + df
+	}
+	req, reqErr := http.NewRequestWithContext(ctx, "GET", searchURL, nil)
+	if reqErr != nil {
+		report.BackendErrors = append(report.BackendErrors, fmt.Sprintf("duckduckgo_html: build request failed: %v", reqErr))
+	} else {
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 		req.Header.Set("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7")
 
-		if resp, err := client.Do(req); err == nil {
-			bodyBytes, _ := io.ReadAll(resp.Body)
+		resp, doErr := client.Do(req)
+		if doErr != nil {
+			report.BackendErrors = append(report.BackendErrors, fmt.Sprintf("duckduckgo_html: transport error: %v", doErr))
+		} else {
+			bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 			resp.Body.Close()
-			htmlContent := string(bodyBytes)
+			if readErr != nil {
+				report.BackendErrors = append(report.BackendErrors, fmt.Sprintf("duckduckgo_html: read error: %v", readErr))
+			} else if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				report.BackendErrors = append(report.BackendErrors, fmt.Sprintf("duckduckgo_html: HTTP %d", resp.StatusCode))
+			} else {
+				primarySucceeded = true
+				htmlContent := string(bodyBytes)
 
-			snippetMatches := reSnippet.FindAllStringSubmatch(htmlContent, maxResults*2)
-			linkMatches := reResultLink.FindAllStringSubmatch(htmlContent, maxResults*2)
+				snippetMatches := reSnippet.FindAllStringSubmatch(htmlContent, maxResults*3)
+				linkMatches := reResultLink.FindAllStringSubmatch(htmlContent, maxResults*3)
 
-			for idx, m := range snippetMatches {
-				if len(m) < 2 {
-					continue
-				}
-				rawSnippet := m[1]
-				cleanSnippet := strings.TrimSpace(reHTMLTags.ReplaceAllString(rawSnippet, ""))
-				cleanSnippet = html.UnescapeString(cleanSnippet)
-
-				fullMatch := m[0]
-				targetURL := extractDuckDuckGoTargetURL(fullMatch)
-				title := ""
-				if idx < len(linkMatches) && len(linkMatches[idx]) >= 2 {
-					if targetURL == "" {
-						targetURL = extractDuckDuckGoTargetURL(linkMatches[idx][0])
+				for idx, m := range snippetMatches {
+					if len(m) < 2 {
+						continue
 					}
-					title = strings.TrimSpace(html.UnescapeString(reHTMLTags.ReplaceAllString(linkMatches[idx][1], "")))
-				}
+					rawSnippet := m[1]
+					cleanSnippet := strings.TrimSpace(reHTMLTags.ReplaceAllString(rawSnippet, ""))
+					cleanSnippet = html.UnescapeString(cleanSnippet)
 
-				if targetURL == "" || strings.Contains(targetURL, "duckduckgo.com/y.js") || strings.Contains(targetURL, "bing.com/aclick") || seen[targetURL] {
-					continue
-				}
-				seen[targetURL] = true
+					fullMatch := m[0]
+					targetURL := extractDuckDuckGoTargetURL(fullMatch)
+					title := ""
+					if idx < len(linkMatches) && len(linkMatches[idx]) >= 2 {
+						if targetURL == "" {
+							targetURL = extractDuckDuckGoTargetURL(linkMatches[idx][0])
+						}
+						title = strings.TrimSpace(html.UnescapeString(reHTMLTags.ReplaceAllString(linkMatches[idx][1], "")))
+					}
 
-				if title == "" {
-					title = targetURL
-					if parsed, err := url.Parse(targetURL); err == nil {
-						title = strings.TrimPrefix(parsed.Path, "/")
-						if title == "" {
-							title = parsed.Host
-						} else {
-							title = parsed.Host + " - " + title
+					if targetURL == "" || strings.Contains(targetURL, "duckduckgo.com/y.js") || strings.Contains(targetURL, "bing.com/aclick") {
+						continue
+					}
+					canonURL, urlResolved := canonicalizeSearchURL(targetURL)
+					if canonURL == "" {
+						continue
+					}
+					if seenCanonical[canonURL] {
+						report.DeduplicatedCount++
+						continue
+					}
+
+					if title == "" {
+						title = targetURL
+						if parsed, err := url.Parse(targetURL); err == nil {
+							title = strings.TrimPrefix(parsed.Path, "/")
+							if title == "" {
+								title = parsed.Host
+							} else {
+								title = parsed.Host + " - " + title
+							}
 						}
 					}
-				}
 
-				items = append(items, SearchResultItem{
-					Title:   title,
-					URL:     targetURL,
-					Snippet: cleanSnippet,
-				})
-				if len(items) >= maxResults {
-					break
+					resType := classifySearchResultType(canonURL, "duckduckgo_html", title)
+					if opts.ExpectedType != "" && opts.ExpectedType != "any" && resType != opts.ExpectedType {
+						report.ExcludedWrongTypeCount++
+						continue
+					}
+
+					seenCanonical[canonURL] = true
+					report.Results = append(report.Results, SearchResultItem{
+						Title:           title,
+						URL:             targetURL,
+						CanonicalURL:    canonURL,
+						URLResolved:     urlResolved,
+						SourceBackend:   "duckduckgo_html",
+						ResultType:      resType,
+						PublishedAt:     "",
+						CreatedAt:       "",
+						UpdatedAt:       "",
+						FreshnessStatus: "timestamp_unknown",
+						Snippet:         cleanSnippet,
+					})
+					if len(report.Results) >= maxResults {
+						break
+					}
 				}
 			}
 		}
 	}
 
-	if len(items) < maxResults {
-		for _, rssItem := range searchGoogleNewsRSS(ctx, client, query, maxResults-len(items)) {
-			if !seen[rssItem.URL] {
-				seen[rssItem.URL] = true
-				items = append(items, rssItem)
-				if len(items) >= maxResults {
+	// Fallback policy: NEVER silently backfill with Google News RSS for non-news queries or
+	// unverified/stale historical articles. Only query Google News RSS when explicitly opted in
+	// (allow_news_fallback=true or result_type=news_article), and enforce strict time-range + date_field filtering.
+	fallbackSucceeded := false
+	if len(report.Results) < maxResults {
+		if !opts.AllowNewsFallback {
+			report.FallbackStatus = "skipped_news_rss_not_requested"
+		} else {
+			report.BackendsQueried = append(report.BackendsQueried, "google_news_rss")
+			rssItems, rssErrs, rssOK := searchGoogleNewsRSSWithStatus(ctx, client, query, (maxResults-len(report.Results))*2)
+			fallbackSucceeded = rssOK
+			report.BackendErrors = append(report.BackendErrors, rssErrs...)
+			addedFromRSS := 0
+			for _, rssItem := range rssItems {
+				if opts.ExpectedType != "" && opts.ExpectedType != "any" && opts.ExpectedType != "news_article" {
+					report.ExcludedWrongTypeCount++
+					continue
+				}
+				canonURL, urlResolved := canonicalizeSearchURL(rssItem.URL)
+				if canonURL == "" {
+					continue
+				}
+				if seenCanonical[canonURL] {
+					report.DeduplicatedCount++
+					continue
+				}
+				tsStr, tsField := selectTimestampForDateField(rssItem, opts.DateField)
+				if !cutoff.IsZero() {
+					if tsStr == "" {
+						// Missing requested date_field (e.g. caller asked for created_at but RSS only has published_at):
+						// NEVER count as time-verified; if published_at exists and is stale, exclude as stale!
+						if opts.DateField != "any" && rssItem.PublishedAt != "" {
+							if pTS, err := time.Parse(time.RFC3339, rssItem.PublishedAt); err == nil && pTS.In(loc).Before(cutoff) {
+								report.ExcludedStaleCount++
+								continue
+							}
+						}
+						if opts.DateField == "any" {
+							report.ExcludedStaleCount++
+							continue
+						}
+						rssItem.FreshnessStatus = "timestamp_unknown"
+					} else {
+						parsedTS, err := time.Parse(time.RFC3339, tsStr)
+						if err != nil || parsedTS.In(loc).Before(cutoff) {
+							report.ExcludedStaleCount++
+							continue
+						}
+						rssItem.FreshnessStatus = "within_time_range"
+						rssItem.VerifiedTimestampRef = tsField
+					}
+				} else if tsStr != "" {
+					rssItem.FreshnessStatus = "within_time_range"
+					rssItem.VerifiedTimestampRef = tsField
+				} else {
+					rssItem.FreshnessStatus = "timestamp_unknown"
+				}
+				rssItem.CanonicalURL = canonURL
+				rssItem.URLResolved = urlResolved
+				seenCanonical[canonURL] = true
+				report.Results = append(report.Results, rssItem)
+				addedFromRSS++
+				if len(report.Results) >= maxResults {
 					break
 				}
+			}
+			if addedFromRSS > 0 {
+				report.FallbackUsed = true
+				report.FallbackStatus = "google_news_rss_time_filtered"
+			} else if !rssOK {
+				report.FallbackStatus = "google_news_rss_backend_error"
+			} else {
+				report.FallbackStatus = "google_news_rss_no_fresh_matches"
 			}
 		}
 	}
 
-	return items, nil
+	// Never silently convert HTTP/network failures into "0 results found"!
+	if !primarySucceeded && !fallbackSucceeded && len(report.Results) == 0 && len(report.BackendErrors) > 0 {
+		return report, fmt.Errorf("all search backends failed (%s)", strings.Join(report.BackendErrors, "; "))
+	}
+
+	report.RetrievedCount = len(report.Results)
+	verifiedCount := 0
+	unverifiedCount := 0
+	requiresDateVerification := !cutoff.IsZero() || opts.DateField != "any"
+	for _, item := range report.Results {
+		if item.FreshnessStatus == "within_time_range" {
+			verifiedCount++
+		} else {
+			unverifiedCount++
+		}
+	}
+	if requiresDateVerification {
+		// NEVER count timestamp_unknown items toward verified_matched_count or actual_matched_count!
+		report.VerifiedMatchedCount = verifiedCount
+		report.UnverifiedCount = unverifiedCount
+		report.ActualMatchedCount = verifiedCount
+	} else {
+		report.VerifiedMatchedCount = verifiedCount
+		report.UnverifiedCount = unverifiedCount
+		report.ActualMatchedCount = report.RetrievedCount
+	}
+	report.PartialResult = report.ActualMatchedCount < report.RequestedCount || (requiresDateVerification && report.UnverifiedCount > 0)
+
+	switch {
+	case report.RetrievedCount == 0:
+		report.FreshnessVerificationStatus = "no_matching_fresh_results"
+	case verifiedCount == report.RetrievedCount:
+		report.FreshnessVerificationStatus = "verified_within_window"
+	case verifiedCount > 0:
+		report.FreshnessVerificationStatus = "partially_verified"
+	default:
+		report.FreshnessVerificationStatus = "unverified_source_timestamps"
+	}
+
+	var notes []string
+	if report.PartialResult {
+		notes = append(notes, fmt.Sprintf("verified_matched=%d/%d (retrieved=%d, unverified=%d, excluded_stale=%d, excluded_wrong_type=%d, deduplicated=%d)",
+			report.VerifiedMatchedCount, report.RequestedCount, report.RetrievedCount, report.UnverifiedCount,
+			report.ExcludedStaleCount, report.ExcludedWrongTypeCount, report.DeduplicatedCount))
+	}
+	if unverifiedCount > 0 {
+		notes = append(notes, "items with timestamp_unknown are NOT counted as verified_matched_count; do not infer or extrapolate exact created/updated/published dates—use an authorized structured source (such as fetch_web_request or an authorized MCP tool) when exact timestamps are required")
+	}
+	if len(report.BackendErrors) > 0 {
+		notes = append(notes, "partial backend errors: "+strings.Join(report.BackendErrors, "; "))
+	}
+	report.LimitationNote = strings.Join(notes, "; ")
+	return report, nil
+}
+
+func formatSearchWebReport(report SearchWebReport) string {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("### Search Results for: %q\n", report.Query))
+	sb.WriteString(fmt.Sprintf("verified_matched=%d/%d | retrieved=%d | unverified=%d | time_range=%s | date_field=%s | timezone=%s | freshness=%s | partial=%v | fallback=%s | excluded_stale=%d | excluded_wrong_type=%d | deduplicated=%d\n",
+		report.VerifiedMatchedCount, report.RequestedCount, report.RetrievedCount, report.UnverifiedCount,
+		report.TimeRange, report.DateField, report.Timezone,
+		report.FreshnessVerificationStatus, report.PartialResult, report.FallbackStatus,
+		report.ExcludedStaleCount, report.ExcludedWrongTypeCount, report.DeduplicatedCount))
+	if report.CutoffISO != "" {
+		sb.WriteString(fmt.Sprintf("cutoff=%s\n", report.CutoffISO))
+	}
+	if report.LimitationNote != "" {
+		sb.WriteString("note=" + report.LimitationNote + "\n")
+	}
+	sb.WriteString("\n")
+	if len(report.Results) == 0 {
+		sb.WriteString("No verified matching results found for the requested constraints.\n\n")
+	} else {
+		for i, r := range report.Results {
+			sb.WriteString(fmt.Sprintf("%d. **[%s](%s)**\n", i+1, r.Title, r.CanonicalURL))
+			sb.WriteString(fmt.Sprintf("   - source=%s | type=%s | url_resolved=%v | freshness=%s | published_at=%s | created_at=%s | updated_at=%s\n",
+				r.SourceBackend, r.ResultType, r.URLResolved, r.FreshnessStatus,
+				nonEmptyOrUnknown(r.PublishedAt), nonEmptyOrUnknown(r.CreatedAt), nonEmptyOrUnknown(r.UpdatedAt)))
+			if r.Snippet != "" {
+				sb.WriteString(fmt.Sprintf("   > %s\n\n", r.Snippet))
+			} else {
+				sb.WriteString("\n")
+			}
+		}
+	}
+	if metaJSON, err := json.Marshal(report); err == nil {
+		sb.WriteString("<search_web_metadata_json>\n")
+		sb.Write(metaJSON)
+		sb.WriteString("\n</search_web_metadata_json>")
+	}
+	return sb.String()
+}
+
+func nonEmptyOrUnknown(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "unknown"
+	}
+	return v
 }
 
 // [extractDuckDuckGoTargetURL] Tác dụng: Trích xuất thông tin duck duck go target url | Gọi tới: reUddgURL.FindStringSubmatch, url.QueryUnescape, reHrefURL.FindStringSubmatch, html.UnescapeString.
@@ -490,30 +1441,45 @@ func extractDuckDuckGoTargetURL(tag string) string {
 
 // [searchGoogleNewsRSS] Tác dụng: Tìm kiếm và truy vấn google news rss | Gọi tới: url.QueryEscape, http.NewRequestWithContext, Set, client.Do, io.ReadAll, Close, reRSSItem.FindAllStringSubmatch, reRSSTitle.FindStringSubmatch, reRSSLink.FindStringSubmatch, reRSSPubDate.FindStringSubmatch, reRSSSource.FindStringSubmatch, reRSSDesc.FindStringSubmatch.
 func searchGoogleNewsRSS(ctx context.Context, client *http.Client, query string, maxResults int) []SearchResultItem {
+	items, _, _ := searchGoogleNewsRSSWithStatus(ctx, client, query, maxResults)
+	return items
+}
+
+func searchGoogleNewsRSSWithStatus(ctx context.Context, client *http.Client, query string, maxResults int) ([]SearchResultItem, []string, bool) {
 	if maxResults <= 0 {
-		return nil
+		return nil, nil, true
 	}
 	endpoints := []string{
 		"https://news.google.com/rss/search?q=" + url.QueryEscape(query) + "&hl=vi&gl=VN&ceid=VN:vi",
 		"https://news.google.com/rss/search?q=" + url.QueryEscape(query) + "&hl=en-US&gl=US&ceid=US:en",
 	}
 	var out []SearchResultItem
+	var errs []string
+	anySucceeded := false
 	seen := make(map[string]bool)
 	for _, ep := range endpoints {
 		req, err := http.NewRequestWithContext(ctx, "GET", ep, nil)
 		if err != nil {
+			errs = append(errs, fmt.Sprintf("google_news_rss: build request failed: %v", err))
 			continue
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 		resp, err := client.Do(req)
 		if err != nil {
+			errs = append(errs, fmt.Sprintf("google_news_rss: transport error: %v", err))
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
+		if readErr != nil {
+			errs = append(errs, fmt.Sprintf("google_news_rss: read error: %v", readErr))
 			continue
 		}
+		if resp.StatusCode != http.StatusOK {
+			errs = append(errs, fmt.Sprintf("google_news_rss: HTTP %d", resp.StatusCode))
+			continue
+		}
+		anySucceeded = true
 		matches := reRSSItem.FindAllStringSubmatch(string(body), maxResults*2)
 		for _, m := range matches {
 			if len(m) < 2 {
@@ -545,6 +1511,10 @@ func searchGoogleNewsRSS(ctx context.Context, client *http.Client, query string,
 				continue
 			}
 			seen[title] = true
+			publishedISO := ""
+			if parsedTS, ok := parseRSSPubDate(pubDate); ok {
+				publishedISO = parsedTS.UTC().Format(time.RFC3339)
+			}
 			var snippetParts []string
 			if sourceName != "" {
 				if sourceURL != "" {
@@ -554,22 +1524,31 @@ func searchGoogleNewsRSS(ctx context.Context, client *http.Client, query string,
 				}
 			}
 			if pubDate != "" {
-				snippetParts = append(snippetParts, fmt.Sprintf("Thời gian: %s", pubDate))
+				snippetParts = append(snippetParts, fmt.Sprintf("Published: %s", pubDate))
 			}
 			if desc != "" && desc != title {
 				snippetParts = append(snippetParts, desc)
 			}
+			canonURL, urlResolved := canonicalizeSearchURL(targetURL)
 			out = append(out, SearchResultItem{
-				Title:   title,
-				URL:     targetURL,
-				Snippet: strings.Join(snippetParts, " | "),
+				Title:           title,
+				URL:             targetURL,
+				CanonicalURL:    canonURL,
+				URLResolved:     urlResolved,
+				SourceBackend:   "google_news_rss",
+				ResultType:      "news_article",
+				PublishedAt:     publishedISO,
+				CreatedAt:       "",
+				UpdatedAt:       "",
+				FreshnessStatus: "timestamp_unknown",
+				Snippet:         strings.Join(snippetParts, " | "),
 			})
 			if len(out) >= maxResults {
-				return out
+				return out, errs, anySucceeded
 			}
 		}
 	}
-	return out
+	return out, errs, anySucceeded
 }
 
 // --- generate_image.go ---
