@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	turnEnvelopeStartMark = "[TURN DYNAMIC CONTEXT]"
-	turnEnvelopeEndMark   = "[/TURN DYNAMIC CONTEXT]"
+	turnEnvelopeStartMark        = "[TURN DYNAMIC CONTEXT]"
+	turnEnvelopeEndMark          = "[/TURN DYNAMIC CONTEXT]"
+	ephemeralTurnEnvelopeMsgKey  = "_ephemeral_turn_envelope"
 )
 
 // PromptProjection holds the cache-friendly split between the invariant system
@@ -252,56 +253,68 @@ func WrapUserTurnWithEnvelope(userContent any, envelope string) any {
 	}
 }
 
-// StripTurnEnvelopeFromContent removes ephemeral [TURN DYNAMIC CONTEXT]...[/TURN DYNAMIC CONTEXT]
-// blocks before persisting session history so prior turns stay lean and cache-stable.
-func StripTurnEnvelopeFromContent(content any) any {
-	stripStr := func(s string) string {
-		for {
-			start := strings.Index(s, turnEnvelopeStartMark)
-			if start < 0 {
-				return strings.TrimLeft(s, "\r\n")
-			}
-			end := strings.Index(s[start:], turnEnvelopeEndMark)
-			if end < 0 {
-				return strings.TrimSpace(s[:start])
-			}
-			after := start + end + len(turnEnvelopeEndMark)
-			s = strings.TrimRight(s[:start], "\r\n") + "\n" + strings.TrimLeft(s[after:], "\r\n")
+// ProjectMessagesForAPIRequest returns a shallow request-only copy of messages where any
+// active user message carrying an ephemeral turn envelope (`_ephemeral_turn_envelope`) gets
+// the envelope prepended ONLY inside the outgoing API request copy.
+// The stored user message in history.messages, SQLite persistence, compaction, and checkpoints
+// remains 100% immutable and byte-for-byte identical to the user's raw input (P0 closure).
+func ProjectMessagesForAPIRequest(messages []map[string]any) []map[string]any {
+	if len(messages) == 0 {
+		return messages
+	}
+	hasEphemeral := false
+	for _, m := range messages {
+		if m == nil {
+			continue
+		}
+		if env, _ := m[ephemeralTurnEnvelopeMsgKey].(string); strings.TrimSpace(env) != "" {
+			hasEphemeral = true
+			break
 		}
 	}
-	switch v := content.(type) {
-	case string:
-		if !strings.Contains(v, turnEnvelopeStartMark) {
-			return v
-		}
-		return strings.TrimSpace(stripStr(v))
-	case []map[string]any:
-		var out []map[string]any
-		changed := false
-		for _, block := range v {
-			if t, _ := block["type"].(string); t == "text" {
-				if txt, _ := block["text"].(string); strings.Contains(txt, turnEnvelopeStartMark) {
-					changed = true
-					cleaned := strings.TrimSpace(stripStr(txt))
-					if cleaned == "" {
-						continue
-					}
-					cp := make(map[string]any, len(block))
-					for bk, bv := range block {
-						cp[bk] = bv
-					}
-					cp["text"] = cleaned
-					out = append(out, cp)
-					continue
-				}
-			}
-			out = append(out, block)
-		}
-		if !changed {
-			return v
-		}
-		return out
-	default:
-		return content
+	if !hasEphemeral {
+		return messages
 	}
+	out := make([]map[string]any, len(messages))
+	for i, m := range messages {
+		if m == nil {
+			continue
+		}
+		env, hasEnv := m[ephemeralTurnEnvelopeMsgKey].(string)
+		if !hasEnv {
+			out[i] = m
+			continue
+		}
+		cloned := make(map[string]any, len(m))
+		for k, v := range m {
+			if k == ephemeralTurnEnvelopeMsgKey {
+				continue
+			}
+			cloned[k] = v
+		}
+		if strings.TrimSpace(env) != "" {
+			cloned["content"] = WrapUserTurnWithEnvelope(m["content"], env)
+		}
+		out[i] = cloned
+	}
+	return out
+}
+
+// StripEphemeralMessageMetadata returns a shallow copy of m omitting internal transient
+// keys (such as `_ephemeral_turn_envelope`) without ever mutating or string-stripping m["content"].
+func StripEphemeralMessageMetadata(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	if _, hasEnv := m[ephemeralTurnEnvelopeMsgKey]; !hasEnv {
+		return m
+	}
+	cloned := make(map[string]any, len(m))
+	for k, v := range m {
+		if k == ephemeralTurnEnvelopeMsgKey {
+			continue
+		}
+		cloned[k] = v
+	}
+	return cloned
 }

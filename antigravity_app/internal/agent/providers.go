@@ -1507,6 +1507,9 @@ func (h *AgentRuntime) callModelWithConfigRaw(ctx context.Context, sessionID str
 	if err := validateERTBTransport(cfg); err != nil {
 		return nil, err
 	}
+	// Project ephemeral per-turn dynamic envelopes ONLY onto the outgoing API request copy;
+	// original user messages in history, checkpoints, and SQLite remain 100% immutable (M2 P0 closure).
+	messages = ProjectMessagesForAPIRequest(messages)
 	if h.contextEngine != nil {
 		cfg.WorkspaceRoot = h.contextEngine.GetWorkspaceRoot()
 	}

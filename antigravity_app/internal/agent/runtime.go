@@ -1713,7 +1713,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		AssistantPersonality:  runConfig.AssistantPersonality,
 	})
 	systemPrompt := promptProjection.SystemMessageContent()
-	userContentForTurn := WrapUserTurnWithEnvelope(userContent, promptProjection.DynamicTurnEnvelope)
+	activeUserMsg := map[string]any{
+		"role":    "user",
+		"content": userContent,
+	}
+	if strings.TrimSpace(promptProjection.DynamicTurnEnvelope) != "" {
+		// Stored strictly as transient metadata; userContent itself is NEVER mutated or stripped (P0 closure).
+		activeUserMsg[ephemeralTurnEnvelopeMsgKey] = promptProjection.DynamicTurnEnvelope
+	}
 
 	var initMsgs []map[string]any
 	if len(existing) > 0 {
@@ -1807,14 +1814,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				}
 			}
 		}
-		initMsgs = append(initMsgs, map[string]any{
-			"role":    "user",
-			"content": userContentForTurn,
-		})
+		initMsgs = append(initMsgs, activeUserMsg)
 	} else {
 		initMsgs = []map[string]any{
 			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": userContentForTurn},
+			activeUserMsg,
 		}
 	}
 	history = &ContextHistory{messages: initMsgs}
@@ -4344,19 +4348,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		if cStr, _ := m["content"].(string); strings.HasPrefix(strings.TrimSpace(cStr), "Action protocol (continuation ") || strings.HasPrefix(strings.TrimSpace(cStr), "[System: Your previous message was a confused") {
 			continue
 		}
-		// Strip ephemeral [TURN DYNAMIC CONTEXT] envelope before saving history so prior
-		// turns stay concise and cache-stable on subsequent turns (M2).
-		if role, _ := m["role"].(string); role == "user" {
-			cleanedContent := StripTurnEnvelopeFromContent(m["content"])
-			cloned := make(map[string]any, len(m))
-			for k, v := range m {
-				cloned[k] = v
-			}
-			cloned["content"] = cleanedContent
-			persistedMsgs = append(persistedMsgs, cloned)
-			continue
-		}
-		persistedMsgs = append(persistedMsgs, m)
+		// Omit transient metadata key only; user message content is NEVER mutated or string-stripped (M2 P0 closure).
+		persistedMsgs = append(persistedMsgs, StripEphemeralMessageMetadata(m))
 	}
 	h.sessions.saveHistory(sessionID, persistedMsgs)
 	turnReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)

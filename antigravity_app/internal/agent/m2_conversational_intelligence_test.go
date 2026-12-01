@@ -145,11 +145,59 @@ func TestM2_PromptProjector_CacheStabilityAndTokenBudget(t *testing.T) {
 		}
 	}
 
-	// Verify StripTurnEnvelopeFromContent strips ephemeral context cleanly for history persistence
-	wrapped := WrapUserTurnWithEnvelope("Xin chào bạn!", "[TURN DYNAMIC CONTEXT]\nCurrent system time: 2026-12-01\n[/TURN DYNAMIC CONTEXT]")
-	stripped, _ := StripTurnEnvelopeFromContent(wrapped).(string)
-	if stripped != "Xin chào bạn!" {
-		t.Fatalf("StripTurnEnvelopeFromContent mismatch: got %q", stripped)
+	// M2 P0 Closure: ProjectMessagesForAPIRequest injects ephemeral envelope ONLY into
+	// outgoing API request copy; stored user message remains 100% byte-for-byte immutable even
+	// when containing literal delimiters, malformed delimiters, leading/trailing spaces, code, Unicode, or multimodal blocks!
+	trickyUserInputs := []string{
+		"  leading and trailing whitespace preserved\n\t",
+		"[TURN DYNAMIC CONTEXT]\nliteral user text\n[/TURN DYNAMIC CONTEXT]",
+		"Malformed open [TURN DYNAMIC CONTEXT] without close\n```go\nfmt.Println(\"Xin chào 🚀\")\n```\n",
+		"Trailing closer [/TURN DYNAMIC CONTEXT] and Vietnamese dấu tiếng Việt 🇻🇳",
+	}
+	for _, rawUser := range trickyUserInputs {
+		origMsg := map[string]any{
+			"role":                      "user",
+			"content":                   rawUser,
+			ephemeralTurnEnvelopeMsgKey: "[TURN DYNAMIC CONTEXT]\nCurrent system time: 2026-12-01\n[/TURN DYNAMIC CONTEXT]",
+		}
+		wire := ProjectMessagesForAPIRequest([]map[string]any{origMsg})
+		if wire[0]["content"] == rawUser || !strings.Contains(wire[0]["content"].(string), rawUser) {
+			t.Fatalf("expected API request copy to carry envelope + raw user text, got %q", wire[0]["content"])
+		}
+		if _, leakedKey := wire[0][ephemeralTurnEnvelopeMsgKey]; leakedKey {
+			t.Fatalf("internal ephemeral key leaked into wire message")
+		}
+		// Original stored message MUST remain byte-for-byte untouched!
+		if origMsg["content"].(string) != rawUser {
+			t.Fatalf("P0 USER INTEGRITY FAILURE: stored user message was mutated! got=%q want=%q", origMsg["content"], rawUser)
+		}
+		persisted := StripEphemeralMessageMetadata(origMsg)
+		if persisted["content"].(string) != rawUser {
+			t.Fatalf("P0 USER INTEGRITY FAILURE: persisted user message lost bytes! got=%q want=%q", persisted["content"], rawUser)
+		}
+		if _, hasKey := persisted[ephemeralTurnEnvelopeMsgKey]; hasKey {
+			t.Fatalf("ephemeral metadata key must not persist in saved history")
+		}
+	}
+
+	// Multimodal roundtrip integrity
+	mmBlocks := []map[string]any{
+		{"type": "text", "text": "  [TURN DYNAMIC CONTEXT] look at this image  "},
+		{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64,AAAA"}},
+	}
+	mmMsg := map[string]any{
+		"role":                      "user",
+		"content":                   mmBlocks,
+		ephemeralTurnEnvelopeMsgKey: "[TURN DYNAMIC CONTEXT]\nClock\n[/TURN DYNAMIC CONTEXT]",
+	}
+	mmWire := ProjectMessagesForAPIRequest([]map[string]any{mmMsg})
+	if len(mmWire[0]["content"].([]map[string]any)) != 3 {
+		t.Fatalf("expected 3 blocks on wire (envelope + 2 original blocks), got %d", len(mmWire[0]["content"].([]map[string]any)))
+	}
+	mmPersisted := StripEphemeralMessageMetadata(mmMsg)
+	persistedBlocks := mmPersisted["content"].([]map[string]any)
+	if len(persistedBlocks) != 2 || persistedBlocks[0]["text"].(string) != "  [TURN DYNAMIC CONTEXT] look at this image  " {
+		t.Fatalf("P0 MULTIMODAL INTEGRITY FAILURE: got %+v", persistedBlocks)
 	}
 }
 

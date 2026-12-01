@@ -133,9 +133,10 @@ func EnsureContainedDirectory(rootDir string, relSegments ...string) (string, er
 }
 
 // WriteContainedAtomicFile persists bounded payload bytes inside rootDir/<relSegments...>
-// using O_WRONLY|O_CREATE|O_EXCL with a fresh cryptographic nonce filename so existing files,
-// symlinks, junctions, and pre-planted hardlinks can NEVER be overwritten or followed.
-// Post-write validation re-verifies containment and hardlink count == 1 (TOCTOU defense).
+// using Go's kernel handle-relative os.OpenRoot (immune to parent directory symlink/junction
+// TOCTOU swaps between validation and open) + O_WRONLY|O_CREATE|O_EXCL with a fresh random
+// nonce filename + live open-handle verification (GetFinalPathNameByHandle + nlink==1) BEFORE
+// writing a single byte (D12 TOCTOU closure).
 func WriteContainedAtomicFile(rootDir string, relSegments []string, prefix, ext string, payload []byte, maxBytes int) (finalPath string, written int, shaHex string, err error) {
 	if len(payload) == 0 {
 		return "", 0, "", fmt.Errorf("empty payload")
@@ -143,10 +144,52 @@ func WriteContainedAtomicFile(rootDir string, relSegments []string, prefix, ext 
 	if maxBytes > 0 && len(payload) > maxBytes {
 		payload = payload[:maxBytes]
 	}
-	dir, err := EnsureContainedDirectory(rootDir, relSegments...)
-	if err != nil {
-		return "", 0, "", err
+	rootClean := strings.TrimSpace(rootDir)
+	if rootClean == "" {
+		return "", 0, "", fmt.Errorf("contained storage root is empty")
 	}
+	absRoot, err := filepath.Abs(rootClean)
+	if err != nil {
+		return "", 0, "", fmt.Errorf("invalid contained storage root: %w", err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	if err := ValidateLocalStoragePath(absRoot); err != nil {
+		return "", 0, "", fmt.Errorf("contained storage root rejected: %w", err)
+	}
+
+	// Pin an OS-level handle-relative directory root: every subsequent Mkdir/Lstat/OpenFile
+	// traverses strictly inside this pinned root handle and refuses symlinks/junctions in the kernel.
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return "", 0, "", fmt.Errorf("open contained root handle: %w", err)
+	}
+	defer root.Close()
+
+	cleanSegs := make([]string, 0, len(relSegments))
+	for _, rawSeg := range relSegments {
+		seg := strings.TrimSpace(rawSeg)
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsAny(seg, `/\:*?"<>|`) {
+			return "", 0, "", fmt.Errorf("invalid contained storage path segment %q", rawSeg)
+		}
+		cleanSegs = append(cleanSegs, seg)
+		relDir := filepath.Join(cleanSegs...)
+		info, statErr := root.Lstat(relDir)
+		if statErr == nil {
+			if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+				return "", 0, "", fmt.Errorf("contained directory segment %q is not a real directory", seg)
+			}
+			if rp, rpErr := storageReparsePoint(filepath.Join(absRoot, relDir)); rpErr != nil || rp {
+				return "", 0, "", fmt.Errorf("contained directory segment %q is a reparse point", seg)
+			}
+		} else if os.IsNotExist(statErr) {
+			if mkErr := root.Mkdir(relDir, 0700); mkErr != nil && !os.IsExist(mkErr) {
+				return "", 0, "", fmt.Errorf("create contained directory %q: %w", seg, mkErr)
+			}
+		} else {
+			return "", 0, "", fmt.Errorf("inspect contained directory %q: %w", seg, statErr)
+		}
+	}
+
 	sum := sha256.Sum256(payload)
 	shaHex = hex.EncodeToString(sum[:])
 
@@ -163,21 +206,24 @@ func WriteContainedAtomicFile(rootDir string, relSegments []string, prefix, ext 
 		ext = ".txt"
 	}
 	name := fmt.Sprintf("%s_%s_%s%s", safePrefix, shaHex[:12], nonceHex, ext)
-	fullPath := filepath.Join(dir, name)
-	if err := ValidateLocalStoragePath(fullPath); err != nil {
-		return "", 0, "", fmt.Errorf("atomic artifact target rejected: %w", err)
-	}
+	relFile := filepath.Join(append(append([]string(nil), cleanSegs...), name)...)
 
-	// O_CREATE|O_EXCL atomically refuses to follow a symlink or overwrite a pre-existing hardlink.
-	f, err := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	// Handle-relative O_CREATE|O_EXCL atomically refuses symlinks, junctions, and existing hardlinks.
+	f, err := root.OpenFile(relFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return "", 0, "", fmt.Errorf("atomic artifact create failed: %w", err)
+	}
+	// Verify the LIVE open kernel handle BEFORE writing a single byte (eliminates write-time TOCTOU).
+	if hErr := verifyOpenFileHandleContained(f, absRoot); hErr != nil {
+		_ = f.Close()
+		_ = root.Remove(relFile)
+		return "", 0, "", fmt.Errorf("open handle containment rejected before write: %w", hErr)
 	}
 	n, wErr := f.Write(payload)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if wErr != nil || syncErr != nil || closeErr != nil || n != len(payload) {
-		_ = os.Remove(fullPath)
+		_ = root.Remove(relFile)
 		if wErr != nil {
 			return "", 0, "", wErr
 		}
@@ -190,20 +236,16 @@ func WriteContainedAtomicFile(rootDir string, relSegments []string, prefix, ext 
 		return "", 0, "", fmt.Errorf("short artifact write")
 	}
 
-	// Post-write TOCTOU, reparse-point, and hardlink check (nlink MUST equal 1).
+	fullPath := filepath.Join(absRoot, relFile)
 	if vErr := ValidateLocalStoragePath(fullPath); vErr != nil {
-		_ = os.Remove(fullPath)
+		_ = root.Remove(relFile)
 		return "", 0, "", fmt.Errorf("post-write storage boundary rejected: %w", vErr)
-	}
-	if nlink, lErr := storageFileHardlinkCount(fullPath); lErr != nil || nlink != 1 {
-		_ = os.Remove(fullPath)
-		return "", 0, "", fmt.Errorf("hardlink count anomaly rejected (nlink=%d, err=%v)", nlink, lErr)
 	}
 	return fullPath, n, shaHex, nil
 }
 
 // PruneContainedFiles enforces bounded retention inside a validated contained directory
-// under a mutex, touching only regular non-reparse, single-link files matching prefix.
+// using a pinned os.Root handle under a mutex, touching only regular single-link files matching prefix.
 func PruneContainedFiles(dir, prefix string, maxKeep int) {
 	if maxKeep <= 0 || strings.TrimSpace(dir) == "" {
 		return
@@ -214,12 +256,18 @@ func PruneContainedFiles(dir, prefix string, maxKeep int) {
 	if err := ValidateLocalStoragePath(dir); err != nil {
 		return
 	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) <= maxKeep {
 		return
 	}
 	type item struct {
-		path string
+		name string
 		mod  time.Time
 	}
 	var list []item
@@ -227,24 +275,24 @@ func PruneContainedFiles(dir, prefix string, maxKeep int) {
 		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
 			continue
 		}
-		p := filepath.Join(dir, e.Name())
-		linfo, lErr := os.Lstat(p)
+		linfo, lErr := root.Lstat(e.Name())
 		if lErr != nil || !linfo.Mode().IsRegular() || linfo.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		if rp, rpErr := storageReparsePoint(p); rpErr != nil || rp {
+		full := filepath.Join(dir, e.Name())
+		if rp, rpErr := storageReparsePoint(full); rpErr != nil || rp {
 			continue
 		}
-		if nlink, nErr := storageFileHardlinkCount(p); nErr != nil || nlink != 1 {
+		if nlink, nErr := storageFileHardlinkCount(full); nErr != nil || nlink != 1 {
 			continue
 		}
-		list = append(list, item{path: p, mod: linfo.ModTime()})
+		list = append(list, item{name: e.Name(), mod: linfo.ModTime()})
 	}
 	if len(list) <= maxKeep {
 		return
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].mod.After(list[j].mod) })
 	for idx := maxKeep; idx < len(list); idx++ {
-		_ = os.Remove(list[idx].path)
+		_ = root.Remove(list[idx].name)
 	}
 }
