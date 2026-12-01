@@ -77,6 +77,8 @@ type ERTBStreamingGateway struct {
 	inlineIsBlockquote       bool
 	inlineHasNonSpacePrefix  bool
 	inlinePrefixNonBullet    bool
+	potentialFirstNonSpace   int
+	potentialSettledControl  bool
 	canonicalCalls           []string
 	canonicalBlocks          []string
 	protocolErrors           []ERTBProtocolError
@@ -104,9 +106,10 @@ func NewERTBStreamingGatewayWithMode(outputMode OutputMode) *ERTBStreamingGatewa
 		initStreamMode = StreamPlainText
 	}
 	return &ERTBStreamingGateway{
-		RequestedMode: outputMode,
-		OutputMode:    outputMode,
-		Mode:          initStreamMode,
+		RequestedMode:          outputMode,
+		OutputMode:             outputMode,
+		Mode:                   initStreamMode,
+		potentialFirstNonSpace: -1,
 	}
 }
 
@@ -151,7 +154,7 @@ func (g *ERTBStreamingGateway) IngestChunk(chunk string) string {
 		// Markers inside tool arguments and raw blocks are payload, not results.
 		if g.Mode != StreamCodeFence && g.Mode != StreamMultilineDirective && !g.toolDirectiveInMultiline && !bytes.HasPrefix(g.Pending, []byte("!call ")) && !bytes.HasPrefix(g.Pending, []byte("!call\t")) {
 			if idx := findHallucinatedMarkerIndex(g.Pending); idx >= 0 {
-				if !g.seenExecutableDirective && strings.TrimSpace(string(g.Pending[:idx])) != "" {
+				if !g.seenExecutableDirective && len(bytes.TrimSpace(g.Pending[:idx])) != 0 {
 					continue
 				}
 				g.hallucinationOffset = g.consumedBytes - len(g.Pending) + idx
@@ -210,6 +213,8 @@ func (g *ERTBStreamingGateway) resetPending() {
 	g.inlineIsBlockquote = false
 	g.inlineHasNonSpacePrefix = false
 	g.inlinePrefixNonBullet = false
+	g.potentialFirstNonSpace = -1
+	g.potentialSettledControl = false
 }
 
 func hasAlphaNumBytes(b []byte) bool {
@@ -296,7 +301,8 @@ func (g *ERTBStreamingGateway) scanInlineDirectiveIncremental(limit int, partial
 	}
 	line := g.Pending[:limit]
 	if !g.inlineBlockquoteChecked {
-		for _, b := range line {
+		for k := g.inlineScanPos; k < limit; k++ {
+			b := line[k]
 			if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
 				continue
 			}
@@ -486,43 +492,110 @@ func hasAlphaNum(s string) bool {
 	return false
 }
 
+func isPossibleHallucinatedPrefixBytes(trimmed []byte) bool {
+	if len(trimmed) == 0 || len(trimmed) > 36 {
+		return false
+	}
+	if trimmed[0] != '[' && trimmed[0] != '<' {
+		return false
+	}
+	for _, m := range hallucinatedStreamMarkers {
+		if len(trimmed) < len(m) && equalASCIILowerBytes(trimmed, strings.ToLower(m[:len(trimmed)])) {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *ERTBStreamingGateway) classifyInFlightLine() {
 	if g.OutputMode == OutputAssistantText {
 		g.Mode = StreamPlainText
 		return
 	}
-	if g.OutputMode == OutputToolDirective {
+	if g.OutputMode == OutputToolDirective || g.potentialSettledControl {
 		return
 	}
-	// Settled modes need no line classification. Avoid converting the entire
-	// growing pending line on every byte (quadratic copying on large SSE lines).
-	switch g.Mode {
-	case StreamCodeFence, StreamMultilineDirective, StreamToolDirective, StreamPlainText:
+	// Settled modes need no line classification. Zero allocations on every byte (D21 worst-case closure).
+	if g.Mode != StreamPotentialDirective {
 		return
 	}
-	line := string(g.Pending)
-	trimmedLeft := strings.TrimLeft(line, " \t")
-
-	switch g.Mode {
-	case StreamCodeFence, StreamMultilineDirective, StreamToolDirective, StreamPlainText:
+	if g.seenExecutableDirective {
+		g.potentialSettledControl = true
 		return
+	}
+	n := len(g.Pending)
+	if n == 0 {
+		return
+	}
+	// Fast O(1) column-0 control check before inspecting leading whitespace.
+	if g.Pending[0] == '!' {
+		g.potentialSettledControl = true
+		return
+	}
+	if !utf8.FullRune(g.Pending) {
+		return
+	}
+	if bytes.HasPrefix(g.Pending, []byte("！")) {
+		g.potentialSettledControl = true
+		return
+	}
 
-	case StreamPotentialDirective:
-		if g.seenExecutableDirective {
-			// Sau khi đã có chỉ thị thực thi trong cùng lượt, giữ trong Pending cho đến hết dòng để kiểm tra
+	// Track first non-space/tab byte incrementally in O(1) so 256KB whitespace lines never rescan.
+	if g.potentialFirstNonSpace < 0 {
+		last := g.Pending[n-1]
+		if last == ' ' || last == '\t' {
 			return
 		}
-		if strings.HasPrefix(trimmedLeft, "```") {
-			// Giữ trong Pending cho đến hết dòng mở ```
+		// Locate exact first non-space/tab index on the transition byte.
+		idx := 0
+		for idx < n && (g.Pending[idx] == ' ' || g.Pending[idx] == '\t') {
+			idx++
+		}
+		if idx == n {
 			return
 		}
-		if isPotentialControlLine(line) {
+		g.potentialFirstNonSpace = idx
+	}
+
+	trimmed := g.Pending[g.potentialFirstNonSpace:]
+	if len(trimmed) == 0 {
+		return
+	}
+	// Code fence prefix (<= 3 leading spaces, 1..3 backticks or ```...) stays in Pending until '\n'.
+	leadingSpaces := 0
+	for leadingSpaces < g.potentialFirstNonSpace && g.Pending[leadingSpaces] == ' ' {
+		leadingSpaces++
+	}
+	if leadingSpaces == g.potentialFirstNonSpace && leadingSpaces <= 3 && trimmed[0] == '`' {
+		if bytes.HasPrefix(trimmed, []byte("```")) {
+			g.potentialSettledControl = true
 			return
 		}
-		// Dòng bắt đầu bằng ký tự văn bản thường (hoặc '>', '- ', '* ') và đã đủ ít nhất 1 rune hoàn chỉnh
-		if hasAlphaNum(trimmedLeft) || strings.HasPrefix(trimmedLeft, ">") || strings.HasPrefix(trimmedLeft, "- ") || strings.HasPrefix(trimmedLeft, "* ") {
-			g.Mode = StreamPlainText
+		allTicks := true
+		for _, b := range trimmed {
+			if b != '`' {
+				allTicks = false
+				break
+			}
 		}
+		if allTicks && len(trimmed) <= 3 {
+			return
+		}
+	}
+
+	if isPossibleHallucinatedPrefixBytes(trimmed) {
+		return
+	}
+
+	// Settle immediately to StreamPlainText on a plain text rune, blockquote, or list item.
+	if trimmed[0] == '>' || bytes.HasPrefix(trimmed, []byte("- ")) || bytes.HasPrefix(trimmed, []byte("* ")) {
+		g.Mode = StreamPlainText
+		return
+	}
+	// Only inspect newly arrived UTF-8 tail (O(1)) instead of scanning all of g.Pending.
+	r, _ := utf8.DecodeLastRune(trimmed)
+	if r != utf8.RuneError && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+		g.Mode = StreamPlainText
 	}
 }
 
@@ -636,9 +709,14 @@ func (g *ERTBStreamingGateway) flushCompletedLine(lineWithNewline string) {
 			return
 
 		case ERTBLineToolCall:
-			// Intent Isolation: nếu dòng ngay trước trong uiBuilder kết thúc bằng "ví dụ:" / "example:" / "cú pháp:" thì coi là văn bản minh họa
-			uiSoFar := strings.ToLower(strings.TrimSpace(g.uiBuilder.String()))
-			if strings.HasSuffix(uiSoFar, "ví dụ:") || strings.HasSuffix(uiSoFar, "example:") || strings.HasSuffix(uiSoFar, "cú pháp:") {
+			// Intent Isolation: inspect only trailing 48 bytes of uiBuilder in O(1) instead of lowercasing the full buffer.
+			rawUI := g.uiBuilder.String()
+			tail := rawUI
+			if len(tail) > 48 {
+				tail = tail[len(tail)-48:]
+			}
+			uiTail := strings.ToLower(strings.TrimSpace(tail))
+			if strings.HasSuffix(uiTail, "ví dụ:") || strings.HasSuffix(uiTail, "example:") || strings.HasSuffix(uiTail, "cú pháp:") {
 				g.writeUIString(lineWithNewline)
 				g.Mode = StreamPotentialDirective
 				return

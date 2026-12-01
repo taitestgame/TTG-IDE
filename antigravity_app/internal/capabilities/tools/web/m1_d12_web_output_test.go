@@ -5,11 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -134,4 +138,119 @@ func TestM1_D12_UTF8SafeTruncationAndBoundedArtifactStorage(t *testing.T) {
 	if err != nil || !strings.Contains(string(encoded), `"artifact_sha256"`) {
 		t.Fatalf("expected artifact metadata fields in JSON, got err=%v json=%s", err, string(encoded))
 	}
+}
+
+// =============================================================================
+// P0 D12 Adversarial Security Closure Tests (Architect Gate 1)
+// Reproduces symlink/junction directory escape, hardlink overwrite, session
+// isolation, and concurrent retention safety.
+// =============================================================================
+func TestM1_P0_D12_AdversarialSymlinkJunctionHardlinkAndConcurrency(t *testing.T) {
+	t.Run("RejectsSymlinkOrJunctionDirectoryEscapeBeforeMkdir", func(t *testing.T) {
+		ws := t.TempDir()
+		outside := t.TempDir()
+		ttgideLink := filepath.Join(ws, ".ttgide")
+
+		// Create a symlink (or Windows directory junction if symlink privilege unavailable).
+		linkErr := os.Symlink(outside, ttgideLink)
+		if linkErr != nil && runtime.GOOS == "windows" {
+			cmd := exec.Command("cmd", "/c", "mklink", "/J", ttgideLink, outside)
+			if out, jErr := cmd.CombinedOutput(); jErr != nil {
+				t.Fatalf("could not create junction for adversarial test: %v (%s)", jErr, string(out))
+			}
+		} else if linkErr != nil {
+			t.Fatalf("os.Symlink failed: %v", linkErr)
+		}
+
+		artPath, written, sha := spillFetchArtifact(context.Background(), ws, "text/plain", []byte("ESCAPED_PAYLOAD"))
+		if artPath != "" || written != 0 || sha != "" {
+			t.Fatalf("P0 SECURITY FAILURE: spillFetchArtifact succeeded through symlink/junction! path=%q", artPath)
+		}
+		if _, err := os.Stat(filepath.Join(outside, "fetch_artifacts")); !os.IsNotExist(err) {
+			t.Fatalf("P0 SECURITY FAILURE: directory created OUTSIDE workspace via symlink/junction before containment check!")
+		}
+	})
+
+	t.Run("RejectsHardlinkOverwriteOutsideWorkspace", func(t *testing.T) {
+		ws := t.TempDir()
+		outside := t.TempDir()
+		outsideSecret := filepath.Join(outside, "victim.txt")
+		const originalSecret = "OUTSIDE_SECRET_MUST_NOT_BE_OVERWRITTEN"
+		if err := os.WriteFile(outsideSecret, []byte(originalSecret), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		payload := []byte("ATTACKER_CONTROLLED_FETCH_BODY")
+		sum := sha256.Sum256(payload)
+		sha12 := hex.EncodeToString(sum[:])[:12]
+
+		// Pre-plant a hardlink at the old predictable filename inside .ttgide/fetch_artifacts/default
+		artDir := filepath.Join(ws, ".ttgide", "fetch_artifacts", "default")
+		if err := os.MkdirAll(artDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		plantedHardlink := filepath.Join(artDir, fmt.Sprintf("fetch_%s.txt", sha12))
+		if err := os.Link(outsideSecret, plantedHardlink); err != nil {
+			t.Fatalf("os.Link failed: %v", err)
+		}
+
+		artPath, written, _ := spillFetchArtifact(context.Background(), ws, "text/plain", payload)
+		if artPath == "" || written != len(payload) {
+			t.Fatalf("expected atomic non-overwriting spill to succeed safely, got path=%q written=%d", artPath, written)
+		}
+		if filepath.Clean(artPath) == filepath.Clean(plantedHardlink) {
+			t.Fatalf("P0 SECURITY FAILURE: spill wrote to pre-planted hardlink path %q!", artPath)
+		}
+		gotOutside, err := os.ReadFile(outsideSecret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotOutside) != originalSecret {
+			t.Fatalf("P0 SECURITY FAILURE: outside file was overwritten through hardlink! got=%q", string(gotOutside))
+		}
+	})
+
+	t.Run("SessionIsolationAndConcurrentBoundedRetention", func(t *testing.T) {
+		ws := t.TempDir()
+		ctxA := capabilities.WithTaskCorrelation(context.Background(), "sess_alpha")
+		ctxB := capabilities.WithTaskCorrelation(context.Background(), "sess_beta")
+
+		pathA, _, _ := spillFetchArtifact(ctxA, ws, "application/json", []byte(`{"session":"alpha"}`))
+		pathB, _, _ := spillFetchArtifact(ctxB, ws, "application/json", []byte(`{"session":"beta"}`))
+		if pathA == "" || pathB == "" {
+			t.Fatalf("expected session-isolated artifacts, got A=%q B=%q", pathA, pathB)
+		}
+		if filepath.Dir(pathA) == filepath.Dir(pathB) {
+			t.Fatalf("P0 ISOLATION FAILURE: distinct sessions shared artifact dir: %s", filepath.Dir(pathA))
+		}
+
+		// Concurrent burst > maxFetchArtifactFiles (48 goroutines) must not race or exceed cap.
+		ctxBurst := capabilities.WithTaskCorrelation(context.Background(), "sess_burst")
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var burstDir string
+		for i := 0; i < 48; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				p, _, _ := spillFetchArtifact(ctxBurst, ws, "text/plain", []byte(fmt.Sprintf("payload-%d-%s", idx, strings.Repeat("x", 128))))
+				if p != "" {
+					mu.Lock()
+					burstDir = filepath.Dir(p)
+					mu.Unlock()
+				}
+			}(i)
+		}
+		wg.Wait()
+		if burstDir == "" {
+			t.Fatalf("expected concurrent burst artifacts")
+		}
+		entries, err := os.ReadDir(burstDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) > maxFetchArtifactFiles {
+			t.Fatalf("retention cap exceeded under concurrency: got %d > max %d", len(entries), maxFetchArtifactFiles)
+		}
+	})
 }

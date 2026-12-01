@@ -638,3 +638,144 @@ func TestM1_D19_ContextMemoryCompactFormatFingerprintAndRelevance(t *testing.T) 
 		t.Fatalf("D19 FAILURE: stale learning survived after workspace source file changed (L03 source fingerprint not enforced)!")
 	}
 }
+
+// =============================================================================
+// D21 Worst-Case Closure: Single-Line, !call JSON, Whitespace, Code Fences,
+// Malformed Directives & Fragmented Metadata (Chunk Independence + No Leaks + O(N))
+// =============================================================================
+func TestM1_D21_WorstCaseChunkIndependenceAndNoDirectiveLeak(t *testing.T) {
+	cases := []struct {
+		name           string
+		payload        string
+		expectNoUI     bool
+		expectNoLeak   []string
+		expectContains []string
+	}{
+		{
+			name:           "long_single_line_no_newlines",
+			payload:        strings.Repeat("alpha beta gamma tiếng Việt ", 600),
+			expectContains: []string{"alpha beta gamma tiếng Việt"},
+		},
+		{
+			name:         "large_call_json_line",
+			payload:      `!call write_file {"path":"big.txt","content":"` + strings.Repeat("a", 16384) + `"}` + "\n",
+			expectNoUI:   true,
+			expectNoLeak: []string{"!call", "write_file", "big.txt"},
+		},
+		{
+			name:           "long_leading_whitespace_then_text",
+			payload:        strings.Repeat(" ", 8192) + "Visible after leading spaces\n",
+			expectContains: []string{"Visible after leading spaces"},
+		},
+		{
+			name:           "large_code_fence_with_directives_as_data",
+			payload:        "```go\n" + strings.Repeat("// !call fake_tool {}\nfunc f() {}\n", 250) + "```\n",
+			expectContains: []string{"!call fake_tool {}"},
+		},
+		{
+			name:         "long_malformed_directive_line",
+			payload:      "!invalid_directive " + strings.Repeat("z", 16384) + "\n",
+			expectNoUI:   true,
+			expectNoLeak: []string{"!invalid_directive", "zzzz"},
+		},
+		{
+			name:           "fragmented_metadata_before_text",
+			payload:        "<think>" + strings.Repeat("reasoning ", 200) + "</think><turn_contract>{\"expectation\":\"direct_answer\",\"capabilities\":[]}</turn_contract>\nFinal grounded answer.\n",
+			expectNoLeak:   []string{"<think>", "<turn_contract>", "reasoning"},
+			expectContains: []string{"Final grounded answer."},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var baseline string
+			for _, chunkSize := range []int{1, 7, 64, len(tc.payload)} {
+				var lastVisible string
+				acc := NewStreamAccumulator("sess_wc", func(evtType, _ string, payload any) {
+					if evtType == "content_stream" {
+						if m, ok := payload.(map[string]any); ok {
+							if full, _ := m["full"].(string); full != "" {
+								for _, forb := range tc.expectNoLeak {
+									if strings.Contains(full, forb) {
+										t.Fatalf("chunk=%d leaked forbidden %q into UI stream", chunkSize, forb)
+									}
+								}
+								lastVisible = full
+							}
+						}
+					}
+				})
+				for i := 0; i < len(tc.payload); i += chunkSize {
+					end := i + chunkSize
+					if end > len(tc.payload) {
+						end = len(tc.payload)
+					}
+					acc.IngestDelta(map[string]any{"content": tc.payload[i:end]})
+				}
+				if tc.expectNoUI && lastVisible != "" {
+					t.Fatalf("chunk=%d expected zero UI output, got len=%d", chunkSize, len(lastVisible))
+				}
+				for _, want := range tc.expectContains {
+					if !strings.Contains(lastVisible, want) {
+						t.Fatalf("chunk=%d missing expected %q in visible stream", chunkSize, want)
+					}
+				}
+				if chunkSize == 1 {
+					baseline = lastVisible
+				} else if lastVisible != baseline {
+					t.Fatalf("CHUNK INDEPENDENCE VIOLATION: chunk=%d len=%d != chunk=1 len=%d", chunkSize, len(lastVisible), len(baseline))
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkD21WorstCaseStreaming(b *testing.B) {
+	sizes := []struct {
+		name  string
+		bytes int
+	}{
+		{"4KB", 4 << 10},
+		{"16KB", 16 << 10},
+		{"64KB", 64 << 10},
+	}
+	builders := []struct {
+		name  string
+		build func(int) string
+	}{
+		{"single_line", func(n int) string { return strings.Repeat("word ", n/5+1)[:n] }},
+		{"call_json", func(n int) string { return `!call read_file {"path":"` + strings.Repeat("a", n) + `"}` + "\n" }},
+		{"whitespace", func(n int) string { return strings.Repeat(" ", n) + "end\n" }},
+		{"code_fence", func(n int) string { return "```text\n" + strings.Repeat("line\n", n/5+1)[:n] + "\n```\n" }},
+		{"malformed_directive", func(n int) string { return "!bogus " + strings.Repeat("x", n) + "\n" }},
+		{"fragmented_metadata", func(n int) string {
+			return "<turn_contract>{\"expectation\":\"direct_answer\",\"capabilities\":[]}</turn_contract>\n" + strings.Repeat("plain text ", n/11+1)[:n]
+		}},
+	}
+
+	const chunk = 64
+	for _, wb := range builders {
+		for _, sz := range sizes {
+			payload := wb.build(sz.bytes)
+			chunks := make([]string, 0, len(payload)/chunk+1)
+			for i := 0; i < len(payload); i += chunk {
+				end := i + chunk
+				if end > len(payload) {
+					end = len(payload)
+				}
+				chunks = append(chunks, payload[i:end])
+			}
+			b.Run(fmt.Sprintf("%s/%s", wb.name, sz.name), func(b *testing.B) {
+				b.SetBytes(int64(len(payload)))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for n := 0; n < b.N; n++ {
+					acc := NewStreamAccumulator("bench_wc", func(string, string, any) {})
+					for _, c := range chunks {
+						acc.IngestDelta(map[string]any{"content": c})
+					}
+				}
+			})
+		}
+	}
+}

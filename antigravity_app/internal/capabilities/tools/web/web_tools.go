@@ -6,9 +6,7 @@ package web
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -30,7 +28,7 @@ import (
 
 const (
 	maxFetchArtifactBytes = 2 << 20 // 2 MiB hard ceiling per spilled web artifact (D12)
-	maxFetchArtifactFiles = 32      // bounded retention count per workspace/scratch artifact dir
+	maxFetchArtifactFiles = 32      // bounded retention count per session/workspace artifact dir
 )
 
 // truncateUTF8BytesWeb truncates s to at most maxBytes strictly on a valid UTF-8 rune boundary (D12).
@@ -45,9 +43,11 @@ func truncateUTF8BytesWeb(s string, maxBytes int) string {
 	return s[:end]
 }
 
-// spillFetchArtifact persists an oversized HTTP payload into a bounded, containment-checked
-// artifact file inside the active session/workspace scratch directory so the model can inspect
-// additional ranges on demand without blowing the prompt budget or escaping the workspace (D12).
+// spillFetchArtifact persists an oversized HTTP payload into a bounded, session-isolated,
+// containment-verified artifact file using capabilities.WriteContainedAtomicFile (reusing
+// the canonical ValidateLocalStoragePath + reparse-point + hardlink + O_CREATE|O_EXCL boundary).
+// Never calls blind MkdirAll, never overwrites pre-existing files/hardlinks, and never expands
+// fetch_web_request mutation permissions outside the bounded .ttgide/fetch_artifacts cache (D12).
 func spillFetchArtifact(ctx context.Context, fallbackRoot, contentType string, raw []byte) (artifactPath string, written int, shaHex string) {
 	if len(raw) == 0 {
 		return "", 0, ""
@@ -62,34 +62,6 @@ func spillFetchArtifact(ctx context.Context, fallbackRoot, contentType string, r
 	if baseDir == "" {
 		return "", 0, ""
 	}
-	absBase, err := filepath.Abs(baseDir)
-	if err != nil {
-		return "", 0, ""
-	}
-	if info, err := os.Stat(absBase); err != nil || !info.IsDir() {
-		return "", 0, ""
-	}
-	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
-		absBase = realBase
-	}
-	artifactDir := filepath.Join(absBase, ".ttgide", "fetch_artifacts")
-	if err := os.MkdirAll(artifactDir, 0700); err != nil {
-		return "", 0, ""
-	}
-	if realDir, err := filepath.EvalSymlinks(artifactDir); err == nil {
-		rel, rErr := filepath.Rel(absBase, realDir)
-		if rErr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-			return "", 0, ""
-		}
-		artifactDir = realDir
-	}
-
-	payload := raw
-	if len(payload) > maxFetchArtifactBytes {
-		payload = payload[:maxFetchArtifactBytes]
-	}
-	sum := sha256.Sum256(payload)
-	shaHex = hex.EncodeToString(sum[:])
 
 	ext := ".txt"
 	lowerCT := strings.ToLower(contentType)
@@ -101,40 +73,22 @@ func spillFetchArtifact(ctx context.Context, fallbackRoot, contentType string, r
 	case strings.Contains(lowerCT, "xml"):
 		ext = ".xml"
 	}
-	name := fmt.Sprintf("fetch_%s%s", shaHex[:12], ext)
-	fullPath := filepath.Join(artifactDir, name)
-	relCheck, err := filepath.Rel(artifactDir, fullPath)
-	if err != nil || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
-		return "", 0, ""
-	}
-	if st, lErr := os.Lstat(fullPath); lErr == nil && (st.Mode()&os.ModeSymlink != 0) {
-		return "", 0, ""
-	}
-	if err := os.WriteFile(fullPath, payload, 0600); err != nil {
-		return "", 0, ""
-	}
 
-	// Enforce bounded artifact directory size (keep newest maxFetchArtifactFiles).
-	if entries, rErr := os.ReadDir(artifactDir); rErr == nil && len(entries) > maxFetchArtifactFiles {
-		type item struct {
-			path string
-			mod  time.Time
-		}
-		var list []item
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasPrefix(e.Name(), "fetch_") {
-				continue
-			}
-			if fi, iErr := e.Info(); iErr == nil {
-				list = append(list, item{path: filepath.Join(artifactDir, e.Name()), mod: fi.ModTime()})
-			}
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].mod.After(list[j].mod) })
-		for idx := maxFetchArtifactFiles; idx < len(list); idx++ {
-			_ = os.Remove(list[idx].path)
-		}
+	// Session-isolate spilled artifacts using canonical SessionWorkspaceBucket.
+	sessionBucket := "default"
+	if corr := strings.TrimSpace(capabilities.TaskCorrelation(ctx, "")); corr != "" {
+		sessionBucket = capabilities.SessionWorkspaceBucket(corr)
+	} else if ns := strings.TrimSpace(capabilities.TaskNamespace(ctx, "")); ns != "" {
+		sessionBucket = capabilities.SessionWorkspaceBucket(ns)
 	}
-	return fullPath, len(payload), shaHex
+	relSegments := []string{".ttgide", "fetch_artifacts", sessionBucket}
+
+	fullPath, n, sha, err := capabilities.WriteContainedAtomicFile(baseDir, relSegments, "fetch", ext, raw, maxFetchArtifactBytes)
+	if err != nil {
+		return "", 0, ""
+	}
+	capabilities.PruneContainedFiles(filepath.Dir(fullPath), "fetch_", maxFetchArtifactFiles)
+	return fullPath, n, sha
 }
 
 // --- web_tools.go ---
