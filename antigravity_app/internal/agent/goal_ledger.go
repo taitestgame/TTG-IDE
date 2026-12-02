@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"path/filepath"
 	"strings"
 	"time"
@@ -916,22 +917,26 @@ func ValidateResourceAgainstConstraints(ref GoalResourceRef, c GoalConstraints, 
 		return false, "missing_provenance"
 	}
 
-	// 2. Resource type check (only countable external resources satisfy external resource_type).
+	// 2. Resource type check (fail-closed: when a goal specifies resource_type, unknown
+	//    or uninferable resource types MUST NOT be silently counted as verified).
 	wantRT := normalizeResourceType(c.ResourceType)
 	if wantRT != "" {
 		if ref.Kind == ResourceKindFilesystemPath || ref.Kind == ResourceKindToolEvidence {
 			return false, "resource_type_mismatch"
 		}
-		if gotRT := normalizeResourceType(ref.ResourceType); gotRT != "" {
-			if !resourceTypesCompatible(wantRT, gotRT) {
-				return false, "resource_type_mismatch"
-			}
-		} else if inferredRT := inferStructuralResourceType(ref); inferredRT != "" && !resourceTypesCompatible(wantRT, inferredRT) {
+		gotRT := normalizeResourceType(ref.ResourceType)
+		if gotRT == "" {
+			gotRT = inferStructuralResourceType(ref)
+		}
+		if gotRT == "" {
+			return false, "unknown_resource_type"
+		}
+		if !resourceTypesCompatible(wantRT, gotRT) {
 			return false, "resource_type_mismatch"
 		}
 	}
 
-	// 3. Timestamp field semantics + time window + timezone validation.
+	// 3. Timestamp field semantics + time window + timezone validation (fail-closed).
 	tw := strings.TrimSpace(c.TimeWindow)
 	if tw != "" && !strings.EqualFold(tw, "any") {
 		rawTS, tsErrReason := selectTimestampForSemantics(ref, c.TimestampField)
@@ -942,12 +947,19 @@ func ValidateResourceAgainstConstraints(ref GoalResourceRef, c GoalConstraints, 
 		if !ok {
 			return false, "invalid_timestamp"
 		}
-		loc := parseGoalTimezone(c.Timezone)
-		start, end, okWin := resolveGoalTimeWindow(tw, refTime.In(loc), loc)
+		loc, okTZ := parseGoalTimezone(c.Timezone)
+		if !okTZ {
+			return false, "invalid_timezone"
+		}
+		nowInLoc := refTime.In(loc)
+		tsInLoc := parsedTS.In(loc)
+		if tsInLoc.After(nowInLoc) {
+			return false, "future_timestamp"
+		}
+		start, end, okWin := resolveGoalTimeWindow(tw, nowInLoc, loc)
 		if !okWin {
 			return false, "invalid_time_window"
 		}
-		tsInLoc := parsedTS.In(loc)
 		if tsInLoc.Before(start) || tsInLoc.After(end) {
 			return false, "out_of_time_window"
 		}
@@ -1091,68 +1103,76 @@ func parseFlexibleEvidenceTimestamp(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func parseGoalTimezone(tz string) *time.Location {
+var strictFixedTZPattern = regexp.MustCompile(`^(?:(?:UTC|GMT))?([+-])(\d{1,2})(?::?(\d{2}))?$`)
+
+// parseGoalTimezone parses an explicit timezone strictly (fail-closed: never silently
+// falls back to UTC on invalid/malformed timezone names or offsets).
+// Empty string defaults explicitly to UTC.
+func parseGoalTimezone(tz string) (*time.Location, bool) {
 	s := strings.TrimSpace(tz)
 	if s == "" || strings.EqualFold(s, "UTC") || strings.EqualFold(s, "Z") {
-		return time.UTC
+		return time.UTC, true
 	}
-	// Fixed numeric offset: +07:00, -05:00, +0700, UTC+7, GMT+07:00
-	trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.ToUpper(s), "UTC"), "GMT")
-	if len(trimmed) >= 2 && (trimmed[0] == '+' || trimmed[0] == '-') {
+	if m := strictFixedTZPattern.FindStringSubmatch(strings.ToUpper(s)); m != nil {
 		sign := 1
-		if trimmed[0] == '-' {
+		if m[1] == "-" {
 			sign = -1
 		}
-		rest := strings.TrimSpace(trimmed[1:])
 		var hh, mm int
-		if strings.Contains(rest, ":") {
-			if _, err := fmt.Sscanf(rest, "%d:%d", &hh, &mm); err == nil && hh >= 0 && hh <= 14 && mm >= 0 && mm < 60 {
-				return time.FixedZone(s, sign*(hh*3600+mm*60))
-			}
-		} else if len(rest) == 4 {
-			if _, err := fmt.Sscanf(rest, "%02d%02d", &hh, &mm); err == nil && hh >= 0 && hh <= 14 && mm >= 0 && mm < 60 {
-				return time.FixedZone(s, sign*(hh*3600+mm*60))
-			}
-		} else {
-			if _, err := fmt.Sscanf(rest, "%d", &hh); err == nil && hh >= 0 && hh <= 14 {
-				return time.FixedZone(s, sign*hh*3600)
+		_, errH := fmt.Sscanf(m[2], "%d", &hh)
+		if m[3] != "" {
+			_, errM := fmt.Sscanf(m[3], "%d", &mm)
+			if errM != nil {
+				return nil, false
 			}
 		}
+		if errH != nil || hh < 0 || hh > 14 || mm < 0 || mm >= 60 || (hh == 14 && mm > 0) {
+			return nil, false
+		}
+		return time.FixedZone(s, sign*(hh*3600+mm*60)), true
 	}
-	if loc, err := time.LoadLocation(s); err == nil {
-		return loc
+	// Reject ambiguous short abbreviations except canonical UTC/GMT handled above,
+	// while accepting full IANA locations (including DST rules, e.g. America/New_York).
+	if loc, err := time.LoadLocation(s); err == nil && loc != nil {
+		return loc, true
 	}
-	return time.UTC
+	return nil, false
 }
 
 func resolveGoalTimeWindow(tw string, now time.Time, loc *time.Location) (time.Time, time.Time, bool) {
 	w := strings.ToLower(strings.TrimSpace(tw))
+	// Use calendar-date arithmetic (time.Date) so DST 23h spring-forward and 25h fall-back
+	// days have exact local midnight boundaries.
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
-	dayEnd := dayStart.Add(24*time.Hour - time.Nanosecond)
 	switch w {
 	case "today", "day", "d":
-		return dayStart, dayEnd, true
+		// Cap strictly at `now` so future timestamps within the same calendar day are rejected!
+		return dayStart, now, true
 	case "yesterday":
-		ys := dayStart.Add(-24 * time.Hour)
+		ys := time.Date(now.Year(), now.Month(), now.Day()-1, 0, 0, 0, 0, loc)
 		return ys, dayStart.Add(-time.Nanosecond), true
 	case "last_24h", "24h", "past_24h":
-		return now.Add(-24 * time.Hour), now.Add(5 * time.Minute), true
+		return now.Add(-24 * time.Hour), now, true
 	case "last_7_days", "7d", "week", "past_week", "last_week":
-		return dayStart.Add(-6 * 24 * time.Hour), dayEnd, true
+		s := time.Date(now.Year(), now.Month(), now.Day()-6, 0, 0, 0, 0, loc)
+		return s, now, true
 	case "last_30_days", "30d", "month", "past_month", "last_month":
-		return dayStart.Add(-29 * 24 * time.Hour), dayEnd, true
+		s := time.Date(now.Year(), now.Month(), now.Day()-29, 0, 0, 0, 0, loc)
+		return s, now, true
 	}
 	// Explicit date range: YYYY-MM-DD..YYYY-MM-DD
 	if parts := strings.Split(w, ".."); len(parts) == 2 {
 		s, err1 := time.ParseInLocation("2006-01-02", strings.TrimSpace(parts[0]), loc)
 		e, err2 := time.ParseInLocation("2006-01-02", strings.TrimSpace(parts[1]), loc)
 		if err1 == nil && err2 == nil && !e.Before(s) {
-			return s, e.Add(24*time.Hour - time.Nanosecond), true
+			endDay := time.Date(e.Year(), e.Month(), e.Day()+1, 0, 0, 0, 0, loc).Add(-time.Nanosecond)
+			return s, endDay, true
 		}
 	}
 	// Exact single date: YYYY-MM-DD
 	if d, err := time.ParseInLocation("2006-01-02", w, loc); err == nil {
-		return d, d.Add(24*time.Hour - time.Nanosecond), true
+		endDay := time.Date(d.Year(), d.Month(), d.Day()+1, 0, 0, 0, 0, loc).Add(-time.Nanosecond)
+		return d, endDay, true
 	}
 	return time.Time{}, time.Time{}, false
 }

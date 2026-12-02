@@ -842,13 +842,33 @@ func (h *AgentRuntime) authorizeToolExecutionWithManager(ctx context.Context, se
 	}
 
 	activeScope, hasActiveScope := ctx.Value(actionScopeContextKey{}).(ActionScope)
-	if hasActiveScope && activeScope.Enforced && activeScope.TaskGrantApproved {
-		// Task already holds a verified task-level grant; individual tools within that
-		// scope run autonomously without repetitive per-tool approval popups.
-		return true, "", nil
+	explicitApprovalGate := len(hostRequiresAuth) > 0 && hostRequiresAuth[0]
+	if hasActiveScope && activeScope.Enforced && activeScope.TaskGrantApproved && !explicitApprovalGate {
+		// M4 P0 Grant Integrity: TaskGrantApproved NEVER globally overrides RequireApprovalFor
+		// or capabilities that were not explicitly approved by a host task grant!
+		effects := capabilities.ResolveToolCallEffects(manager, toolName, args)
+		blockedByApprovalGate := false
+		for _, eff := range effects {
+			if activeScope.RequireApprovalFor[eff] {
+				blockedByApprovalGate = true
+				break
+			}
+		}
+		capsApproved := true
+		if !blockedByApprovalGate && len(activeScope.ApprovedCapabilities) > 0 {
+			_, reqCaps := effectiveEffectsForCapabilityCheck(activeScope, strings.ToLower(toolName), effects, tc)
+			for _, rc := range reqCaps {
+				if rc != CapProjectRead && !activeScope.ApprovedCapabilities[rc] {
+					capsApproved = false
+					break
+				}
+			}
+		}
+		if !blockedByApprovalGate && capsApproved {
+			return true, "", nil
+		}
 	}
 
-	explicitApprovalGate := len(hostRequiresAuth) > 0 && hostRequiresAuth[0]
 	if (h.GetPermissionMode() == "ask" && (requiresAuth || requiresActionApproval(toolName, args))) || explicitApprovalGate {
 		approvalPrompt := "This tool can modify files or run commands."
 		if isRunCommandToolName(toolName) && hasActiveScope && activeScope.Enforced && !activeScope.HasCapability(CapProjectWrite) {

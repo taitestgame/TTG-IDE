@@ -2179,7 +2179,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		requirePlanTool := planningRequest && (consecutiveNoToolTurns > 0 || planSubmissionFailures > 0)
 		activeTurnTools := h.appendSessionDescribedTools(sessionID, toolSchemas)
 		if scopeLocked && !planningRequest {
-			allowNegotiableHydration := taskAuth.AllowInteractiveUpgrade && !hasCallerPinnedScope && !permNegotiator.revoked && h.taskAuthorizationHandlerSnapshot() != nil
+			allowNegotiableHydration := taskAuth.AllowInteractiveUpgrade && !hasCallerPinnedScope && !permNegotiator.IsRevoked() && h.taskAuthorizationHandlerSnapshot() != nil
 			activeTurnTools = h.filterToolSchemasForActiveTurn(sessionID, activeTurnTools, actionScope, taskAuth.HostCeiling, allowNegotiableHydration)
 		}
 		if resumedPermScope != nil {
@@ -2436,7 +2436,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 							hasExplicitTaskAuth = true
 						}
 					}
-					if proposal.Expectation == ExpectationStructuredPlan || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") || hasCallerPinnedScope || permNegotiator.revoked {
+					if proposal.Expectation == ExpectationStructuredPlan || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") || hasCallerPinnedScope || permNegotiator.IsRevoked() {
 						taskAuth.AllowInteractiveUpgrade = false
 					}
 					actionScope = NarrowActionScopeByProposal(taskAuth.TrustedTaskScope, proposal)
@@ -2514,7 +2514,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					// Turn 2+ capability negotiation (D05 closure): if the model discovers additional
 					// capabilities within HostCeiling after inspecting workspace/tools, negotiate
 					// strictly through the host TaskAuthorizationHandler without ever self-escalating.
-					if !planningRequest && !hasCallerPinnedScope && taskAuth.AllowInteractiveUpgrade && !permNegotiator.revoked {
+					if !planningRequest && !hasCallerPinnedScope && taskAuth.AllowInteractiveUpgrade && !permNegotiator.IsRevoked() {
 						extraCaps := MissingProposedCapabilities(actionScope, taskAuth.HostCeiling, proposal)
 						if len(extraCaps) > 0 {
 							approved, newlyGranted, authErr := permNegotiator.NegotiateCapabilities(loopCtx, h, &taskAuth, TaskAuthorizationRequest{
@@ -2584,7 +2584,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					}
 				}
 			case TurnContractAbsent:
-				if planningRequest || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") || hasCallerPinnedScope || permNegotiator.revoked {
+				if planningRequest || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") || hasCallerPinnedScope || permNegotiator.IsRevoked() {
 					taskAuth.AllowInteractiveUpgrade = false
 				}
 				if !scopeLocked {
@@ -2842,7 +2842,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			// When a tool call requires a HostCeiling capability not yet granted in active actionScope
 			// (e.g., discovered via tool_search/tool_describe after reading files on Turn 1), negotiate
 			// task-specific authorization via the existing host TaskAuthorizationHandler before failing.
-			if taskAuth.AllowInteractiveUpgrade && !planningRequest && !hasCallerPinnedScope && !permNegotiator.revoked {
+			if taskAuth.AllowInteractiveUpgrade && !planningRequest && !hasCallerPinnedScope && !permNegotiator.IsRevoked() {
 				missingCaps, batchTargets := h.MissingCapabilitiesForToolBatch(sessionID, parsedOutput.ToolCalls, actionScope, taskAuth.HostCeiling)
 				if len(missingCaps) > 0 {
 					proposedExp := ExpectationInspectionReport

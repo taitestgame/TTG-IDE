@@ -21,6 +21,8 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 	"ttgide/internal/capabilities"
 )
 
@@ -226,6 +228,7 @@ const maxPermissionNegotiationsPerRun = 3
 // host TaskAuthorizationHandler without deadlocking on scopeLocked, without nagging
 // on denied capabilities, and without ever expanding beyond HostCeiling or revoked grants.
 type PermissionNegotiator struct {
+	mu              sync.RWMutex
 	negotiatedCount int
 	deniedCaps      map[ActionCapability]bool
 	revoked         bool
@@ -237,17 +240,34 @@ func newPermissionNegotiator() *PermissionNegotiator {
 	}
 }
 
-// MarkRevoked permanently halts any further capability upgrades for this run.
+// MarkRevoked permanently halts any further capability upgrades for this run (thread-safe).
 func (pn *PermissionNegotiator) MarkRevoked() {
 	if pn == nil {
 		return
 	}
+	pn.mu.Lock()
 	pn.revoked = true
+	pn.mu.Unlock()
+}
+
+// IsRevoked reports whether this negotiator has been revoked (thread-safe).
+func (pn *PermissionNegotiator) IsRevoked() bool {
+	if pn == nil {
+		return true
+	}
+	pn.mu.RLock()
+	defer pn.mu.RUnlock()
+	return pn.revoked
 }
 
 // CanNegotiate reports whether any of requestedCaps can be negotiated via TaskAuthorizationHandler.
 func (pn *PermissionNegotiator) CanNegotiate(requestedCaps []ActionCapability) []ActionCapability {
-	if pn == nil || pn.revoked || pn.negotiatedCount >= maxPermissionNegotiationsPerRun {
+	if pn == nil {
+		return nil
+	}
+	pn.mu.RLock()
+	defer pn.mu.RUnlock()
+	if pn.revoked || pn.negotiatedCount >= maxPermissionNegotiationsPerRun {
 		return nil
 	}
 	var eligible []ActionCapability
@@ -260,19 +280,195 @@ func (pn *PermissionNegotiator) CanNegotiate(requestedCaps []ActionCapability) [
 	return eligible
 }
 
+func isActionScopeExpiredAt(sc ActionScope, now time.Time) bool {
+	return sc.Enforced && !sc.ExpiresAt.IsZero() && !now.Before(sc.ExpiresAt)
+}
+
+func sameScopeWorkspaceIdentity(a, b string) bool {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	if ta == "" || tb == "" {
+		return true
+	}
+	ca := capabilities.CanonicalFileTarget(ta)
+	cb := capabilities.CanonicalFileTarget(tb)
+	if ca != "" && cb != "" && strings.EqualFold(ca, cb) {
+		return true
+	}
+	// Also allow Assistant scratch <-> owner project root lineage only when explicitly same owner.
+	oa := ownerProjectRootForScope(ta)
+	ob := ownerProjectRootForScope(tb)
+	if oa != "" && ob != "" && strings.EqualFold(capabilities.CanonicalFileTarget(oa), capabilities.CanonicalFileTarget(ob)) {
+		return true
+	}
+	return false
+}
+
+// mergeGrantedScopePreservingRestrictions monotonically merges newlyGranted capabilities
+// into base while strictly preserving ALL grant restrictions:
+//   - AllowedTargets & RestrictTargets (including EMPTY intersection -> RestrictTargets=true, AllowedTargets=[])
+//   - MaxMutatingOps / AuthorizedSlotsByTool / AuthorizedSlotsByEffect & chained SharedSlotBudget
+//   - Earliest non-zero ExpiresAt (rejecting already-expired scopes)
+//   - WorkspaceRoot, SessionID, RequestID identity binding
+//   - RequireApprovalFor preserved for any effect not covered by newlyGranted
+//   - ApprovedCapabilities tracks ONLY explicitly approved capabilities (never global bypass!)
+func mergeGrantedScopePreservingRestrictions(
+	base ActionScope,
+	granted ActionScope,
+	hostCeiling ActionScope,
+	newlyGranted []ActionCapability,
+	now time.Time,
+) (ActionScope, error) {
+	if isActionScopeExpiredAt(hostCeiling, now) {
+		return base, fmt.Errorf("ACTION_SCOPE_EXPIRED: host ceiling expired at %s", hostCeiling.ExpiresAt.Format(time.RFC3339))
+	}
+	if isActionScopeExpiredAt(base, now) {
+		return base, fmt.Errorf("ACTION_SCOPE_EXPIRED: active scope expired at %s", base.ExpiresAt.Format(time.RFC3339))
+	}
+	if isActionScopeExpiredAt(granted, now) {
+		return base, fmt.Errorf("ACTION_SCOPE_EXPIRED: negotiated grant expired at %s", granted.ExpiresAt.Format(time.RFC3339))
+	}
+	if !sameScopeWorkspaceIdentity(base.WorkspaceRoot, granted.WorkspaceRoot) ||
+		!sameScopeWorkspaceIdentity(hostCeiling.WorkspaceRoot, granted.WorkspaceRoot) {
+		return base, fmt.Errorf("WORKSPACE_MISMATCH: negotiated grant workspace %q does not match scope workspace %q", granted.WorkspaceRoot, base.WorkspaceRoot)
+	}
+	if base.SessionID != "" && granted.SessionID != "" && base.SessionID != granted.SessionID {
+		return base, fmt.Errorf("SESSION_BINDING_MISMATCH: grant session %q != active session %q", granted.SessionID, base.SessionID)
+	}
+	if base.RequestID != "" && granted.RequestID != "" && base.RequestID != granted.RequestID {
+		return base, fmt.Errorf("REQUEST_BINDING_MISMATCH: grant request %q != active request %q", granted.RequestID, base.RequestID)
+	}
+
+	merged := cloneActionScope(base)
+	if merged.Capabilities == nil {
+		merged.Capabilities = make(map[ActionCapability]bool)
+	}
+	if merged.ApprovedCapabilities == nil {
+		merged.ApprovedCapabilities = make(map[ActionCapability]bool)
+		// Seed with already-approved capabilities if base previously held a task grant.
+		if base.TaskGrantApproved && len(base.ApprovedCapabilities) == 0 {
+			for c, ok := range base.EffectiveCapabilities() {
+				if ok {
+					merged.ApprovedCapabilities[c] = true
+				}
+			}
+		}
+	}
+	for _, c := range newlyGranted {
+		if hostCeiling.HasCapability(c) && granted.HasCapability(c) {
+			merged.Capabilities[c] = true
+			merged.ApprovedCapabilities[c] = true
+		}
+	}
+	if granted.DelegatedProjectWriteAuthorized && hostCeiling.HasCapability(CapProjectWrite) && hostCeiling.DelegatedProjectWriteAuthorized {
+		merged.DelegatedProjectWriteAuthorized = true
+		merged.ApprovedCapabilities[CapAgentDelegation] = true
+	}
+
+	// Preserve RequireApprovalFor: union any approval requirements from granted/hostCeiling
+	// and NEVER clear RequireApprovalFor for effects outside newlyGranted!
+	if len(base.RequireApprovalFor) > 0 || len(granted.RequireApprovalFor) > 0 || len(hostCeiling.RequireApprovalFor) > 0 {
+		reqApp := make(map[EffectKind]bool)
+		for eff, req := range hostCeiling.RequireApprovalFor {
+			if req {
+				reqApp[eff] = true
+			}
+		}
+		for eff, req := range base.RequireApprovalFor {
+			if req {
+				reqApp[eff] = true
+			}
+		}
+		for eff, req := range granted.RequireApprovalFor {
+			if req {
+				reqApp[eff] = true
+			}
+		}
+		if len(reqApp) > 0 {
+			merged.RequireApprovalFor = reqApp
+		}
+	}
+
+	// Mark TaskGrantApproved ONLY when there is at least one approved capability;
+	// tools.go strictly enforces ApprovedCapabilities + RequireApprovalFor per tool so
+	// TaskGrantApproved can NEVER bypass approval for ungranted or approval-gated effects!
+	if granted.TaskGrantApproved && len(merged.ApprovedCapabilities) > 0 {
+		merged.TaskGrantApproved = true
+	}
+
+	// Preserve AllowedTargets & RestrictTargets via strict intersection, including EMPTY intersection!
+	wsForTargets := merged.WorkspaceRoot
+	if wsForTargets == "" {
+		wsForTargets = hostCeiling.WorkspaceRoot
+	}
+	merged.AllowedTargets, merged.RestrictTargets = intersectTargetSlices(
+		wsForTargets,
+		base.AllowedTargets, base.RestrictTargets || len(base.AllowedTargets) > 0,
+		granted.AllowedTargets, granted.RestrictTargets || len(granted.AllowedTargets) > 0,
+	)
+	// Also re-intersect against hostCeiling targets so ceiling target restriction can never loosen.
+	merged.AllowedTargets, merged.RestrictTargets = intersectTargetSlices(
+		wsForTargets,
+		merged.AllowedTargets, merged.RestrictTargets,
+		hostCeiling.AllowedTargets, hostCeiling.RestrictTargets || len(hostCeiling.AllowedTargets) > 0,
+	)
+
+	// Preserve & narrow per-tool and per-effect quotas (MaxMutatingOps) and chain SharedSlotBudget
+	// so previously claimed slots are NEVER reset and child scopes share one aggregate quota!
+	merged.AuthorizedSlotsByTool = intersectToolSlotMaps(base.AuthorizedSlotsByTool, granted.AuthorizedSlotsByTool)
+	merged.AuthorizedSlotsByTool = intersectToolSlotMaps(merged.AuthorizedSlotsByTool, hostCeiling.AuthorizedSlotsByTool)
+	merged.AuthorizedSlotsByEffect = intersectEffectSlotMaps(base.AuthorizedSlotsByEffect, granted.AuthorizedSlotsByEffect)
+	merged.AuthorizedSlotsByEffect = intersectEffectSlotMaps(merged.AuthorizedSlotsByEffect, hostCeiling.AuthorizedSlotsByEffect)
+	if len(merged.AuthorizedSlotsByTool) > 0 || len(merged.AuthorizedSlotsByEffect) > 0 || base.sharedBudget != nil || granted.sharedBudget != nil {
+		parentBudget := base.sharedBudget
+		if parentBudget == nil {
+			parentBudget = granted.sharedBudget
+		}
+		merged.sharedBudget = newSharedSlotBudget(parentBudget, merged.AuthorizedSlotsByTool, merged.AuthorizedSlotsByEffect)
+	}
+
+	// Preserve earliest non-zero ExpiresAt across base, hostCeiling, and granted.
+	merged.ExpiresAt = earliestNonZeroTime(base.ExpiresAt, hostCeiling.ExpiresAt, granted.ExpiresAt)
+
+	// Preserve identity fields.
+	if merged.WorkspaceRoot == "" {
+		merged.WorkspaceRoot = hostCeiling.WorkspaceRoot
+	}
+	if merged.SessionID == "" {
+		merged.SessionID = hostCeiling.SessionID
+	}
+	if merged.RequestID == "" {
+		merged.RequestID = hostCeiling.RequestID
+	}
+
+	merged.SyncEffectsFromCapabilities()
+	if strings.TrimSpace(granted.Source) != "" && !strings.Contains(merged.Source, granted.Source) {
+		merged.Source = merged.Source + "+" + granted.Source
+	}
+	return merged, nil
+}
+
 // NegotiateCapabilities requests task-specific authorization for missingCaps (strictly
 // inside taskAuth.HostCeiling) via the existing host TaskAuthorizationHandler.
-// If approved, returns the monotonically merged TrustedTaskScope (clamped by HostCeiling).
-// If denied or unavailable, marks the requested capabilities denied for this run so the
-// user is never nagged repeatedly.
+// Checks revocation, context cancellation, and expiration both BEFORE and AFTER waiting
+// on authHandler. Preserves all grant restrictions (AllowedTargets including empty
+// intersection, MaxMutatingOps/SharedSlotBudget, ExpiresAt, RequireApprovalFor, workspace
+// & session/request bindings) and strictly tracks ApprovedCapabilities per capability.
 func (pn *PermissionNegotiator) NegotiateCapabilities(
 	ctx context.Context,
 	h *AgentRuntime,
 	taskAuth *TaskAuthorization,
 	req TaskAuthorizationRequest,
 ) (approved bool, newlyGranted []ActionCapability, err error) {
-	if pn == nil || h == nil || taskAuth == nil || pn.revoked {
+	if pn == nil || h == nil || taskAuth == nil || pn.IsRevoked() {
 		return false, nil, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, nil, ctx.Err()
+	}
+	nowBefore := time.Now()
+	if isActionScopeExpiredAt(taskAuth.HostCeiling, nowBefore) || isActionScopeExpiredAt(taskAuth.TrustedTaskScope, nowBefore) {
+		return false, nil, fmt.Errorf("ACTION_SCOPE_EXPIRED: cannot negotiate capabilities on expired scope")
 	}
 	if !taskAuth.AllowInteractiveUpgrade || strings.EqualFold(strings.TrimSpace(req.PermissionMode), "plan") {
 		return false, nil, nil
@@ -296,52 +492,64 @@ func (pn *PermissionNegotiator) NegotiateCapabilities(
 		return false, nil, nil
 	}
 
+	pn.mu.Lock()
+	if pn.revoked || pn.negotiatedCount >= maxPermissionNegotiationsPerRun {
+		pn.mu.Unlock()
+		return false, nil, nil
+	}
 	pn.negotiatedCount++
+	pn.mu.Unlock()
+
 	reqCopy := req
 	reqCopy.RequestedCapabilities = withinCeiling
 	grant, ok, authErr := authHandler(ctx, reqCopy)
+
+	// Re-check revocation, cancellation, and expiration AFTER waiting on authHandler!
+	if pn.IsRevoked() {
+		return false, nil, fmt.Errorf("PERMISSION_REVOKED: authorization revoked while awaiting approval")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, nil, ctx.Err()
+	}
+	nowAfter := time.Now()
+	if isActionScopeExpiredAt(taskAuth.HostCeiling, nowAfter) || isActionScopeExpiredAt(taskAuth.TrustedTaskScope, nowAfter) {
+		return false, nil, fmt.Errorf("ACTION_SCOPE_EXPIRED: scope expired while awaiting approval")
+	}
 	if authErr != nil || !ok {
+		pn.mu.Lock()
 		for _, c := range withinCeiling {
 			pn.deniedCaps[c] = true
 		}
+		pn.mu.Unlock()
 		return false, nil, authErr
 	}
 	if strings.TrimSpace(grant.Source) == "" {
 		grant.Source = "interactive_task_approval"
 	}
 
-	// Monotonically merge the newly approved HostTaskGrant into TrustedTaskScope,
-	// strictly clamped to HostCeiling so HostCeiling can NEVER be exceeded!
+	// Apply HostTaskGrant strictly within HostCeiling, then preserve all grant restrictions!
 	grantedScope := ApplyHostTaskGrantToCeiling(taskAuth.HostCeiling, grant)
-	merged := cloneActionScope(taskAuth.TrustedTaskScope)
-	if merged.Capabilities == nil {
-		merged.Capabilities = make(map[ActionCapability]bool)
+	if req.SessionID != "" {
+		grantedScope.SessionID = req.SessionID
+	}
+	if req.RequestID != "" {
+		grantedScope.RequestID = req.RequestID
 	}
 	for c, allow := range grantedScope.EffectiveCapabilities() {
-		if allow && taskAuth.HostCeiling.HasCapability(c) {
-			if !merged.Capabilities[c] {
-				newlyGranted = appendUniqueCapability(newlyGranted, c)
-			}
-			merged.Capabilities[c] = true
+		if allow && taskAuth.HostCeiling.HasCapability(c) && !taskAuth.TrustedTaskScope.HasCapability(c) {
+			newlyGranted = appendUniqueCapability(newlyGranted, c)
 		}
 	}
-	if grantedScope.DelegatedProjectWriteAuthorized && taskAuth.HostCeiling.HasCapability(CapProjectWrite) {
-		merged.DelegatedProjectWriteAuthorized = true
+	if len(newlyGranted) == 0 {
+		return false, nil, nil
 	}
-	if grantedScope.TaskGrantApproved {
-		merged.TaskGrantApproved = true
-	}
-	if len(grantedScope.AllowedTargets) > 0 && !merged.RestrictTargets && len(merged.AllowedTargets) == 0 {
-		merged.AllowedTargets = append([]string(nil), grantedScope.AllowedTargets...)
-		merged.RestrictTargets = grantedScope.RestrictTargets
-	}
-	merged.SyncEffectsFromCapabilities()
-	if strings.TrimSpace(grant.Source) != "" && !strings.Contains(merged.Source, grant.Source) {
-		merged.Source = merged.Source + "+" + grant.Source
+	merged, mergeErr := mergeGrantedScopePreservingRestrictions(taskAuth.TrustedTaskScope, grantedScope, taskAuth.HostCeiling, newlyGranted, nowAfter)
+	if mergeErr != nil {
+		return false, nil, mergeErr
 	}
 	taskAuth.TrustedTaskScope = merged
 	taskAuth.HasExplicitTaskGrant = true
-	return len(newlyGranted) > 0, newlyGranted, nil
+	return true, newlyGranted, nil
 }
 
 // RequiredCapabilitiesForToolBatch collects the unique non-read capabilities required by
@@ -391,31 +599,15 @@ func (h *AgentRuntime) MissingCapabilitiesForToolBatch(
 }
 
 // applyNegotiatedCapabilitiesToScope monotonically merges newly approved HostCeiling
-// capabilities into an active ActionScope without ever exceeding hostCeiling.
+// capabilities into an active ActionScope while strictly preserving ALL grant restrictions
+// (targets including empty intersection, slot quotas/SharedSlotBudget, expiry, workspace/session
+// bindings, RequireApprovalFor, and per-capability ApprovedCapabilities).
 func applyNegotiatedCapabilitiesToScope(active ActionScope, trusted ActionScope, hostCeiling ActionScope, newlyGranted []ActionCapability) ActionScope {
-	merged := cloneActionScope(active)
-	if merged.Capabilities == nil {
-		merged.Capabilities = make(map[ActionCapability]bool)
+	merged, err := mergeGrantedScopePreservingRestrictions(active, trusted, hostCeiling, newlyGranted, time.Now())
+	if err != nil {
+		// Fail closed: keep active scope unchanged when grant invariants fail!
+		return active
 	}
-	for _, c := range newlyGranted {
-		if hostCeiling.HasCapability(c) && trusted.HasCapability(c) {
-			merged.Capabilities[c] = true
-		}
-	}
-	if trusted.DelegatedProjectWriteAuthorized && hostCeiling.HasCapability(CapProjectWrite) {
-		merged.DelegatedProjectWriteAuthorized = true
-	}
-	if trusted.TaskGrantApproved {
-		merged.TaskGrantApproved = true
-	}
-	if trusted.RestrictTargets && len(trusted.AllowedTargets) > 0 && !merged.RestrictTargets {
-		merged.RestrictTargets = true
-		merged.AllowedTargets = append([]string(nil), trusted.AllowedTargets...)
-	}
-	if strings.TrimSpace(trusted.Source) != "" && !strings.Contains(merged.Source, "interactive_task_approval") {
-		merged.Source = merged.Source + "+negotiated"
-	}
-	merged.SyncEffectsFromCapabilities()
 	return merged
 }
 

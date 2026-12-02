@@ -818,6 +818,7 @@ type ActionScope struct {
 	AllowReadOnlySubagent           bool                      `json:"allowReadOnlySubagent,omitempty"`
 	DelegatedProjectWriteAuthorized bool                      `json:"delegatedProjectWriteAuthorized,omitempty"`
 	TaskGrantApproved               bool                      `json:"taskGrantApproved,omitempty"`
+	ApprovedCapabilities            map[ActionCapability]bool `json:"approvedCapabilities,omitempty"`
 	AuthorizedSlotsByTool           map[string]int            `json:"authorizedSlotsByTool,omitempty"`
 	AuthorizedSlotsByEffect         map[EffectKind]int        `json:"authorizedSlotsByEffect,omitempty"`
 }

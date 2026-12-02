@@ -1135,6 +1135,16 @@ func ApplyHostTaskGrantToCeiling(hostCeiling ActionScope, grant HostTaskGrant) A
 	out.Capabilities = wanted
 	out.DelegatedProjectWriteAuthorized = hostCeiling.DelegatedProjectWriteAuthorized && wanted[CapAgentDelegation] && rawGrantWantsProjectWrite
 	out.TaskGrantApproved = true
+	approvedCaps := make(map[ActionCapability]bool, len(grant.Capabilities))
+	for _, c := range grant.Capabilities {
+		if ceilCaps[c] {
+			approvedCaps[c] = true
+		}
+	}
+	if ceilCaps[CapProjectRead] {
+		approvedCaps[CapProjectRead] = true
+	}
+	out.ApprovedCapabilities = approvedCaps
 	out.RequireApprovalFor = nil
 	out.SyncEffectsFromCapabilities()
 	if len(grant.TargetFiles) > 0 && !grant.AllowAllWorkspaceTargets {
@@ -1570,6 +1580,7 @@ func cloneActionScope(s ActionScope) ActionScope {
 	out.AllowedTargets = append([]string(nil), s.AllowedTargets...)
 	out.AllowedEffects = maps.Clone(s.AllowedEffects)
 	out.Capabilities = maps.Clone(s.Capabilities)
+	out.ApprovedCapabilities = maps.Clone(s.ApprovedCapabilities)
 	out.RequireApprovalFor = maps.Clone(s.RequireApprovalFor)
 	out.ExpectedFileSHA256 = maps.Clone(s.ExpectedFileSHA256)
 	out.AuthorizedSlotsByTool = maps.Clone(s.AuthorizedSlotsByTool)
@@ -1683,6 +1694,15 @@ func IntersectChildActionScope(parent ActionScope, childDefault ActionScope, chi
 	child.Capabilities = mergedCaps
 	child.DelegatedProjectWriteAuthorized = false
 	child.TaskGrantApproved = parent.TaskGrantApproved && (len(parent.RequireApprovalFor) == 0)
+	if len(parent.ApprovedCapabilities) > 0 {
+		childApproved := make(map[ActionCapability]bool, len(mergedCaps))
+		for c, ok := range mergedCaps {
+			if ok && (parent.ApprovedCapabilities[c] || (c == CapProjectWrite && parent.DelegatedProjectWriteAuthorized && parent.ApprovedCapabilities[CapAgentDelegation])) {
+				childApproved[c] = true
+			}
+		}
+		child.ApprovedCapabilities = childApproved
+	}
 	child.SyncEffectsFromCapabilities()
 
 	for k := range child.AllowedEffects {

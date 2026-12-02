@@ -298,9 +298,10 @@ func TestM3_GoalLedger_ExactIncident_10ItemsToday_ToolDefault5_FollowUpContinuat
 			if strings.Contains(u, "page=1") {
 				for i := 1; i <= 3; i++ {
 					recs = append(recs, HostStructuredEvidenceRecord{
-						Identity:  fmt.Sprintf("org/item-%d", i),
-						URL:       fmt.Sprintf("https://example.org/items/%d", i),
-						CreatedAt: "2026-12-02T03:00:00Z",
+						Identity:     fmt.Sprintf("org/item-%d", i),
+						URL:          fmt.Sprintf("https://example.org/items/%d", i),
+						ResourceType: "repository",
+						CreatedAt:    "2026-12-02T03:00:00Z",
 					})
 				}
 				metaJSON, _ := json.Marshal(map[string]any{
@@ -317,9 +318,10 @@ func TestM3_GoalLedger_ExactIncident_10ItemsToday_ToolDefault5_FollowUpContinuat
 			// Page 2: 1 duplicate (item-3) + 7 brand new items (item-4..item-10)
 			for i := 3; i <= 10; i++ {
 				recs = append(recs, HostStructuredEvidenceRecord{
-					Identity:  fmt.Sprintf("org/item-%d", i),
-					URL:       fmt.Sprintf("https://example.org/items/%d", i),
-					CreatedAt: "2026-12-02T04:00:00Z",
+					Identity:     fmt.Sprintf("org/item-%d", i),
+					URL:          fmt.Sprintf("https://example.org/items/%d", i),
+					ResourceType: "repository",
+					CreatedAt:    "2026-12-02T04:00:00Z",
 				})
 			}
 			metaJSON, _ := json.Marshal(map[string]any{
@@ -422,14 +424,14 @@ func TestM3_GoalLedger_NonGitHubHoldouts_DomainAgnostic(t *testing.T) {
 			timeWindow:   "2026-12-02",
 			timezone:     "UTC",
 			batch1: []HostStructuredEvidenceRecord{
-				{Identity: "arxiv:2612.00001", URL: "https://arxiv.org/abs/2612.00001", PublishedAt: "2026-12-02T01:00:00Z"},
-				{Identity: "arxiv:2612.00002", URL: "https://arxiv.org/abs/2612.00002", PublishedAt: "2026-12-02T02:00:00Z"},
+				{Identity: "arxiv:2612.00001", URL: "https://arxiv.org/abs/2612.00001", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T01:00:00Z"},
+				{Identity: "arxiv:2612.00002", URL: "https://arxiv.org/abs/2612.00002", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T02:00:00Z"},
 			},
 			batch2: []HostStructuredEvidenceRecord{
-				{Identity: "arxiv:2612.00003", URL: "https://arxiv.org/abs/2612.00003", PublishedAt: "2026-12-02T03:00:00Z"},
-				{Identity: "arxiv:2612.00004", URL: "https://arxiv.org/abs/2612.00004", PublishedAt: "2026-12-02T04:00:00Z"},
-				{Identity: "arxiv:2612.00005", URL: "https://arxiv.org/abs/2612.00005", PublishedAt: "2026-12-02T05:00:00Z"},
-				{Identity: "arxiv:2612.00006", URL: "https://arxiv.org/abs/2612.00006", PublishedAt: "2026-12-02T06:00:00Z"},
+				{Identity: "arxiv:2612.00003", URL: "https://arxiv.org/abs/2612.00003", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T03:00:00Z"},
+				{Identity: "arxiv:2612.00004", URL: "https://arxiv.org/abs/2612.00004", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T04:00:00Z"},
+				{Identity: "arxiv:2612.00005", URL: "https://arxiv.org/abs/2612.00005", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T05:00:00Z"},
+				{Identity: "arxiv:2612.00006", URL: "https://arxiv.org/abs/2612.00006", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T06:00:00Z"},
 			},
 		},
 		{
@@ -439,12 +441,12 @@ func TestM3_GoalLedger_NonGitHubHoldouts_DomainAgnostic(t *testing.T) {
 			timeWindow:   "last_7_days",
 			timezone:     "UTC",
 			batch1: []HostStructuredEvidenceRecord{
-				{Identity: "@acme/router", PublishedAt: "2026-12-01T10:00:00Z"},
+				{Identity: "@acme/router", ResourceType: "npm_package", PublishedAt: "2026-12-01T10:00:00Z"},
 			},
 			batch2: []HostStructuredEvidenceRecord{
-				{Identity: "@acme/store", PublishedAt: "2026-12-01T11:00:00Z"},
-				{Identity: "@acme/cli", PublishedAt: "2026-12-01T12:00:00Z"},
-				{Identity: "@acme/sdk", PublishedAt: "2026-12-01T13:00:00Z"},
+				{Identity: "@acme/store", ResourceType: "npm_package", PublishedAt: "2026-12-01T11:00:00Z"},
+				{Identity: "@acme/cli", ResourceType: "npm_package", PublishedAt: "2026-12-01T12:00:00Z"},
+				{Identity: "@acme/sdk", ResourceType: "npm_package", PublishedAt: "2026-12-01T13:00:00Z"},
 			},
 		},
 		{
@@ -454,13 +456,13 @@ func TestM3_GoalLedger_NonGitHubHoldouts_DomainAgnostic(t *testing.T) {
 			timeWindow:   "last_30_days",
 			timezone:     "America/New_York",
 			batch1: []HostStructuredEvidenceRecord{
-				{Identity: "NCT06000001", URL: "https://clinicaltrials.gov/study/NCT06000001", PublishedAt: "2026-11-25T10:00:00Z"},
-				{Identity: "NCT06000002", URL: "https://clinicaltrials.gov/study/NCT06000002", PublishedAt: "2026-11-26T10:00:00Z"},
+				{Identity: "NCT06000001", URL: "https://clinicaltrials.gov/study/NCT06000001", ResourceType: "clinical_trial", PublishedAt: "2026-11-25T10:00:00Z"},
+				{Identity: "NCT06000002", URL: "https://clinicaltrials.gov/study/NCT06000002", ResourceType: "clinical_trial", PublishedAt: "2026-11-26T10:00:00Z"},
 			},
 			batch2: []HostStructuredEvidenceRecord{
-				{Identity: "NCT06000003", URL: "https://clinicaltrials.gov/study/NCT06000003", PublishedAt: "2026-11-27T10:00:00Z"},
-				{Identity: "NCT06000004", URL: "https://clinicaltrials.gov/study/NCT06000004", PublishedAt: "2026-11-28T10:00:00Z"},
-				{Identity: "NCT06000005", URL: "https://clinicaltrials.gov/study/NCT06000005", PublishedAt: "2026-11-29T10:00:00Z"},
+				{Identity: "NCT06000003", URL: "https://clinicaltrials.gov/study/NCT06000003", ResourceType: "clinical_trial", PublishedAt: "2026-11-27T10:00:00Z"},
+				{Identity: "NCT06000004", URL: "https://clinicaltrials.gov/study/NCT06000004", ResourceType: "clinical_trial", PublishedAt: "2026-11-28T10:00:00Z"},
+				{Identity: "NCT06000005", URL: "https://clinicaltrials.gov/study/NCT06000005", ResourceType: "clinical_trial", PublishedAt: "2026-11-29T10:00:00Z"},
 			},
 		},
 	}
@@ -685,9 +687,9 @@ func TestM3_GoalLedger_RevisionSwitchCancelAndResume(t *testing.T) {
 	l.RecordTurnEvidence(nil, &HostStructuredEvidenceLedger{
 		HostObserved: true,
 		Records: []HostStructuredEvidenceRecord{
-			{Identity: "arxiv:1", URL: "https://arxiv.org/abs/1", PublishedAt: "2026-12-02T01:00:00Z"},
-			{Identity: "arxiv:2", URL: "https://arxiv.org/abs/2", PublishedAt: "2026-12-02T02:00:00Z"},
-			{Identity: "arxiv:3", URL: "https://arxiv.org/abs/3", PublishedAt: "2026-12-02T03:00:00Z"},
+			{Identity: "arxiv:1", URL: "https://arxiv.org/abs/1", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T01:00:00Z"},
+			{Identity: "arxiv:2", URL: "https://arxiv.org/abs/2", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T02:00:00Z"},
+			{Identity: "arxiv:3", URL: "https://arxiv.org/abs/3", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T03:00:00Z"},
 		},
 	}, ws, true)
 
@@ -810,12 +812,14 @@ func TestM3_GoalLedger_CompactionPreservesConstraintsAndEvidence(t *testing.T) {
 		},
 		EffectiveScope: scope,
 	})
+	refCompactNow := time.Date(2026, 12, 2, 12, 0, 0, 0, time.FixedZone("+07:00", 7*3600))
+	ledger.ReferenceTime = &refCompactNow
 	ledger.RecordTurnEvidence(nil, &HostStructuredEvidenceLedger{
 		HostObserved: true,
 		Records: []HostStructuredEvidenceRecord{
-			{Identity: "arxiv:2612.10001", URL: "https://arxiv.org/abs/2612.10001", PublishedAt: "2026-12-02T01:00:00Z"},
-			{Identity: "arxiv:2612.10002", URL: "https://arxiv.org/abs/2612.10002", PublishedAt: "2026-12-02T02:00:00Z"},
-			{Identity: "arxiv:2612.10003", URL: "https://arxiv.org/abs/2612.10003", PublishedAt: "2026-12-02T03:00:00Z"},
+			{Identity: "arxiv:2612.10001", URL: "https://arxiv.org/abs/2612.10001", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T01:00:00Z"},
+			{Identity: "arxiv:2612.10002", URL: "https://arxiv.org/abs/2612.10002", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T02:00:00Z"},
+			{Identity: "arxiv:2612.10003", URL: "https://arxiv.org/abs/2612.10003", ResourceType: "arxiv_paper", PublishedAt: "2026-12-02T03:00:00Z"},
 		},
 	}, "/ws", true)
 
