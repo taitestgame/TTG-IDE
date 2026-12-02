@@ -117,6 +117,9 @@ func newFixTestRuntime(t *testing.T, serverURL, providerID, transport string) (*
 	}
 	cfg.APIKey = "offline-test-key"
 	cfg.ERTBToolTransport = transport
+	if strings.EqualFold(strings.TrimSpace(transport), "text") || strings.TrimSpace(transport) == "" {
+		cfg.ERTBCanaryEnabled = true
+	}
 	cfg.MaxTurns = 8
 	cfg.TokenLimit = 200000
 	regNames := make([]string, 0)

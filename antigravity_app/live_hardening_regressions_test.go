@@ -28,6 +28,9 @@ func bootScriptedHardeningApp(t *testing.T, ws, baseURL, transport, permMode str
 	t.Setenv("HOME", profile)
 	t.Setenv("TTG_EXPERIMENT_STATE_ROOT", t.TempDir())
 	t.Setenv("TTG_ASSISTANT_TEST", "1")
+	if strings.EqualFold(strings.TrimSpace(transport), "text") {
+		t.Setenv("ERTB_CANARY_ENABLED", "true")
+	}
 
 	app := NewApp()
 	if err := app.SetWorkspace(ws); err != nil {

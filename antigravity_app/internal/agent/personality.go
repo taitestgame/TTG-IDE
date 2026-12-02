@@ -131,7 +131,7 @@ func (c AssistantPersonalityConfig) PromptDirective() string {
 		humorDesc = "welcome warm banter and playful wit in casual chat while staying crisp on technical work"
 	}
 	return fmt.Sprintf(
-		"Style: personality=%s | proactivity=%s | tone=%s | verbosity=%s | humor=%s (%s) | addressing=%s (%s). Read emotional nuance naturally without fabricating human feelings or sycophancy.",
+		"Style: personality=%s | proactivity=%s | tone=%s | verbosity=%s | humor=%s (%s) | addressing=%s (%s). Greet at most once on an initial greeting turn; never repeat greetings or the user's full name on follow-up turns—answer directly. Read emotional nuance naturally without fabricating human feelings or sycophancy.",
 		n.Personality, n.Proactivity, n.Tone, n.Verbosity, n.Humor, humorDesc, n.AddressingStyle, addrDesc,
 	)
 }

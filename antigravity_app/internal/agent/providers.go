@@ -1587,13 +1587,13 @@ func (h *AgentRuntime) callModelWithConfigRaw(ctx context.Context, sessionID str
 					globalProviderLimiter.ObserveRateLimitScope(scope, 3*time.Second)
 				}
 			}
-			if err == nil && output != nil && strings.EqualFold(strings.TrimSpace(cfg.ERTBToolTransport), "native") {
+			if err == nil && output != nil && isNativeToolTransport(cfg) {
 				if envelopeErr := validateNativeCallIdentity(output.ToolCalls); envelopeErr != nil {
 					output.ToolCalls = nil
 					err = envelopeErr
 				}
 			}
-			if err == nil && output != nil && strings.EqualFold(strings.TrimSpace(cfg.ERTBToolTransport), "native") {
+			if err == nil && output != nil && isNativeToolTransport(cfg) {
 				hasTextualDirectives := output.ERTBWire != ""
 				hasPureMalformedDirective := output.ProtocolError != "" && len(output.ToolCalls) == 0 && strings.TrimSpace(output.ContentText) == ""
 				if hasTextualDirectives {
@@ -1858,8 +1858,24 @@ func anthropicHTTPClient(cfg AgentRuntimeConfig) *http.Client {
 	return newModelHTTPClient(context.Background(), cfg, cfg.BaseURL, timeout)
 }
 
+func collectToolErrorMap(messages []map[string]any) map[string]bool {
+	out := make(map[string]bool)
+	for _, m := range messages {
+		if role, _ := m["role"].(string); role != "tool" {
+			continue
+		}
+		if id, _ := m["tool_call_id"].(string); strings.TrimSpace(id) != "" {
+			if isErr, ok := m["is_error"].(bool); ok && isErr {
+				out[id] = true
+			}
+		}
+	}
+	return out
+}
+
 // [anthropicRequestBody] Tác dụng: Xử lý nghiệp vụ anthropic request body | Gọi tới: formatOpenAIMessages, DefaultOutputTokenLimit, anthropicContent, mergeUserContent, json.Unmarshal, ApplyAnthropicThinking.
 func anthropicRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]any, requireToolChoice bool) (map[string]any, error) {
+	toolErrors := collectToolErrorMap(messages)
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
 	messages = formatOpenAIMessages(messages, useNativeTools, cfg.WorkspaceRoot)
@@ -1914,6 +1930,9 @@ func anthropicRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]a
 				continue
 			}
 			block := map[string]any{"type": "tool_result", "tool_use_id": id, "content": fmt.Sprint(content)}
+			if isErr, ok := message["is_error"].(bool); (ok && isErr) || toolErrors[id] {
+				block["is_error"] = true
+			}
 			if len(apiMessages) > 0 && apiMessages[len(apiMessages)-1]["role"] == "user" {
 				previous := apiMessages[len(apiMessages)-1]
 				previous["content"] = append(previous["content"].([]any), block)
@@ -1936,9 +1955,16 @@ func anthropicRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]a
 			if fn == nil {
 				continue
 			}
-			native := map[string]any{"name": fn["name"], "input_schema": fn["parameters"]}
+			inputSchema := fn["parameters"]
+			if inputSchema == nil {
+				inputSchema = map[string]any{"type": "object", "properties": map[string]any{}}
+			}
+			native := map[string]any{"name": fn["name"], "input_schema": inputSchema}
 			if desc, ok := fn["description"]; ok {
 				native["description"] = desc
+			}
+			if strict, ok := fn["strict"].(bool); ok && strict {
+				native["strict"] = true
 			}
 			nativeTools = append(nativeTools, native)
 		}
@@ -2026,7 +2052,9 @@ func readAnthropicEventStream(ctx context.Context, sessionID string, body io.Rea
 }
 
 func readAnthropicEventStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
-	acc := NewStreamAccumulator(sessionID, callbacks.emit)
+	ertbActive := len(ertbActiveOpt) > 0 && ertbActiveOpt[0]
+	acc := NewStreamAccumulatorForTransport(sessionID, callbacks.emit, ertbActive)
+	acc.requireNativeIdentity = !ertbActive
 	blocks := make(map[int]map[string]any)
 	var eventName string
 	var data strings.Builder
@@ -2183,10 +2211,6 @@ func readAnthropicEventStreamWithCapture(ctx context.Context, sessionID string, 
 	content, thinking, calls, raw, err := acc.Finalize()
 	if err != nil {
 		return nil, err
-	}
-	ertbActive := true
-	if len(ertbActiveOpt) > 0 {
-		ertbActive = ertbActiveOpt[0]
 	}
 	norm := normalizeProviderModelOutput(ctx, content, thinking, calls, ertbActive, raw)
 	raw = norm.RawMessage
@@ -2439,6 +2463,7 @@ func callGeminiNative(ctx context.Context, sessionID string, cfg AgentRuntimeCon
 
 // [geminiRequestBody] Tác dụng: Xử lý nghiệp vụ gemini request body | Gọi tới: geminiRequiresToolCallIDs, formatOpenAIMessages, geminiContentParts, json.Unmarshal, geminiThoughtSignature, geminiFunctionResponse, sanitizeGeminiSchema, ApplyGeminiThinking.
 func geminiRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]any, requireToolChoice bool) (map[string]any, error) {
+	toolErrors := collectToolErrorMap(messages)
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
 	formatted := formatOpenAIMessages(messages, useNativeTools, cfg.WorkspaceRoot)
@@ -2500,7 +2525,11 @@ func geminiRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]any,
 						if !includeToolIDs {
 							delete(functionCall, "id")
 						}
-						parts = append(parts, map[string]any{"functionCall": functionCall, "thoughtSignature": geminiThoughtSignature(call["extra_content"])})
+						part := map[string]any{"functionCall": functionCall}
+						if sig := geminiThoughtSignature(call["extra_content"]); sig != "" {
+							part["thoughtSignature"] = sig
+						}
+						parts = append(parts, part)
 					}
 				}
 			}
@@ -2521,7 +2550,13 @@ func geminiRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]any,
 			if name == "" {
 				return nil, fmt.Errorf("Gemini tool result %q has no matching function call", id)
 			}
-			response := map[string]any{"name": name, "response": geminiFunctionResponse(message["content"])}
+			respPayload := geminiFunctionResponse(message["content"])
+			if isErr, ok := message["is_error"].(bool); (ok && isErr) || toolErrors[id] {
+				if _, hasErr := respPayload["error"]; !hasErr {
+					respPayload["is_error"] = true
+				}
+			}
+			response := map[string]any{"name": name, "response": respPayload}
 			if includeToolIDs && id != "" {
 				response["id"] = id
 			}
@@ -2780,9 +2815,10 @@ func readGeminiEventStream(ctx context.Context, sessionID string, source io.Read
 }
 
 func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, source io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
+	ertbActive := len(ertbActiveOpt) > 0 && ertbActiveOpt[0]
 	output := &ParsedModelOutput{RawMessage: map[string]any{}, Usage: &ModelUsage{}}
 	reqMode, _ := TurnOutputModeFromContext(ctx)
-	streamFilter := newIncrementalStreamFilterWithMode(reqMode)
+	streamFilter := newIncrementalStreamFilterForTransport(reqMode, ertbActive)
 	var contentBuf, thinkingBuf strings.Builder
 	scanner := bufio.NewScanner(source)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
@@ -2843,10 +2879,8 @@ func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, sou
 	output.ContentText = contentBuf.String()
 	output.ThinkingText = thinkingBuf.String()
 	syncCapture(false)
-	_ = streamFilter.ertbGateway.Finalize()
-	ertbActive := true
-	if len(ertbActiveOpt) > 0 {
-		ertbActive = ertbActiveOpt[0]
+	if streamFilter.ertbGateway != nil {
+		_ = streamFilter.ertbGateway.Finalize()
 	}
 	norm := normalizeProviderModelOutput(ctx, output.ContentText, output.ThinkingText, calls, ertbActive, map[string]any{"role": "assistant"})
 	output.TurnProposal = norm.TurnProposal
@@ -3060,7 +3094,16 @@ func (openAIResponsesProvider) Supports(cfg AgentRuntimeConfig) bool {
 	if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/responses") {
 		return true
 	}
-	return strings.EqualFold(u.Hostname(), "api.openai.com") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(cfg.Model)), "gpt-5")
+	if !strings.EqualFold(u.Hostname(), "api.openai.com") {
+		return false
+	}
+	model := strings.ToLower(strings.TrimSpace(cfg.Model))
+	return strings.HasPrefix(model, "gpt-5") ||
+		strings.HasPrefix(model, "gpt-4.1") ||
+		strings.HasPrefix(model, "gpt-4o") ||
+		strings.HasPrefix(model, "o1") ||
+		strings.HasPrefix(model, "o3") ||
+		strings.HasPrefix(model, "o4")
 }
 
 // [openAIResponsesProvider.Complete] Tác dụng: Xử lý nghiệp vụ complete | Gọi tới: callOpenAIResponses.
@@ -3279,6 +3322,47 @@ func responsesContent(content any, role string) []map[string]any {
 	return result
 }
 
+// isStrictCompatibleToolSchema returns true when a JSON Schema object satisfies OpenAI's
+// strict function calling requirements (additionalProperties: false and every property listed
+// in required), so strict: true is enabled safely without rejecting tools with optional fields.
+func isStrictCompatibleToolSchema(raw any) bool {
+	schema, ok := raw.(map[string]any)
+	if !ok || schema == nil {
+		return false
+	}
+	ap, hasAP := schema["additionalProperties"]
+	if !hasAP {
+		return false
+	}
+	apBool, ok := ap.(bool)
+	if !ok || apBool {
+		return false
+	}
+	props, _ := schema["properties"].(map[string]any)
+	if len(props) == 0 {
+		return true
+	}
+	reqSet := make(map[string]bool)
+	switch req := schema["required"].(type) {
+	case []string:
+		for _, k := range req {
+			reqSet[k] = true
+		}
+	case []any:
+		for _, item := range req {
+			if k, ok := item.(string); ok {
+				reqSet[k] = true
+			}
+		}
+	}
+	for k := range props {
+		if !reqSet[k] {
+			return false
+		}
+	}
+	return true
+}
+
 // [responsesTools] Tác dụng: Xử lý nghiệp vụ responses danh sách công cụ (Tools) | Tệp: internal/agent/providers.go.
 func responsesTools(tools []map[string]any) []map[string]any {
 	result := make([]map[string]any, 0, len(tools))
@@ -3292,6 +3376,16 @@ func responsesTools(tools []map[string]any) []map[string]any {
 			if value, exists := function[key]; exists {
 				converted[key] = value
 			}
+		}
+		if converted["parameters"] == nil {
+			converted["parameters"] = map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			}
+		}
+		if _, hasStrict := converted["strict"]; !hasStrict && isStrictCompatibleToolSchema(converted["parameters"]) {
+			converted["strict"] = true
 		}
 		result = append(result, converted)
 	}
@@ -3338,6 +3432,8 @@ func readOpenAIResponsesStream(ctx context.Context, sessionID string, body io.Re
 }
 
 func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
+	ertbActive := len(ertbActiveOpt) > 0 && ertbActiveOpt[0]
+	reqMode, _ := TurnOutputModeFromContext(ctx)
 	var text strings.Builder
 	var thinking strings.Builder
 	streamCalls := make(map[string]*streamedResponseToolCall)
@@ -3364,7 +3460,7 @@ func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string,
 	}
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 64*1024), 5*1024*1024)
-	respStreamFilter := newIncrementalStreamFilter()
+	respStreamFilter := newIncrementalStreamFilterForTransport(reqMode, ertbActive)
 	for scanner.Scan() {
 		select {
 		case <-ctx.Done():
@@ -3401,6 +3497,10 @@ func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string,
 				respStreamFilter.Ingest(delta)
 				if respStreamFilter.HasVisibleOutput() {
 					callbacks.emit("token", sessionID, delta)
+					callbacks.emit("content_stream", sessionID, map[string]any{
+						"delta": delta,
+						"full":  respStreamFilter.VisibleStream(),
+					})
 				}
 			}
 		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
@@ -3414,8 +3514,12 @@ func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string,
 			if item["type"] == "function_call" {
 				itemID, _ := item["id"].(string)
 				call := getStreamedResponseToolCall(streamCalls, &streamCallOrder, itemID)
-				call.callID, _ = item["call_id"].(string)
-				call.name, _ = item["name"].(string)
+				if cid, _ := item["call_id"].(string); strings.TrimSpace(cid) != "" {
+					call.callID = cid
+				}
+				if name, _ := item["name"].(string); strings.TrimSpace(name) != "" {
+					call.name = name
+				}
 				if arguments, ok := item["arguments"].(string); ok && arguments != "" {
 					call.arguments = arguments
 				}
@@ -3486,10 +3590,6 @@ func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string,
 			return nil, err
 		}
 		rawMessage["tool_calls"] = calls
-	}
-	ertbActive := true
-	if len(ertbActiveOpt) > 0 {
-		ertbActive = ertbActiveOpt[0]
 	}
 	norm := normalizeProviderModelOutput(ctx, content, thinking.String(), calls, ertbActive, rawMessage)
 	calls = norm.ToolCalls
@@ -3694,7 +3794,10 @@ type rawToolCallDelta struct {
 // code fences, inline code spans, blockquotes, and ERTB directives before feeding the SINGLE
 // stateful ertb.ERTBStreamingGateway. Zero parallel parsers or full-buffer re-scans.
 type incrementalStreamFilter struct {
-	ertbGateway *ertb.ERTBStreamingGateway
+	ertbEnabled   bool
+	ertbGateway   *ertb.ERTBStreamingGateway
+	nativeBuf     strings.Builder
+	nativeVisible bool
 
 	// Stage 1: incremental <think>/<thought>/<thinking> tag isolation
 	inThinkCloseTag string
@@ -3717,14 +3820,25 @@ type incrementalStreamFilter struct {
 }
 
 func newIncrementalStreamFilter() *incrementalStreamFilter {
-	return newIncrementalStreamFilterWithMode(ertb.OutputModeAuto)
+	return newIncrementalStreamFilterForTransport(ertb.OutputModeAuto, true)
 }
 
 func newIncrementalStreamFilterWithMode(mode ertb.OutputMode) *incrementalStreamFilter {
-	return &incrementalStreamFilter{
-		ertbGateway: ertb.NewERTBStreamingGatewayWithMode(mode),
+	return newIncrementalStreamFilterForTransport(mode, true)
+}
+
+// newIncrementalStreamFilterForTransport creates an O(N) incremental SSE filter.
+// When ertbEnabled is false (Native JSON Tool Calling mode), ertbGateway is NEVER
+// instantiated or called — streaming only strips <think> and <turn_contract> tags.
+func newIncrementalStreamFilterForTransport(mode ertb.OutputMode, ertbEnabled bool) *incrementalStreamFilter {
+	f := &incrementalStreamFilter{
+		ertbEnabled: ertbEnabled,
 		atLineStart: true,
 	}
+	if ertbEnabled {
+		f.ertbGateway = ertb.NewERTBStreamingGatewayWithMode(mode)
+	}
+	return f
 }
 
 var thinkOpenTags = []struct {
@@ -3865,7 +3979,22 @@ func (f *incrementalStreamFilter) isTurnContractProtected() bool {
 }
 
 func (f *incrementalStreamFilter) feedGatewayBytes(b []byte) {
-	if len(b) == 0 || f.ertbGateway == nil {
+	if len(b) == 0 {
+		return
+	}
+	if !f.ertbEnabled {
+		f.nativeBuf.Write(b)
+		if !f.nativeVisible {
+			for _, ch := range b {
+				if ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' {
+					f.nativeVisible = true
+					break
+				}
+			}
+		}
+		return
+	}
+	if f.ertbGateway == nil {
 		return
 	}
 	f.ertbGateway.IngestChunk(string(b))
@@ -4078,11 +4207,23 @@ func (f *incrementalStreamFilter) ingestAfterThinking(data []byte) {
 }
 
 func (f *incrementalStreamFilter) HasVisibleOutput() bool {
-	return f != nil && f.ertbGateway != nil && f.ertbGateway.HasVisibleUIOutput()
+	if f == nil {
+		return false
+	}
+	if !f.ertbEnabled {
+		return f.nativeVisible
+	}
+	return f.ertbGateway != nil && f.ertbGateway.HasVisibleUIOutput()
 }
 
 func (f *incrementalStreamFilter) VisibleStream() string {
-	if f == nil || f.ertbGateway == nil {
+	if f == nil {
+		return ""
+	}
+	if !f.ertbEnabled {
+		return f.nativeBuf.String()
+	}
+	if f.ertbGateway == nil {
 		return ""
 	}
 	return f.ertbGateway.VisibleUIStream()
@@ -4117,7 +4258,13 @@ type StreamAccumulator struct {
 // NewStreamAccumulator khởi tạo bộ tích lũy stream
 // [NewStreamAccumulator] Tác dụng: Khởi tạo đối tượng mới cho luồng dữ liệu SSE Stream accumulator | Tệp: internal/agent/providers.go.
 func NewStreamAccumulator(activeSessID string, emit func(evtType string, sessionID string, payload any)) *StreamAccumulator {
-	sf := newIncrementalStreamFilter()
+	return NewStreamAccumulatorForTransport(activeSessID, emit, true)
+}
+
+// NewStreamAccumulatorForTransport creates a StreamAccumulator scoped to the active transport.
+// When ertbActive is false (Native mode), no ERTBStreamingGateway is instantiated or called.
+func NewStreamAccumulatorForTransport(activeSessID string, emit func(evtType string, sessionID string, payload any), ertbActive bool) *StreamAccumulator {
+	sf := newIncrementalStreamFilterForTransport(ertb.OutputModeAuto, ertbActive)
 	return &StreamAccumulator{
 		byIndex:      make(map[int]*rawToolCallDelta),
 		byID:         make(map[string]*rawToolCallDelta),
@@ -5037,8 +5184,10 @@ func runtimeConfigForFallback(current AgentRuntimeConfig, model MultiAIConfig, r
 	if model.Timeouts != nil {
 		current.Timeouts = *model.Timeouts
 	}
-	if model.ToolTransport == "native" || model.ToolTransport == "text" {
+	if model.ToolTransport == "native" || (model.ToolTransport == "text" && IsERTBCanaryEnabled(current)) {
 		current.ERTBToolTransport = model.ToolTransport
+	} else {
+		current.ERTBToolTransport = "native"
 	}
 	current.AssistantPromptProfile = model.AssistantPromptProfile
 	current.LocalOnly = model.LocalOnly

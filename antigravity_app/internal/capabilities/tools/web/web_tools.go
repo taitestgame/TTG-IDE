@@ -117,12 +117,13 @@ func RegisterWebTools(m *capabilities.Manager, workspaceRoot string, controllers
 
 // FetchStructuredRecord captures a generic, domain-agnostic item extracted from a structured JSON response.
 type FetchStructuredRecord struct {
-	Identity    string `json:"identity,omitempty"`
-	URL         string `json:"url,omitempty"`
-	CreatedAt   string `json:"created_at,omitempty"`
-	UpdatedAt   string `json:"updated_at,omitempty"`
-	PublishedAt string `json:"published_at,omitempty"`
-	Description string `json:"description,omitempty"`
+	Identity     string `json:"identity,omitempty"`
+	URL          string `json:"url,omitempty"`
+	ResourceType string `json:"resource_type,omitempty"`
+	CreatedAt    string `json:"created_at,omitempty"`
+	UpdatedAt    string `json:"updated_at,omitempty"`
+	PublishedAt  string `json:"published_at,omitempty"`
+	Description  string `json:"description,omitempty"`
 }
 
 // FetchWebMetadata reports deterministic host-verified payload, compaction, and truncation metadata.
@@ -176,14 +177,55 @@ func firstHTTPURLField(m map[string]any, keys ...string) string {
 	return ""
 }
 
+func inferGenericRecordResourceType(m map[string]any) string {
+	if explicit := firstNonEmptyStringField(m, "resource_type", "resourceType", "entity_type", "object", "kind", "type"); explicit != "" {
+		low := strings.ToLower(strings.TrimSpace(explicit))
+		// Ignore generic owner/visibility values like "public"/"private"/"user" when stronger structural fields exist.
+		if low != "public" && low != "private" && low != "internal" {
+			return low
+		}
+	}
+	_, hasDefaultBranch := m["default_branch"]
+	_, hasStargazers := m["stargazers_count"]
+	_, hasForks := m["forks_count"]
+	_, hasGitURL := m["git_url"]
+	_, hasCloneURL := m["clone_url"]
+	if hasDefaultBranch || hasStargazers || hasForks || hasGitURL || hasCloneURL {
+		return "repository"
+	}
+	if _, hasPR := m["pull_request"]; hasPR {
+		return "pull_request"
+	}
+	if _, hasMerged := m["merged_at"]; hasMerged {
+		return "pull_request"
+	}
+	if _, hasAccession := m["accessionNumber"]; hasAccession {
+		return "filing"
+	}
+	if _, hasDistTags := m["dist-tags"]; hasDistTags {
+		return "package"
+	}
+	if _, hasAbstract := m["abstract"]; hasAbstract {
+		return "paper"
+	}
+	if _, hasPub := m["published_at"]; hasPub {
+		return "article"
+	}
+	if _, hasPub2 := m["pubDate"]; hasPub2 {
+		return "article"
+	}
+	return ""
+}
+
 func extractGenericStructuredRecord(m map[string]any) FetchStructuredRecord {
 	rec := FetchStructuredRecord{
-		Identity:    firstNonEmptyStringField(m, "full_name", "name", "title", "slug", "login", "handle", "key", "package"),
-		URL:         firstHTTPURLField(m, "html_url", "web_url", "url", "link", "permalink", "homepage"),
-		CreatedAt:   firstNonEmptyStringField(m, "created_at", "createdAt", "created", "date_created"),
-		UpdatedAt:   firstNonEmptyStringField(m, "updated_at", "updatedAt", "updated", "pushed_at", "modified_at", "last_modified"),
-		PublishedAt: firstNonEmptyStringField(m, "published_at", "publishedAt", "pubDate", "date_published", "date"),
-		Description: firstNonEmptyStringField(m, "description", "summary", "excerpt", "snippet", "abstract"),
+		Identity:     firstNonEmptyStringField(m, "full_name", "name", "title", "slug", "login", "handle", "key", "package"),
+		URL:          firstHTTPURLField(m, "html_url", "web_url", "url", "link", "permalink", "homepage"),
+		ResourceType: inferGenericRecordResourceType(m),
+		CreatedAt:    firstNonEmptyStringField(m, "created_at", "createdAt", "created", "date_created"),
+		UpdatedAt:    firstNonEmptyStringField(m, "updated_at", "updatedAt", "updated", "pushed_at", "modified_at", "last_modified"),
+		PublishedAt:  firstNonEmptyStringField(m, "published_at", "publishedAt", "pubDate", "date_published", "date"),
+		Description:  firstNonEmptyStringField(m, "description", "summary", "excerpt", "snippet", "abstract"),
 	}
 	if rec.Identity == "" {
 		if idVal, ok := m["id"]; ok && idVal != nil {

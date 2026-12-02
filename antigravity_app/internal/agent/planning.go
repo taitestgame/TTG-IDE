@@ -4869,6 +4869,10 @@ func (h *AgentRuntime) WaitForBackgroundReview(ctx context.Context) error {
 
 // [AgentRuntime.scheduleBackgroundReview] Tác dụng: Xử lý nghiệp vụ lịch trình hẹn giờ background review | Gọi tới: isSimpleGreeting, h.emit, h.sessionReviewHandler, GetMemoryManager, memory.ScheduleSyncTurn, compactReviewTranscript, context.WithTimeout, context.WithValue, cloneRuntimeConfig.
 func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal, assistantAnswer string, toolCount int, messages []map[string]any, cfg AgentRuntimeConfig, provenance *TaskOutcomeProvenance) {
+	if cfg.ShadowReplayMode {
+		h.emit("background_review_skipped", sessionID, map[string]any{"reason": "shadow_replay_offline"})
+		return
+	}
 	if strings.Contains(sessionID, "_sub_") {
 		h.emit("background_review_skipped", sessionID, map[string]any{"reason": "trivial_or_subagent"})
 		return
@@ -4910,6 +4914,11 @@ func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal,
 	h.reviewRunning, h.reviewCancel, h.reviewDone = true, cancel, doneCh
 	h.reviewMu.Unlock()
 	cfg = cloneRuntimeConfig(cfg)
+	if !usesERTBTextTransport(cfg) {
+		cfg.ERTBCanaryEnabled = false
+		cfg.ERTBShadowEnabled = false
+		cfg.ERTBToolTransport = "native"
+	}
 	if cfg.MaxOutputTokens <= 0 || cfg.MaxOutputTokens > 2048 {
 		cfg.MaxOutputTokens = 2048
 	}

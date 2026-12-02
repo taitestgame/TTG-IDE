@@ -23,6 +23,7 @@ package agent
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -101,6 +102,14 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 	goalUnsatisfiedReason := ""
 
 	if in.GoalLedger != nil {
+		// Propagate host-observed requested count from structured tool receipts when the model
+		// omitted target_count in <turn_contract>, ensuring multi-batch evidence reconciliation
+		// never silently skips count verification (Native-First M6 Live Incident Fix).
+		if !in.ConversationalFastPath && in.GoalLedger.ActiveGoal != nil && !in.GoalLedger.ActiveGoal.IsConversational() &&
+			in.GoalLedger.ActiveGoal.Constraints.TargetCount == 0 &&
+			in.StructuredLedger != nil && in.StructuredLedger.SearchRequestedCount > 0 {
+			in.GoalLedger.ActiveGoal.Constraints.TargetCount = in.StructuredLedger.SearchRequestedCount
+		}
 		if len(in.Receipts) > 0 || in.StructuredLedger != nil {
 			in.GoalLedger.RecordTurnEvidence(in.Receipts, in.StructuredLedger, in.WorkspaceRoot, verdict.Accepted)
 		}
@@ -168,12 +177,30 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 		}
 	}
 
-	// Fallback authoritative replacement when StructuredLedger itself proves truncation shortfall
-	// or search_web count shortfall without a GoalLedger TargetCount override.
-	if !enforcedHostReport && !in.ConversationalFastPath && in.StructuredLedger != nil && in.StructuredLedger.NeedsHostEvidenceDisclosure() {
-		if authLedger := renderAuthoritativeStructuredLedgerAnswer(in.StructuredLedger, in.UserGoal, rawModelAnswer); authLedger != "" {
-			answer = authLedger
-			enforcedHostReport = true
+	// Fallback authoritative replacement when StructuredLedger itself proves truncation shortfall,
+	// search_web count shortfall, OR multi-batch under-reporting (e.g., host collected 13 verified
+	// records across batches for a requested count of 10, yet the model only summarized 6 from one batch).
+	if !enforcedHostReport && !in.ConversationalFastPath && in.StructuredLedger != nil {
+		needCoverageRepair := false
+		if in.StructuredLedger.SearchRequestedCount > 0 && len(in.StructuredLedger.Records) > 0 {
+			wantCoverage := in.StructuredLedger.SearchRequestedCount
+			if len(in.StructuredLedger.Records) < wantCoverage {
+				wantCoverage = len(in.StructuredLedger.Records)
+			}
+			if countVerifiedRecordsInAnswer(answer, in.StructuredLedger.Records) < wantCoverage {
+				needCoverageRepair = true
+			}
+		}
+		if needCoverageRepair {
+			if authMulti := renderAuthoritativeMultiBatchRecordsAnswer(in.StructuredLedger, in.UserGoal, rawModelAnswer); authMulti != "" {
+				answer = authMulti
+				enforcedHostReport = true
+			}
+		} else if in.StructuredLedger.NeedsHostEvidenceDisclosure() {
+			if authLedger := renderAuthoritativeStructuredLedgerAnswer(in.StructuredLedger, in.UserGoal, rawModelAnswer); authLedger != "" {
+				answer = authLedger
+				enforcedHostReport = true
+			}
 		}
 	}
 
@@ -335,17 +362,26 @@ func renderAuthoritativeGoalDeliverable(g *GoalRecord, ledger *HostStructuredEvi
 	}
 
 	if len(g.VerifiedResources) > 0 {
+		selected := selectAuthoritativeVerifiedResources(g.VerifiedResources, g.Constraints.TargetCount)
 		if isVI {
-			sb.WriteString("- **Danh sách mục đã được Host xác minh**:\n")
+			if g.Constraints.TargetCount > 0 && len(g.VerifiedResources) > g.Constraints.TargetCount {
+				sb.WriteString(fmt.Sprintf("- **Danh sách %d mục mới nhất đã được Host xác minh** (tổng hợp từ `%d` bản ghi duy nhất qua các lượt truy xuất):\n", len(selected), len(g.VerifiedResources)))
+			} else {
+				sb.WriteString("- **Danh sách mục đã được Host xác minh**:\n")
+			}
 		} else {
-			sb.WriteString("- **Host-Verified Items**:\n")
+			if g.Constraints.TargetCount > 0 && len(g.VerifiedResources) > g.Constraints.TargetCount {
+				sb.WriteString(fmt.Sprintf("- **Host-Verified Top %d Items** (selected across `%d` deduplicated verified records):\n", len(selected), len(g.VerifiedResources)))
+			} else {
+				sb.WriteString("- **Host-Verified Items**:\n")
+			}
 		}
-		limit := len(g.VerifiedResources)
+		limit := len(selected)
 		if limit > 50 {
 			limit = 50
 		}
 		for i := 0; i < limit; i++ {
-			r := g.VerifiedResources[i]
+			r := selected[i]
 			label := strings.TrimSpace(r.Value)
 			if r.Display != "" && r.Display != r.Value {
 				label = fmt.Sprintf("%s (%s)", r.Display, r.Value)
@@ -389,4 +425,134 @@ func renderAuthoritativeStructuredLedgerAnswer(ledger *HostStructuredEvidenceLed
 	cleaned := strings.TrimSpace(disclosure)
 	cleaned = strings.TrimPrefix(cleaned, "---")
 	return strings.TrimSpace(cleaned)
+}
+
+func selectAuthoritativeVerifiedResources(resources []GoalResourceRef, targetCount int) []GoalResourceRef {
+	ordered := make([]GoalResourceRef, len(resources))
+	copy(ordered, resources)
+	hasAnyTS := false
+	for _, r := range ordered {
+		if _, ok := parseFlexibleEvidenceTimestamp(r.Timestamp); ok {
+			hasAnyTS = true
+			break
+		}
+	}
+	if hasAnyTS {
+		sort.SliceStable(ordered, func(i, j int) bool {
+			ti, okI := parseFlexibleEvidenceTimestamp(ordered[i].Timestamp)
+			tj, okJ := parseFlexibleEvidenceTimestamp(ordered[j].Timestamp)
+			if okI && okJ {
+				return ti.After(tj)
+			}
+			return okI && !okJ
+		})
+	}
+	if targetCount > 0 && len(ordered) > targetCount {
+		ordered = ordered[:targetCount]
+	}
+	return ordered
+}
+
+func countVerifiedRecordsInAnswer(answer string, records []HostStructuredEvidenceRecord) int {
+	lowerAns := strings.ToLower(answer)
+	if strings.TrimSpace(lowerAns) == "" || len(records) == 0 {
+		return 0
+	}
+	matched := 0
+	for _, rec := range records {
+		id := strings.ToLower(strings.TrimSpace(rec.Identity))
+		u := strings.ToLower(strings.TrimSpace(rec.URL))
+		if (u != "" && strings.Contains(lowerAns, u)) || (id != "" && strings.Contains(lowerAns, id)) {
+			matched++
+		}
+	}
+	return matched
+}
+
+func recordPrimaryTimestamp(rec HostStructuredEvidenceRecord) string {
+	if strings.TrimSpace(rec.CreatedAt) != "" {
+		return strings.TrimSpace(rec.CreatedAt)
+	}
+	if strings.TrimSpace(rec.PublishedAt) != "" {
+		return strings.TrimSpace(rec.PublishedAt)
+	}
+	return strings.TrimSpace(rec.UpdatedAt)
+}
+
+func renderAuthoritativeMultiBatchRecordsAnswer(ledger *HostStructuredEvidenceLedger, userGoal, modelHintLang string) string {
+	if ledger == nil || len(ledger.Records) == 0 {
+		return ""
+	}
+	ordered := make([]HostStructuredEvidenceRecord, len(ledger.Records))
+	copy(ordered, ledger.Records)
+	hasAnyTS := false
+	for _, r := range ordered {
+		if _, ok := parseFlexibleEvidenceTimestamp(recordPrimaryTimestamp(r)); ok {
+			hasAnyTS = true
+			break
+		}
+	}
+	if hasAnyTS {
+		sort.SliceStable(ordered, func(i, j int) bool {
+			ti, okI := parseFlexibleEvidenceTimestamp(recordPrimaryTimestamp(ordered[i]))
+			tj, okJ := parseFlexibleEvidenceTimestamp(recordPrimaryTimestamp(ordered[j]))
+			if okI && okJ {
+				return ti.After(tj)
+			}
+			return okI && !okJ
+		})
+	}
+	limit := len(ordered)
+	if ledger.SearchRequestedCount > 0 && limit > ledger.SearchRequestedCount {
+		limit = ledger.SearchRequestedCount
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	selected := ordered[:limit]
+	isVI := detectHostReportLanguage(userGoal, modelHintLang) == HostReportLangVietnamese
+	statusLabel := "COMPLETED"
+	if ledger.SearchRequestedCount > 0 && len(selected) < ledger.SearchRequestedCount {
+		statusLabel = "PARTIAL"
+	}
+	var sb strings.Builder
+	sb.WriteString(hostGoalEvidenceOpenMarker + "\n")
+	if isVI {
+		sb.WriteString(fmt.Sprintf("**Kết quả tổng hợp và xác minh trực tiếp từ Host (`%s`)**\n", statusLabel))
+		if ledger.SearchRequestedCount > 0 {
+			sb.WriteString(fmt.Sprintf("- Số mục đã xác minh và trình bày: `%d / %d` (tổng bản ghi duy nhất từ các lượt truy xuất: `%d`).\n",
+				len(selected), ledger.SearchRequestedCount, len(ledger.Records)))
+		}
+		sb.WriteString("- **Danh sách bản ghi đã được Host xác minh**:\n")
+	} else {
+		sb.WriteString(fmt.Sprintf("**Host-Verified Aggregated Result (`%s`)**\n", statusLabel))
+		if ledger.SearchRequestedCount > 0 {
+			sb.WriteString(fmt.Sprintf("- Verified items delivered: `%d / %d` (deduplicated across tool batches: `%d`).\n",
+				len(selected), ledger.SearchRequestedCount, len(ledger.Records)))
+		}
+		sb.WriteString("- **Host-Verified Items**:\n")
+	}
+	for i, r := range selected {
+		label := strings.TrimSpace(r.Identity)
+		if label == "" {
+			label = strings.TrimSpace(r.URL)
+		}
+		if r.URL != "" && r.URL != label {
+			label = fmt.Sprintf("%s (%s)", label, r.URL)
+		}
+		var meta []string
+		if ts := recordPrimaryTimestamp(r); ts != "" {
+			meta = append(meta, "time="+ts)
+		}
+		if r.CanonicalTool != "" {
+			meta = append(meta, "source="+r.CanonicalTool)
+		}
+		if len(meta) > 0 {
+			sb.WriteString(fmt.Sprintf("  %d. %s (`%s`)\n", i+1, label, strings.Join(meta, ", ")))
+		} else {
+			sb.WriteString(fmt.Sprintf("  %d. %s\n", i+1, label))
+		}
+	}
+	sb.WriteString(hostGoalEvidenceCloseMarker)
+	return sb.String()
 }

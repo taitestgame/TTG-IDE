@@ -433,13 +433,27 @@ func DefaultAgentRuntimeConfig() AgentRuntimeConfig {
 		ProxyURL:            proxyURL,
 		SessionDir:          filepath.Join(".ttgide", "sessions"),
 		ToolSearchDefer:     toolSearchDefer,
-		// [CHÚ THÍCH NÂNG CẤP ERTB] Bật sẵn ERTB Shadow Telemetry & ERTB Legacy Canary (hanesstool)
-		// cho cả Coding Agent và Trợ lý (Assistant) khi khởi chạy IDE để người dùng test trực tiếp.
-		// Có thể tắt tức thì qua biến môi trường ERTB_CANARY_ENABLED=false hoặc ERTB_CANARY_KILL_SWITCH=true.
-		ERTBShadowEnabled: !strings.EqualFold(strings.TrimSpace(os.Getenv("ERTB_SHADOW_ENABLED")), "false") && strings.TrimSpace(os.Getenv("ERTB_SHADOW_ENABLED")) != "0",
-		ERTBCanaryEnabled: !strings.EqualFold(strings.TrimSpace(os.Getenv("ERTB_CANARY_ENABLED")), "false") && strings.TrimSpace(os.Getenv("ERTB_CANARY_ENABLED")) != "0",
-		ERTBToolTransport: strings.ToLower(strings.TrimSpace(os.Getenv("ERTB_TOOL_TRANSPORT"))),
+		// Native-First Stabilization: ERTB Shadow, Canary, and text transport are DISABLED by default
+		// in production Assistant and Vibe Code. Re-enabling requires explicit opt-in via feature flags
+		// (`ERTB_CANARY_ENABLED=true`, `ERTB_SHADOW_ENABLED=true`, `ERTB_TOOL_TRANSPORT=text`).
+		ERTBShadowEnabled: isTruthyEnvFlag("ERTB_SHADOW_ENABLED"),
+		ERTBCanaryEnabled: isTruthyEnvFlag("ERTB_CANARY_ENABLED"),
+		ERTBToolTransport: resolveDefaultToolTransport(),
 	}
+}
+
+func isTruthyEnvFlag(key string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func resolveDefaultToolTransport() string {
+	if isTruthyEnvFlag("ERTB_CANARY_ENABLED") && !IsERTBCanaryKillSwitchTripped() {
+		if t := strings.ToLower(strings.TrimSpace(os.Getenv("ERTB_TOOL_TRANSPORT"))); t == "text" {
+			return "text"
+		}
+	}
+	return "native"
 }
 
 // -----------------------------------------------------------------------------

@@ -1211,8 +1211,8 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		} else if useNativeTools && isUnsupportedToolSchema(body) {
 			curAttempt.FinishHTTPError(resp.StatusCode, body, 0, false, false)
 			resp, curAttempt = nil, nil
-			if strings.EqualFold(strings.TrimSpace(cfg.ERTBToolTransport), "native") {
-				return nil, fmt.Errorf("provider rejected ERTB native transport tool schemas; text fallback is disabled")
+			if isNativeToolTransport(cfg) {
+				return nil, fmt.Errorf("provider rejected native tool schemas; automatic ERTB text fallback is disabled")
 			}
 			delete(reqBody, "tools")
 			delete(reqBody, "tool_choice")
@@ -1392,8 +1392,8 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 				}
 			}
 
-			accumulator := NewStreamAccumulator(activeSessID, callbacks.emit)
-			accumulator.requireNativeIdentity = strings.EqualFold(strings.TrimSpace(cfg.ERTBToolTransport), "native")
+			accumulator := NewStreamAccumulatorForTransport(activeSessID, callbacks.emit, ertbActive)
+			accumulator.requireNativeIdentity = isNativeToolTransport(cfg)
 			scanner := bufio.NewScanner(resp.Body)
 			scanner.Buffer(make([]byte, 64*1024), 5*1024*1024)
 			sawDone := false
@@ -1774,7 +1774,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 					return nil, parseErr
 				}
 				cleanID := strings.TrimSpace(tc.ID)
-				if cleanID == "" && strings.EqualFold(strings.TrimSpace(cfg.ERTBToolTransport), "native") {
+				if cleanID == "" && isNativeToolTransport(cfg) {
 					parseErr := fmt.Errorf("INVALID_NATIVE_CALL_ID: native tool call %q is missing its id", tc.Function.Name)
 					if curAttempt != nil {
 						curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
@@ -2712,35 +2712,23 @@ func normalizeProviderModelOutput(
 				res.ExtractedFromERTB = true
 			}
 		} else {
-			// Native tool transport: never promote textual ERTB directives into executable calls,
-			// and never let ERTBStreamingGateway wipe out a valid natural-language final answer
-			// that merely cites an example "!call" / "!patch" line.
+			// Native-First Stabilization: Native JSON Tool Calling MUST NEVER invoke the ERTB
+			// !call/!patch/!delta/!graph parser or ERTBStreamingGateway.
+			// Only detect a pure rogue textual-directive-only output (zero normal prose lines)
+			// using a lightweight prefix check so a misbehaving model cannot smuggle textual calls.
 			if sanitized, stripped := ertb.StripHallucinatedToolResults(res.ContentText); stripped {
 				res.ContentText = sanitized
 				hallucinatedResultStripped = true
 				res.RawMessage["hallucinated_tool_result_stripped"] = true
 			}
-			probeClean, _, probeWire, probeProtoErr, probeStructErrs, _, _, _ :=
-				extractERTBTextToolCallsAndStructuredErrorsWithMode(res.ContentText, reqOutputMode)
-			hasProse := false
-			for _, ln := range strings.Split(strings.ReplaceAll(res.ContentText, "\r\n", "\n"), "\n") {
-				t := strings.TrimSpace(ln)
-				if t == "" {
-					continue
-				}
-				if strings.HasPrefix(t, "!call") || strings.HasPrefix(t, "!patch") || strings.HasPrefix(t, "!delta") || strings.HasPrefix(t, "!graph") || strings.Contains(t, "!call ") {
-					continue
-				}
-				hasProse = true
-				break
-			}
-			if !hasProse && (len(probeWire) > 0 || probeProtoErr != "") {
-				res.ContentText = probeClean
-				ertbWireLines = probeWire
-				res.ProtocolError = probeProtoErr
-				res.ProtocolErrors = probeStructErrs
+			if isPureTextualDirectiveOnly(res.ContentText) {
+				res.RejectedProtocolText = res.ContentText
+				res.ContentText = ""
+				res.ProtocolError = "NATIVE_TOOL_CALL_REQUIRED: textual directive rejected by native transport"
+				res.ResolvedOutputMode = ertb.OutputToolDirective.String()
+				res.GatewayModeSource = "native_directive_rejected"
 			} else {
-				res.ContentText = stripERTBCallLinesFromChatText(res.ContentText)
+				res.ContentText = stripBareDirectiveLinesPure(res.ContentText)
 				res.ResolvedOutputMode = ertb.OutputAssistantText.String()
 				res.GatewayModeSource = "native_final_text"
 			}
@@ -2751,7 +2739,9 @@ func normalizeProviderModelOutput(
 			hallucinatedResultStripped = true
 			res.RawMessage["hallucinated_tool_result_stripped"] = true
 		}
-		res.ContentText = stripERTBCallLinesFromChatText(res.ContentText)
+		if ertbActive {
+			res.ContentText = stripERTBCallLinesFromChatText(res.ContentText)
+		}
 		res.ResolvedOutputMode = ertb.OutputToolDirective.String()
 		res.GatewayModeSource = "native_tool_calls"
 	}

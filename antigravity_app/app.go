@@ -4022,8 +4022,14 @@ func (a *App) configureAgentModel(model agent.MultiAIConfig) {
 
 // [App.agentRuntimeConfigForModel] Tác dụng: Xử lý nghiệp vụ Agent tự hành bộ thực thi AgentRuntime cấu hình hệ thống for Model AI | Gọi tới: agent.ExplicitVisionCapability, agent.DefaultAgentRuntimeConfig, agent.DefaultOutputTokenLimit, a.configuredFallbackModels, a.configuredSubagentModel, a.configuredSubagentWorktreeIsolation.
 func (a *App) agentRuntimeConfigForModel(cfg agent.AgentRuntimeConfig, model agent.MultiAIConfig) agent.AgentRuntimeConfig {
-	if transport, err := a.GetSetting("ertb_tool_transport"); err == nil && transport != "" {
-		cfg.ERTBToolTransport = transport
+	// Native-First Stabilization: production Assistant & Vibe default to Native JSON Tool Calling.
+	// Legacy persisted settings or model configs with "text" MUST NOT silently re-enable ERTB
+	// unless the ERTB Canary feature flag is explicitly enabled.
+	cfg.ERTBToolTransport = "native"
+	if agent.IsERTBCanaryEnabled(cfg) {
+		if transport, err := a.GetSetting("ertb_tool_transport"); err == nil && (transport == "native" || transport == "text") {
+			cfg.ERTBToolTransport = transport
+		}
 	}
 	cfg.Model = model.Model
 	cfg.ModelConfigID = model.ID
@@ -4048,7 +4054,7 @@ func (a *App) agentRuntimeConfigForModel(cfg agent.AgentRuntimeConfig, model age
 	if model.Timeouts != nil {
 		cfg.Timeouts = *model.Timeouts
 	}
-	if model.ToolTransport == "native" || model.ToolTransport == "text" {
+	if model.ToolTransport == "native" || (model.ToolTransport == "text" && agent.IsERTBCanaryEnabled(cfg)) {
 		cfg.ERTBToolTransport = model.ToolTransport
 	}
 	cfg.AssistantPromptProfile = model.AssistantPromptProfile
@@ -4657,8 +4663,8 @@ func (a *App) SaveSetting(key, value string) error {
 		if a.agentRuntime != nil {
 			cfg = a.agentRuntime.GetConfig()
 		}
-		if value == "native" && !agent.IsERTBCanaryEnabled(cfg) {
-			return fmt.Errorf("cần bật bộ thực thi ERTB trước khi chọn native transport")
+		if value == "text" && !agent.IsERTBCanaryEnabled(cfg) {
+			return fmt.Errorf("cần bật cờ thử nghiệm ERTB Canary trước khi chọn ERTB text transport")
 		}
 	}
 	if key == "model_fallback_chain" {
