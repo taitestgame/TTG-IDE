@@ -127,7 +127,7 @@ func newAutonomousTestRuntime(t *testing.T, baseURL, providerID, transport strin
 	return rt, cm
 }
 
-// Test 1: Exact replay of live incident asst_1796131800404731200 (55KB JSON -> 10/10 verified records, 0 hallucinations).
+// Test 1: HTTP fixture derived from incident asst_1796131800404731200. The fixture verifies ten records; it does not establish global ranking.
 func TestAutonomous_01_IncidentReplay_55KBJSONDeliversAll10VerifiedRecords(t *testing.T) {
 	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -173,8 +173,10 @@ func TestAutonomous_01_IncidentReplay_55KBJSONDeliversAll10VerifiedRecords(t *te
 	if plan.StructuredEvidence.AnyTruncatedShortfall {
 		t.Fatalf("expected AnyTruncatedShortfall=false after smart compaction")
 	}
-	if plan.CompletionVerdict == nil || plan.CompletionVerdict.ConstraintSatisfaction == ConstraintSatisfactionUnsatisfied || plan.CompletionVerdict.ConstraintSatisfaction == ConstraintSatisfactionPartialUnverified {
-		t.Fatalf("expected satisfied receipt constraints for 10/10 verified records, got %+v", plan.CompletionVerdict)
+	if plan.GoalLedger == nil || plan.GoalLedger.ActiveGoal == nil || plan.GoalLedger.ActiveGoal.VerifiedCount != 10 ||
+		plan.TaskCompleted || plan.StopReason != StopResearchRanking || plan.CompletionVerdict == nil ||
+		plan.CompletionVerdict.ConstraintSatisfaction != ConstraintSatisfactionPartialUnverified {
+		t.Fatalf("count or ranking gate failed: status=%s reason=%s verdict=%+v", plan.TaskStatus, plan.StopReason, plan.CompletionVerdict)
 	}
 }
 

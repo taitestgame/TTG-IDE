@@ -479,7 +479,8 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 			if order != "" {
 				copy.SortOrder = order
 			}
-			if timestamp := explicitGoalTimestampField(in.TurnUserText); timestamp != "" {
+			if timestamp := explicitGoalTimestampField(in.TurnUserText); timestamp != "" &&
+				strings.TrimSuffix(strings.TrimSpace(copy.TimestampField), "_at") != strings.TrimSuffix(timestamp, "_at") {
 				copy.TimestampField = timestamp
 			}
 			if zone := explicitGoalTimezone(in.TurnUserText); zone != "" {
@@ -1122,7 +1123,7 @@ func inferStructuralResourceType(ref GoalResourceRef) string {
 
 func selectTimestampForSemantics(ref GoalResourceRef, field string) (string, string) {
 	switch strings.ToLower(strings.TrimSpace(field)) {
-	case "created_at":
+	case "created_at", "created":
 		if strings.TrimSpace(ref.CreatedAt) != "" {
 			return strings.TrimSpace(ref.CreatedAt), ""
 		}
@@ -1130,7 +1131,7 @@ func selectTimestampForSemantics(ref GoalResourceRef, field string) (string, str
 			return "", "timestamp_field_mismatch"
 		}
 		return "", "missing_timestamp"
-	case "published_at":
+	case "published_at", "published":
 		if strings.TrimSpace(ref.PublishedAt) != "" {
 			return strings.TrimSpace(ref.PublishedAt), ""
 		}
@@ -1138,7 +1139,7 @@ func selectTimestampForSemantics(ref GoalResourceRef, field string) (string, str
 			return "", "timestamp_field_mismatch"
 		}
 		return "", "missing_timestamp"
-	case "updated_at":
+	case "updated_at", "updated":
 		if strings.TrimSpace(ref.UpdatedAt) != "" {
 			return strings.TrimSpace(ref.UpdatedAt), ""
 		}
