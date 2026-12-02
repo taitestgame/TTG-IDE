@@ -348,12 +348,16 @@ type AgentRuntimeConfig struct {
 	// the main model cannot see them. Nil keeps the main route.
 	VisionModel               *MultiAIConfig `json:"visionModel,omitempty"`
 	SubagentWorktreeIsolation bool           `json:"subagentWorktreeIsolation,omitempty"`
-	// UseLegacyOrchestrator is the M5 migration kill-switch reverting orchestration
-	// control flow to legacy inline loop while sharing the same single execution engine.
+	// UseLegacyOrchestrator is an orchestration compatibility/rollback switch that disables
+	// DiagnosticPivotEngine multi-strategy pivoting (falling back to bounded legacy continuation)
+	// while keeping shared safety foundations (PromptProjector, GoalLedger, ToolBroker,
+	// Unified CompletionEvaluator, and the single ERTB Next execution engine) active.
 	UseLegacyOrchestrator bool `json:"useLegacyOrchestrator,omitempty"`
-	// ShadowReplayMode executes OrchestratorV2 decision traces without dispatching
-	// mutating tools or live external API calls a second time.
-	ShadowReplayMode bool `json:"shadowReplayMode,omitempty"`
+	// ShadowReplayMode executes OrchestratorV2 strictly offline from ShadowReplayRecording
+	// (recorded model outputs, tool results, and receipts), blocking ALL live model API calls,
+	// network tools, MCP dispatch, mutations, and duplicate side effects (0 outbound requests).
+	ShadowReplayMode      bool                   `json:"shadowReplayMode,omitempty"`
+	ShadowReplayRecording *ShadowReplayRecording `json:"shadowReplayRecording,omitempty"`
 	// ERTBShadowEnabled controls Phase 1 passive ERTB Hybrid Shadow Mode observation (default false).
 	ERTBShadowEnabled bool `json:"ertbShadowEnabled,omitempty"`
 	// ERTBCanaryEnabled controls Phase 2 Canary execution of ERTB-Ultra Unified via hanesstool Legacy Adapter (default false).

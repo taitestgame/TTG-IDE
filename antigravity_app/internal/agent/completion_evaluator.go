@@ -1,7 +1,7 @@
 // File: internal/agent/completion_evaluator.go
-// Purpose: Option B M5 Unified CompletionEvaluator — SINGLE source of truth reconciling
+// Purpose: Option B M5/M6 Unified CompletionEvaluator — SINGLE source of truth reconciling
 //          GoalLedger, CompletionContract, EvaluateCompletionVerdict, Plan, child agents,
-//          Host-Rendered Authoritative Reports, and resumable checkpoints.
+//          Evidence-Bound Authoritative Host Rendering, and resumable checkpoints.
 //
 // Invariants:
 //   - Zero parallel verifiers: delegates execution/oracle checks to EvaluateCompletionVerdict
@@ -9,9 +9,14 @@
 //   - TargetCount alone NEVER marks COMPLETED while any mandatory obligation remains open.
 //   - NEVER marks COMPLETED when GoalLedger has open mandatory obligations in ANY non-terminal
 //     state (PARTIAL, ACTIVE, or BLOCKED).
-//   - NEVER lets the model smuggle unverified items into verified lists (enforces Host-Rendered
-//     Report or structured host-verified disclosure whenever observed/claimed items exceed
-//     constraint-matched verified evidence).
+//   - NEVER trusts model-emitted markers (e.g. [HOST_VERIFIED_GOAL_EVIDENCE]); strips any
+//     forged markers unconditionally.
+//   - For structured verifiable deliverables (TargetCount > 0 or host-observed structured
+//     shortfall/truncation), REPLACES model prose with authoritative host rendering built
+//     exclusively from constraint-matched verified evidence so fabricated items and false
+//     completion claims (e.g., claiming 10/10 when host verified 3/10) are eliminated from
+//     both Plan.Answer and persisted session history.
+//   - Domain-agnostic: zero hardcoded GitHub or site-specific logic.
 //   - Preserves UNKNOWN_OUTCOME (HALTED_UNCERTAIN) strictly without masking uncertain effects.
 
 package agent
@@ -19,6 +24,11 @@ package agent
 import (
 	"fmt"
 	"strings"
+)
+
+const (
+	hostGoalEvidenceOpenMarker  = "[HOST_VERIFIED_GOAL_EVIDENCE]"
+	hostGoalEvidenceCloseMarker = "[/HOST_VERIFIED_GOAL_EVIDENCE]"
 )
 
 // UnifiedCompletionInput carries all host-observed state needed for a single authoritative
@@ -44,7 +54,7 @@ type UnifiedCompletionInput struct {
 }
 
 // UnifiedCompletionResult is the single authoritative completion decision consumed by
-// OrchestratorV2, Plan persistence, UI telemetry, and resumable checkpoints.
+// OrchestratorV2, Plan persistence, history persistence, UI telemetry, and resumable checkpoints.
 type UnifiedCompletionResult struct {
 	Verdict                   CompletionVerdict
 	FinalAnswer               string
@@ -58,27 +68,34 @@ type UnifiedCompletionResult struct {
 	EnforcedHostReport        bool
 }
 
+// stripForgedHostEvidenceMarkers removes any model-authored [HOST_VERIFIED_GOAL_EVIDENCE]
+// tags so a model can never forge or suppress authoritative host rendering.
+func stripForgedHostEvidenceMarkers(raw string) string {
+	if !strings.Contains(raw, hostGoalEvidenceOpenMarker) && !strings.Contains(raw, hostGoalEvidenceCloseMarker) {
+		return strings.TrimSpace(raw)
+	}
+	cleaned := strings.ReplaceAll(raw, hostGoalEvidenceOpenMarker, "")
+	cleaned = strings.ReplaceAll(cleaned, hostGoalEvidenceCloseMarker, "")
+	return strings.TrimSpace(cleaned)
+}
+
 // EvaluateUnifiedCompletion reconciles every completion dimension into one consistent truth.
 func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResult {
-	answer := strings.TrimSpace(in.FinalAnswer)
+	rawModelAnswer := stripForgedHostEvidenceMarkers(in.FinalAnswer)
+	answer := rawModelAnswer
 	enforcedHostReport := false
 
-	// 1. Host-Rendered Authoritative Report enforcement: model prose can NEVER alter or
-	//    pad verified retrieval lists produced by the host report renderer.
+	// 1. Apply existing Phase 13/14 Host-Rendered Authoritative Report when present.
 	if in.HostReport != nil && strings.TrimSpace(in.HostReport.ComposedFinalAnswer) != "" {
 		answer = in.HostReport.ComposedFinalAnswer
 		enforcedHostReport = true
-	} else if !in.ConversationalFastPath && in.StructuredLedger != nil && in.StructuredLedger.NeedsHostEvidenceDisclosure() {
-		if disclosure := RenderHostStructuredEvidenceDisclosure(in.StructuredLedger, in.UserGoal, answer); disclosure != "" {
-			answer = strings.TrimRight(answer, "\n") + disclosure
-			enforcedHostReport = true
-		}
 	}
 
 	// 2. Run canonical execution & oracle verifier (Phase 00-20 security invariants preserved 100%).
 	verdict := EvaluateCompletionVerdict(in.Contract, in.Scope, in.Receipts, answer)
 
-	// 3. Reconcile GoalLedger with verified receipts, structured evidence, and todo items.
+	// 3. Reconcile GoalLedger with verified receipts, structured evidence, and todo items
+	//    BEFORE rendering the final evidence-bound answer.
 	var openObligations []string
 	goalUnsatisfiedStatus := ""
 	goalUnsatisfiedReason := ""
@@ -93,17 +110,7 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 			g := in.GoalLedger.ActiveGoal
 			openObligations = collectOpenGoalObligations(g, len(in.Receipts))
 
-			// Enforce host-verified count disclosure if model answer lacks HostReport yet
-			// GoalLedger has observed/unmatched records or a verified count shortfall (anti-smuggling!).
-			if !enforcedHostReport && g.Constraints.TargetCount > 0 && (g.VerifiedCount < g.Constraints.TargetCount || g.ObservedCount > g.VerifiedCount) {
-				notice := renderGoalLedgerEvidenceTruthNotice(g)
-				if notice != "" && !strings.Contains(answer, "[HOST_VERIFIED_GOAL_EVIDENCE]") {
-					answer = strings.TrimRight(answer, "\n") + "\n\n" + notice
-					enforcedHostReport = true
-				}
-			}
-
-			// CRITICAL M5 INVARIANT:
+			// CRITICAL M5/M6 INVARIANT:
 			// NEVER allow COMPLETED when mandatory obligations remain open — whether GoalLedger
 			// status is PARTIAL, ACTIVE, BLOCKED, or even provisionally COMPLETED!
 			switch {
@@ -141,6 +148,32 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 					verdict.Reason = goalUnsatisfiedReason
 				}
 			}
+
+			// M5 Closure P0 — Evidence-Bound Authoritative Host Rendering (REPLACEMENT, NOT APPEND):
+			// For structured count-constrained deliverables (TargetCount > 0), render the final
+			// deliverable EXCLUSIVELY from host constraint-matched evidence whenever there is any
+			// shortfall, excluded/unmatched records, non-completed status, or verified structured
+			// list — completely eliminating fabricated items and false count claims (e.g., 10/10 vs 3/10).
+			if !enforcedHostReport && g.Constraints.TargetCount > 0 &&
+				(g.VerifiedCount < g.Constraints.TargetCount ||
+					g.ObservedCount > g.VerifiedCount ||
+					len(g.VerifiedResources) > 0 ||
+					g.Status == GoalStatusPartial ||
+					g.Status == GoalStatusBlocked) {
+				if authAnswer := renderAuthoritativeGoalDeliverable(g, in.StructuredLedger, in.UserGoal, rawModelAnswer); authAnswer != "" {
+					answer = authAnswer
+					enforcedHostReport = true
+				}
+			}
+		}
+	}
+
+	// Fallback authoritative replacement when StructuredLedger itself proves truncation shortfall
+	// or search_web count shortfall without a GoalLedger TargetCount override.
+	if !enforcedHostReport && !in.ConversationalFastPath && in.StructuredLedger != nil && in.StructuredLedger.NeedsHostEvidenceDisclosure() {
+		if authLedger := renderAuthoritativeStructuredLedgerAnswer(in.StructuredLedger, in.UserGoal, rawModelAnswer); authLedger != "" {
+			answer = authLedger
+			enforcedHostReport = true
 		}
 	}
 
@@ -233,29 +266,127 @@ func collectOpenGoalObligations(g *GoalRecord, receiptCount int) []string {
 	return open
 }
 
-func renderGoalLedgerEvidenceTruthNotice(g *GoalRecord) string {
+// renderAuthoritativeGoalDeliverable renders a complete, standalone final answer constructed
+// EXCLUSIVELY from host-validated GoalLedger constraint-matched evidence and StructuredLedger
+// telemetry. Raw unverified model prose is intentionally omitted so fabricated records or
+// false count claims cannot survive in Plan.Answer or follow-up session history.
+func renderAuthoritativeGoalDeliverable(g *GoalRecord, ledger *HostStructuredEvidenceLedger, userGoal, modelHintLang string) string {
 	if g == nil || g.Constraints.TargetCount <= 0 {
 		return ""
 	}
-	var sb strings.Builder
-	sb.WriteString("[HOST_VERIFIED_GOAL_EVIDENCE]\n")
-	sb.WriteString(fmt.Sprintf("- Verified constraint-matched items: %d / %d (observed_total=%d, unmatched_excluded=%d)\n",
-		g.VerifiedCount, g.Constraints.TargetCount, g.ObservedCount, max(0, g.ObservedCount-g.VerifiedCount)))
-	if len(g.VerifiedResources) > 0 {
-		limit := len(g.VerifiedResources)
-		if limit > 15 {
-			limit = 15
+	isVI := detectHostReportLanguage(userGoal, modelHintLang) == HostReportLangVietnamese
+	statusLabel := strings.ToUpper(strings.TrimSpace(string(g.Status)))
+	if statusLabel == "" {
+		if g.VerifiedCount >= g.Constraints.TargetCount {
+			statusLabel = "COMPLETED"
+		} else {
+			statusLabel = "PARTIAL"
 		}
-		sb.WriteString("- Verified items (host-observed only):\n")
+	}
+	unmatched := max(0, g.ObservedCount-g.VerifiedCount)
+
+	var sb strings.Builder
+	sb.WriteString(hostGoalEvidenceOpenMarker + "\n")
+	if isVI {
+		sb.WriteString(fmt.Sprintf("**Kết quả xác minh trực tiếp từ Host (`%s`)**\n", statusLabel))
+		sb.WriteString(fmt.Sprintf("- Mục đạt đủ điều kiện được Host xác minh: `%d / %d` (tổng quan sát: `%d`, loại bỏ do không khớp điều kiện: `%d`).\n",
+			g.VerifiedCount, g.Constraints.TargetCount, g.ObservedCount, unmatched))
+		if g.VerifiedCount < g.Constraints.TargetCount {
+			sb.WriteString(fmt.Sprintf("- **Chưa đủ số lượng yêu cầu**: Hiện chỉ xác minh được `%d/%d` mục từ biên nhận công cụ; nội dung ngoài danh sách dưới đây không được hiển thị để tránh suy diễn.\n",
+				g.VerifiedCount, g.Constraints.TargetCount))
+		}
+	} else {
+		sb.WriteString(fmt.Sprintf("**Host-Verified Authoritative Result (`%s`)**\n", statusLabel))
+		sb.WriteString(fmt.Sprintf("- Verified constraint-matched items: `%d / %d` (observed_total=`%d`, unmatched_excluded=`%d`).\n",
+			g.VerifiedCount, g.Constraints.TargetCount, g.ObservedCount, unmatched))
+		if g.VerifiedCount < g.Constraints.TargetCount {
+			sb.WriteString(fmt.Sprintf("- **Shortfall Disclosure**: Only `%d/%d` constraint-matched items were verified from host tool receipts; unverified model claims were omitted.\n",
+				g.VerifiedCount, g.Constraints.TargetCount))
+		}
+	}
+
+	var constraintParts []string
+	if strings.TrimSpace(g.Constraints.ResourceType) != "" {
+		constraintParts = append(constraintParts, "resource_type="+strings.TrimSpace(g.Constraints.ResourceType))
+	}
+	if strings.TrimSpace(g.Constraints.TimeWindow) != "" {
+		constraintParts = append(constraintParts, "time_window="+strings.TrimSpace(g.Constraints.TimeWindow))
+	}
+	if strings.TrimSpace(g.Constraints.Timezone) != "" {
+		constraintParts = append(constraintParts, "timezone="+strings.TrimSpace(g.Constraints.Timezone))
+	}
+	if strings.TrimSpace(g.Constraints.TimestampField) != "" {
+		constraintParts = append(constraintParts, "timestamp_field="+strings.TrimSpace(g.Constraints.TimestampField))
+	}
+	if len(constraintParts) > 0 {
+		if isVI {
+			sb.WriteString(fmt.Sprintf("- Điều kiện đối chiếu: `%s`.\n", strings.Join(constraintParts, ", ")))
+		} else {
+			sb.WriteString(fmt.Sprintf("- Active constraints: `%s`.\n", strings.Join(constraintParts, ", ")))
+		}
+	}
+
+	if ledger != nil && ledger.AnyTruncatedShortfall {
+		if isVI {
+			sb.WriteString(fmt.Sprintf("- **Cảnh báo cắt bớt dữ liệu (`PARTIAL_TRUNCATED`)**: Phản hồi công cụ đã bị cắt bớt (`truncated=true`, `next_offset=%d`).\n", ledger.NextOffsetHint))
+		} else {
+			sb.WriteString(fmt.Sprintf("- **Truncation Notice (`PARTIAL_TRUNCATED`)**: Tool payload was truncated (`truncated=true`, `next_offset=%d`).\n", ledger.NextOffsetHint))
+		}
+	}
+
+	if len(g.VerifiedResources) > 0 {
+		if isVI {
+			sb.WriteString("- **Danh sách mục đã được Host xác minh**:\n")
+		} else {
+			sb.WriteString("- **Host-Verified Items**:\n")
+		}
+		limit := len(g.VerifiedResources)
+		if limit > 50 {
+			limit = 50
+		}
 		for i := 0; i < limit; i++ {
 			r := g.VerifiedResources[i]
-			label := r.Value
+			label := strings.TrimSpace(r.Value)
 			if r.Display != "" && r.Display != r.Value {
 				label = fmt.Sprintf("%s (%s)", r.Display, r.Value)
 			}
-			sb.WriteString(fmt.Sprintf("  %d. %s\n", i+1, label))
+			var meta []string
+			if strings.TrimSpace(r.Timestamp) != "" {
+				tf := strings.TrimSpace(g.Constraints.TimestampField)
+				if tf == "" {
+					tf = "time"
+				}
+				meta = append(meta, fmt.Sprintf("%s=%s", tf, strings.TrimSpace(r.Timestamp)))
+			}
+			if strings.TrimSpace(r.SourceTool) != "" {
+				meta = append(meta, "source="+strings.TrimSpace(r.SourceTool))
+			}
+			if len(meta) > 0 {
+				sb.WriteString(fmt.Sprintf("  %d. %s (`%s`)\n", i+1, label, strings.Join(meta, ", ")))
+			} else {
+				sb.WriteString(fmt.Sprintf("  %d. %s\n", i+1, label))
+			}
+		}
+	} else {
+		if isVI {
+			sb.WriteString("- Không có mục nào vượt qua đối chiếu điều kiện từ biên nhận công cụ.\n")
+		} else {
+			sb.WriteString("- No items passed host constraint validation from tool receipts.\n")
 		}
 	}
-	sb.WriteString("[/HOST_VERIFIED_GOAL_EVIDENCE]")
+	sb.WriteString(hostGoalEvidenceCloseMarker)
 	return sb.String()
+}
+
+// renderAuthoritativeStructuredLedgerAnswer renders a standalone host-verified answer
+// from HostStructuredEvidenceLedger when payload truncation or search shortfall occurs,
+// replacing unverified model prose instead of appending to it.
+func renderAuthoritativeStructuredLedgerAnswer(ledger *HostStructuredEvidenceLedger, userGoal, modelHintLang string) string {
+	disclosure := RenderHostStructuredEvidenceDisclosure(ledger, userGoal, modelHintLang)
+	if disclosure == "" {
+		return ""
+	}
+	cleaned := strings.TrimSpace(disclosure)
+	cleaned = strings.TrimPrefix(cleaned, "---")
+	return strings.TrimSpace(cleaned)
 }

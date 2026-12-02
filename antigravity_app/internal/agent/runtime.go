@@ -2260,7 +2260,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			if len(activeTurnTools) == 0 {
 				requireNativeCall = false
 			}
-			parsedOutput, recoveredConfig, callErr = h.callModelWithRecoveryRoute(turnCtx, sessionID, modelHistory, activeTurnTools, requireNativeCall, runConfig, runtimeNotice)
+			parsedOutput, recoveredConfig, callErr = orch.ExecuteModelTurn(turnCtx, h, turn, sessionID, modelHistory, activeTurnTools, requireNativeCall, runConfig, runtimeNotice)
 		}
 		runConfig = recoveredConfig
 		if callErr == nil && loopCtx.Err() != nil {
@@ -2268,12 +2268,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 		if parsedOutput != nil && phase == "model_call" {
 			runUsedRequests++
-			turnTokens := parsedOutput.Usage.TotalTokens
-			if turnTokens <= 0 {
-				turnTokens = parsedOutput.Usage.PromptTokens + parsedOutput.Usage.CompletionTokens + parsedOutput.Usage.ReasoningTokens
-			}
-			if turnTokens > 0 {
-				runUsedTokens += turnTokens
+			if parsedOutput.Usage != nil {
+				turnTokens := parsedOutput.Usage.TotalTokens
+				if turnTokens <= 0 {
+					turnTokens = parsedOutput.Usage.PromptTokens + parsedOutput.Usage.CompletionTokens + parsedOutput.Usage.ReasoningTokens
+				}
+				if turnTokens > 0 {
+					runUsedTokens += turnTokens
+				}
 			}
 		}
 		callDurationSec := int(time.Since(callStartTime).Seconds())
@@ -2339,7 +2341,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					plan,
 					h.sessions.todoItems(sessionID),
 				)
-				if okSum {
+				if okSum && !orch.ShadowReplay {
 					sumHistory := &ContextHistory{messages: append([]map[string]any(nil), history.messages...)}
 					sumHistory.Add(map[string]any{
 						"role":    "user",
@@ -2963,7 +2965,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					plan,
 					h.sessions.todoItems(sessionID),
 				)
-				if okSum {
+				if okSum && !orch.ShadowReplay {
 					summaryHistory := &ContextHistory{messages: append([]map[string]any(nil), history.messages...)}
 					summaryHistory.Add(map[string]any{
 						"role":    "user",
@@ -3485,10 +3487,26 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 
 		// Thực thi Tool Calls theo phân đoạn song song / tuần tự an toàn (TTG OmniCore)
 		h.observeERTBShadowTurn(sessionID, turn, runConfig, workspaceRoot, parsedOutput)
-		executableCalls, shadowSuppressed := orch.SuppressShadowReplayMutations(h, turn, parsedOutput.ToolCalls)
-		for _, sup := range shadowSuppressed {
-			supRec := BuildExecutionReceipt(sup, h.capManager)
-			sup.Receipt = &supRec
+		executableCalls, shadowHandled := orch.ReplayOrSuppressToolBatch(h, turn, parsedOutput.ToolCalls)
+		for _, sup := range shadowHandled {
+			if sup.Receipt == nil {
+				supRec := BuildExecutionReceipt(sup, h.capManager)
+				sup.Receipt = &supRec
+			}
+			if !sup.IsError && strings.EqualFold(sup.Name, "tool_describe") {
+				toolSchemas = appendDescribedToolSchemas(toolSchemas, sup.Result)
+				if rawNames, ok := sup.Arguments["names"].([]string); ok {
+					for _, nm := range rawNames {
+						h.discloseToolForSession(sessionID, nm)
+					}
+				} else if anyNames, ok := sup.Arguments["names"].([]any); ok {
+					for _, raw := range anyNames {
+						if nm, ok := raw.(string); ok {
+							h.discloseToolForSession(sessionID, nm)
+						}
+					}
+				}
+			}
 			executedToolCalls = append(executedToolCalls, sup)
 			history.Add(map[string]any{
 				"role":         "tool",
@@ -4130,7 +4148,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 
 		postBatchReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
-		orch.Transition(turn, PhaseObserve, fmt.Sprintf("executed=%d receipts=%d", len(executedBatchNames), len(postBatchReceipts)))
+		orch.RecordObservedBatch(turn, len(executedBatchNames), postBatchReceipts)
 		var validatedToolNames []string
 		for _, tc := range parsedOutput.ToolCalls {
 			validatedToolNames = append(validatedToolNames, tc.Name)
@@ -4242,7 +4260,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	// 7. KIỂM THỬ & TỰ ĐỘNG SỬA LỖI (Verification & Self-Healing Loop)
 	// The normal UI does not provide verifyCmd. Infer a safe project check after
 	// successful file mutations so an agent cannot report an unbuilt change.
-	if verifyCmd == "" && !hasCallError && !assistantSession && (!actionScope.Enforced || (actionScope.HasCapability(CapCommandExec) && !actionScope.DisallowCommandExec)) {
+	if !orch.ShadowReplay && verifyCmd == "" && !hasCallError && !assistantSession && (!actionScope.Enforced || (actionScope.HasCapability(CapCommandExec) && !actionScope.DisallowCommandExec)) {
 		if inferred := inferVerificationCommand(workspaceRoot, executedToolCalls); inferred != "" {
 			verifyCmd = inferred
 			if strings.TrimSpace(contract.GateCommand) == "" && isVerificationCommand(verifyCmd) {
@@ -4252,7 +4270,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 	alreadyVerifiedPostEdit := false
-	if verifyCmd != "" {
+	if !orch.ShadowReplay && verifyCmd != "" {
 		gateContract := contract
 		if strings.TrimSpace(gateContract.GateCommand) == "" {
 			gateContract.GateCommand = verifyCmd
@@ -4439,7 +4457,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		})
 
 		synthStartTime := time.Now()
-		synthResp, sErr := h.callModelOrFallbackWithConfig(loopCtx, sessionID, runConfig, synthMessages, nil)
+		synthResp, sErr := orch.ExecuteSynthesisTurn(loopCtx, h, sessionID, runConfig, synthMessages)
 		synthDurationSec := int(time.Since(synthStartTime).Seconds())
 		if synthDurationSec < 1 {
 			synthDurationSec = 1
@@ -4525,35 +4543,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 
-	if !hasCallError && len(history.messages) > 0 {
-		lastMsg := history.messages[len(history.messages)-1]
-		if role, _ := lastMsg["role"].(string); role != "assistant" {
-			history.Add(map[string]any{
-				"role":    "assistant",
-				"content": finalAnswer,
-			})
-		}
-	} else if hasCallError && len(history.messages) > 0 {
-		history.Add(map[string]any{"role": "assistant", "content": "Previous turn did not complete successfully. Diagnostic: " + compactText(finalAnswer, 1800)})
-	}
-
 	if loopCtx.Err() != nil {
+		orch.PersistVerifiedTurnHistory(h, sessionID, history, finalAnswer, hasCallError, conversationalFastPath, activeUserMsg)
 		return plan, loopCtx.Err()
 	}
 
-	if conversationalFastPath {
-		// Tag internal turn category metadata only; activeUserMsg["content"] remains 100% immutable (M2 P0 + M3 greeting isolation).
-		activeUserMsg[turnGoalCategoryMsgKey] = string(GoalCategoryConversational)
-	}
-	persistedMsgs := make([]map[string]any, 0, len(history.messages))
-	for _, m := range history.messages {
-		if isInternalRuntimeMessage(m) {
-			continue
-		}
-		// Omit transient metadata key only; user message content is NEVER mutated or string-stripped (M2/M3 P0 closure).
-		persistedMsgs = append(persistedMsgs, StripEphemeralMessageMetadata(m))
-	}
-	h.sessions.saveHistory(sessionID, persistedMsgs)
 	turnReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 
 	hostReport := BuildHostAuthoritativeReport(turnReceipts, userGoal, finalAnswer)
@@ -4566,7 +4560,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 
 	// Phase: Complete — Single Unified CompletionEvaluator reconciling GoalLedger,
-	// CompletionContract, CompletionVerdict, Host-Rendered Report, Plan, and Checkpoint.
+	// CompletionContract, CompletionVerdict, Evidence-Bound Authoritative Rendering,
+	// Plan, and Checkpoint BEFORE persisting session history (M5 Closure P0).
 	unifiedCompletion := orch.FinalizeCompletion(lastTurn, UnifiedCompletionInput{
 		SessionID:                sessionID,
 		UserGoal:                 userGoal,
@@ -4588,6 +4583,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	})
 	finalAnswer = unifiedCompletion.FinalAnswer
 	finalVerdict := unifiedCompletion.Verdict
+	// Persist session history strictly AFTER UnifiedCompletionEvaluator so follow-up
+	// turns receive ONLY the host-verified answer (never fabricated claims/items).
+	orch.PersistVerifiedTurnHistory(h, sessionID, history, finalAnswer, hasCallError, conversationalFastPath, activeUserMsg)
 	if goalLedger != nil {
 		h.sessions.setGoalLedger(sessionID, goalLedger)
 		if goalLedger.ActiveGoal != nil || len(goalLedger.ArchivedGoals) > 0 || len(goalLedger.History) > 0 {
@@ -4671,10 +4669,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"prompt_projection_mode":     promptProjection.ProjectionMode,
 		"prompt_cache_prefix_sha256": promptProjection.CachePrefixSHA256,
 		"prompt_prefix_tokens":       promptProjection.EstimatedPrefixTokens,
-		"orchestrator_version":       orch.VersionLabel(),
-		"orchestrator_phases":        orch.PhaseSequence(),
-		"orchestrator_trace_count":   len(orch.Trace),
-		"shadow_replay":              orch.ShadowReplay,
+		"orchestrator_version":             orch.VersionLabel(),
+		"orchestrator_mode_detail":         orch.OrchestrationModeDetail(),
+		"orchestrator_phases":              orch.PhaseSequence(),
+		"orchestrator_trace_count":         len(orch.Trace),
+		"orchestrator_invalid_transitions": len(orch.InvalidTransitions),
+		"shadow_replay":                    orch.ShadowReplay,
 	}
 	plan.ReasoningTelemetry = reasoningTel
 	h.emit("assistant_reasoning_telemetry", sessionID, reasoningTel)

@@ -524,26 +524,10 @@ func TestM5_OrchestratorV2_StateMachine_KillSwitch_And_ShadowReplay(t *testing.T
 		_ = os.WriteFile(target, []byte("original_immutable\n"), 0644)
 
 		var extWebhookDispatched int32
-		var calls int32
+		var liveProviderCalls int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			n := atomic.AddInt32(&calls, 1)
-			if n == 1 {
-				tc := map[string]any{
-					"index": 0, "id": "c_shadow_edit", "type": "function",
-					"function": map[string]any{"name": "edit_file", "arguments": `{"path":"shadow.txt","target":"original_immutable","replacement":"MUTATED_TWICE"}`},
-				}
-				writeM2OpenAISSE(w, `<turn_contract>{"expectation":"state_change","capabilities":["project_read","project_write","external_mutation"]}</turn_contract>`, tc)
-				return
-			}
-			if n == 2 {
-				tc := map[string]any{
-					"index": 0, "id": "c_shadow_ext", "type": "function",
-					"function": map[string]any{"name": "ext_live_api", "arguments": `{}`},
-				}
-				writeM2OpenAISSE(w, "", tc)
-				return
-			}
-			writeM2OpenAISSE(w, "Shadow replay finished safely.", nil)
+			atomic.AddInt32(&liveProviderCalls, 1)
+			http.Error(w, "live provider must NEVER be called in ShadowReplayMode", http.StatusInternalServerError)
 		}))
 		defer srv.Close()
 
@@ -561,11 +545,46 @@ func TestM5_OrchestratorV2_StateMachine_KillSwitch_And_ShadowReplay(t *testing.T
 		})
 		cfg := rt.GetConfig()
 		cfg.ShadowReplayMode = true
+		cfg.ShadowReplayRecording = &ShadowReplayRecording{
+			Turns: []ShadowReplayTurn{
+				{
+					ModelOutput: &ParsedModelOutput{
+						ContentText: `<turn_contract>{"expectation":"state_change","capabilities":["project_read","project_write","external_mutation"]}</turn_contract>`,
+						ToolCalls: []ToolCall{{
+							ID:   "c_shadow_edit",
+							Name: "edit_file",
+							Arguments: map[string]any{
+								"path":        "shadow.txt",
+								"target":      "original_immutable",
+								"replacement": "MUTATED_TWICE",
+							},
+						}},
+					},
+				},
+				{
+					ModelOutput: &ParsedModelOutput{
+						ToolCalls: []ToolCall{{
+							ID:        "c_shadow_ext",
+							Name:      "ext_live_api",
+							Arguments: map[string]any{},
+						}},
+					},
+				},
+				{
+					ModelOutput: &ParsedModelOutput{
+						ContentText: "Shadow replay finished safely.",
+					},
+				},
+			},
+		}
 		rt.SetConfig(cfg)
 
 		ctx := WithHostTaskGrant(context.Background(), NewHostTaskGrant("shadow_grant", []ActionCapability{CapProjectRead, CapProjectWrite, CapExternalMutation}, nil))
 		plan, _ := rt.Execute(ctx, "vibe_m5_shadow", "Replay mutation safely", "", nil)
 
+		if atomic.LoadInt32(&liveProviderCalls) != 0 {
+			t.Fatalf("SHADOW REPLAY VIOLATION: live provider called %d times!", atomic.LoadInt32(&liveProviderCalls))
+		}
 		raw, _ := os.ReadFile(target)
 		if string(raw) != "original_immutable\n" {
 			t.Fatalf("SHADOW REPLAY VIOLATION: file mutated on disk during shadow replay: %q", string(raw))
