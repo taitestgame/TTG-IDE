@@ -29,7 +29,7 @@ export const ConversationHeader: React.FC<ConversationHeaderProps> = memo(({
   onToggleTimeline,
 }) => {
   return (
-    <header className="ttg-conv-header" data-testid="conversation-header">
+    <header className="ttg-conv-header ttg-liquid-glass" data-testid="conversation-header">
       <div className="ttg-conv-header-title-row">
         {badge && <span className="ttg-badge ttg-badge-accent">{badge}</span>}
         <h2 className="ttg-conv-header-title" title={title}>

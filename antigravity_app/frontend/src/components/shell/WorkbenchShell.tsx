@@ -28,18 +28,18 @@ function clampWidth(px: number, min: number, max: number): number {
  * Pure 3-column concession solver (ported from Halyard dsh-client-ui-layout).
  * sidebarPref === -1 means Focus Mode (0px hidden sidebar).
  */
-export function computeShellColumns(viewport: number, sidebarPref: number, detailsPref: number) {
+export function computeShellColumns(viewport: number, sidebarPref: number, detailsPref: number, detailsMin = DETAILS_MIN_WIDTH) {
   const s =
     sidebarPref < 0
       ? 0
       : sidebarPref === 0
       ? SIDEBAR_RAIL_WIDTH
       : clampWidth(sidebarPref, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-  const d0 = detailsPref === 0 ? 0 : clampWidth(detailsPref, DETAILS_MIN_WIDTH, DETAILS_MAX_WIDTH);
+  const d0 = detailsPref === 0 ? 0 : clampWidth(detailsPref, detailsMin, DETAILS_MAX_WIDTH);
   if (s + d0 + CENTER_MIN_WIDTH <= viewport) {
     return { sidebar: s, center: viewport - s - d0, details: d0 };
   }
-  const d1 = d0 === 0 ? 0 : Math.max(DETAILS_MIN_WIDTH, viewport - s - CENTER_MIN_WIDTH);
+  const d1 = d0 === 0 ? 0 : Math.max(detailsMin, viewport - s - CENTER_MIN_WIDTH);
   if (s + d1 + CENTER_MIN_WIDTH <= viewport) {
     return { sidebar: s, center: CENTER_MIN_WIDTH, details: d1 };
   }
@@ -86,12 +86,16 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       return SIDEBAR_DEFAULT_WIDTH;
     }
   });
+  const vibe = modeKey === 'vibe';
+  const detailsMin = vibe ? 256 : DETAILS_MIN_WIDTH;
+  const detailsMax = vibe ? 340 : DETAILS_MAX_WIDTH;
+  const detailsDefault = vibe ? 296 : DETAILS_DEFAULT_WIDTH;
   const [detailsWidth, setDetailsWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(`ttg_shell_details_${modeKey}`));
-      return saved >= DETAILS_MIN_WIDTH && saved <= DETAILS_MAX_WIDTH ? saved : DETAILS_DEFAULT_WIDTH;
+      return saved >= detailsMin ? clampWidth(saved, detailsMin, detailsMax) : detailsDefault;
     } catch {
-      return DETAILS_DEFAULT_WIDTH;
+      return detailsDefault;
     }
   });
   const [draggingSide, setDraggingSide] = useState<'sidebar' | 'details' | null>(null);
@@ -104,9 +108,9 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       const s = Number(localStorage.getItem(`ttg_shell_sidebar_${modeKey}`));
       if (s >= SIDEBAR_MIN_WIDTH && s <= SIDEBAR_MAX_WIDTH) setSidebarWidth(s);
       const d = Number(localStorage.getItem(`ttg_shell_details_${modeKey}`));
-      if (d >= DETAILS_MIN_WIDTH && d <= DETAILS_MAX_WIDTH) setDetailsWidth(d);
+      setDetailsWidth(d >= detailsMin ? clampWidth(d, detailsMin, detailsMax) : detailsDefault);
     } catch {}
-  }, [modeKey]);
+  }, [modeKey, detailsMin, detailsMax, detailsDefault]);
 
   // Responsive viewport listener + Halyard 1024px auto-collapse
   useEffect(() => {
@@ -126,7 +130,8 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
   const cols = computeShellColumns(
     viewportWidth,
     focusMode ? -1 : sidebarCollapsed ? 0 : sidebarWidth,
-    detailsOpen ? detailsWidth : 0
+    detailsOpen ? clampWidth(detailsWidth, detailsMin, detailsMax) : 0,
+    detailsMin
   );
 
   const startDrag = useCallback(
@@ -151,12 +156,12 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         setSidebarWidth(next);
         try { localStorage.setItem(`ttg_shell_sidebar_${modeKey}`, String(next)); } catch {}
       } else {
-        const next = clampWidth(dragOrigin.current.startWidth - dx, DETAILS_MIN_WIDTH, DETAILS_MAX_WIDTH);
+        const next = clampWidth(dragOrigin.current.startWidth - dx, detailsMin, detailsMax);
         setDetailsWidth(next);
         try { localStorage.setItem(`ttg_shell_details_${modeKey}`, String(next)); } catch {}
       }
     },
-    [modeKey]
+    [modeKey, detailsMin, detailsMax]
   );
 
   const endDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -221,7 +226,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       <main className="ttg-shell-center-col">{children}</main>
 
       <aside
-        className="ttg-shell-details-col"
+        className={`ttg-shell-details-col${vibe && cols.details > 0 ? ' ttg-liquid-glass' : ''}`}
         aria-label="Bảng chi tiết ngữ cảnh"
         aria-hidden={cols.details === 0}
       >
