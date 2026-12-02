@@ -19,6 +19,7 @@ import (
 	"ttgide/internal/capabilities"
 	fsTools "ttgide/internal/capabilities/tools/fs"
 	termTools "ttgide/internal/capabilities/tools/terminal"
+	"ttgide/internal/skills"
 )
 
 // =============================================================================
@@ -303,13 +304,59 @@ func TestTask2_AutonomousPostTaskSkillReflection_CreateUpdateSkipAndCrossSession
 	_ = app.WaitForAssistantBackgroundReview(wCtx)
 	wCancel()
 
+	// Phase 09E security oracle (negative check preserved): unverified post-task reflection MUST
+	// stage candidate only (SkillStateCandidate, NEVER SkillStateActive) before host verification!
 	skillPath := filepath.Join(ws, ".ttgide", "skills", "csv-report-pipeline", "SKILL.md")
+	curator := skills.NewCurator(filepath.Join(ws, ".ttgide", "skills"))
+	ver1, sha1, state1, ok1 := curator.SkillMetadata("csv-report-pipeline")
+	if !ok1 || state1 != skills.SkillStateCandidate || sha1 == "" {
+		t.Fatalf("expected staged UNVERIFIED_CANDIDATE for csv-report-pipeline, got ok=%v state=%q ver=%d sha=%q", ok1, state1, ver1, sha1)
+	}
+	if activeBefore, _ := skills.IsSkillActiveForExecution(filepath.Join(ws, ".ttgide", "skills"), "csv-report-pipeline"); activeBefore {
+		t.Fatalf("SECURITY_VIOLATION: unverified candidate skill was active for execution before VerifyAndActivate")
+	}
+	// Positive path: host verifies staged candidate with real execution-verified oracle evidence before activation.
+	verifySkillCandidate := func(t *testing.T, name string, ver int, hash, taskID, digest, ref string) {
+		t.Helper()
+		if err := curator.VerifyAndActivate(name, skills.SkillVerificationReport{
+			Passed:       true,
+			OracleDigest: digest,
+			EvidenceRefs: []string{ref},
+		}, func(r string) (skills.ResolvedSkillEvidence, error) {
+			return skills.ResolvedSkillEvidence{
+				EvidenceRef:            r,
+				Workspace:              ws,
+				TaskID:                 taskID,
+				SkillName:              name,
+				SkillVersion:           ver,
+				ContentSHA256:          hash,
+				OracleDigest:           digest,
+				OraclePassed:           true,
+				RegressionChecked:      true,
+				RegressionStatus:       "PASSED",
+				VerificationTier:       skills.VerificationTierSkillExecution,
+				SkillEffectiveness:     skills.SkillEffectivenessUnmeasured,
+				CandidateExecutionPath: "skill_execution_verified",
+				SkillUsageVerified:     true,
+				RequiredRepetitions:    3,
+				PassingRepetitions:     3,
+				VerifierSource:         "verified_learning_common_oracle",
+			}, nil
+		}); err != nil {
+			t.Fatalf("host VerifyAndActivate failed for %s v%d: %v", name, ver, err)
+		}
+	}
+	verifySkillCandidate(t, "csv-report-pipeline", ver1, sha1, root1, "sha256:task2_oracle_v1", "exp_task2_v1")
+
+	if activeAfter, _ := skills.IsSkillActiveForExecution(filepath.Join(ws, ".ttgide", "skills"), "csv-report-pipeline"); !activeAfter {
+		t.Fatalf("expected csv-report-pipeline to be active for execution after VerifyAndActivate")
+	}
 	skillBytes, err := os.ReadFile(skillPath)
 	if err != nil {
-		t.Fatalf("expected autonomous post-task reflection to create %s, err=%v", skillPath, err)
+		t.Fatalf("expected host-verified active skill at %s, err=%v", skillPath, err)
 	}
-	if !strings.Contains(string(skillBytes), "## Verified Procedure") || !strings.Contains(string(skillBytes), "## Pitfalls to Avoid") {
-		t.Fatalf("expected structured procedural SKILL.md, got:\n%s", string(skillBytes))
+	if !strings.Contains(string(skillBytes), "## Procedure") || !strings.Contains(string(skillBytes), "## Pitfalls to Avoid") || !strings.Contains(string(skillBytes), "## Provenance") {
+		t.Fatalf("expected structured procedural SKILL.md with Procedure/Pitfalls/Provenance, got:\n%s", string(skillBytes))
 	}
 	// Verify reflection usage was attributed under root1 with role=background_review!
 	roles := app.usageAcc.TotalsByRole()
@@ -326,7 +373,7 @@ func TestTask2_AutonomousPostTaskSkillReflection_CreateUpdateSkipAndCrossSession
 	mu.Lock()
 	reviewMode = "update"
 	mu.Unlock()
-	plan2, err := app.runAssistantTurn(context.Background(), root2, "SESSION_2_TASK: xử lý bảng giao dịch quý 4", nil)
+	plan2, err := app.runAssistantTurn(context.Background(), root2, "SESSION_2_TASK: chuẩn hóa dữ liệu CSV giao dịch quý 4 và tạo báo cáo JSON", nil)
 	if err != nil || plan2 == nil || !plan2.TaskCompleted {
 		t.Fatalf("session 2 failed: err=%v", err)
 	}
@@ -349,10 +396,15 @@ func TestTask2_AutonomousPostTaskSkillReflection_CreateUpdateSkipAndCrossSession
 	if !usedSkillView {
 		t.Fatalf("expected Session 2 to invoke skill_view successfully, calls=%+v", plan2.ToolCalls)
 	}
-	// Verify Session 2 reflection updated the existing skill with new pitfall & v2 snapshot
+	// Session 2 reflection stages updated candidate; verify & activate via host oracle before reading active SKILL.md.
+	ver2, sha2, state2, ok2 := curator.SkillMetadata("csv-report-pipeline")
+	if !ok2 || state2 != skills.SkillStateCandidate {
+		t.Fatalf("expected updated candidate after Session 2 reflection, got ok=%v state=%q ver=%d", ok2, state2, ver2)
+	}
+	verifySkillCandidate(t, "csv-report-pipeline", ver2, sha2, root2, "sha256:task2_oracle_v2", "exp_task2_v2")
 	updatedBytes, _ := os.ReadFile(skillPath)
 	if !strings.Contains(string(updatedBytes), "half-away-from-zero") {
-		t.Fatalf("expected reflection update to append new pitfall, got:\n%s", string(updatedBytes))
+		t.Fatalf("expected verified reflection update to append new pitfall, got:\n%s", string(updatedBytes))
 	}
 
 	// --- Step C: Trivial Q&A with 0 tool calls & poisoned skill proposal must NOT create skills ---
@@ -669,17 +721,33 @@ func TestTask4_ResearchLab_PersistentOpRecoveryOwnershipOracleAndLearningProvena
 		t.Fatalf("fake experiment_id must NEVER be promoted to ORACLE_VERIFIED: %s", fakeOut)
 	}
 
-	// 5. Real owner with persisted Common Oracle experiment DOES promote to ORACLE_VERIFIED / VERIFIED_SCOPED!
-	realOut, err := cmRestarted.Execute(sessA, "learning_record_verified", map[string]any{
+	// 5a. Phase 13 security oracle (negative check preserved): semantically unbound observation
+	//     citing a real experiment MUST be blocked with OBSERVATION_NOT_SEMANTICALLY_BOUND_TO_EXPERIMENT!
+	unboundOut, err := cmRestarted.Execute(sessA, "learning_record_verified", map[string]any{
 		"experiment_id": expParsed.ExperimentID,
 		"observation":   "Mul baseline passes Common Oracle",
 		"scope":         "calc.go",
 	})
 	if err != nil {
+		t.Fatalf("learning_record_verified unbound call failed: %v", err)
+	}
+	if !strings.Contains(unboundOut, "OBSERVATION_NOT_SEMANTICALLY_BOUND_TO_EXPERIMENT") {
+		t.Fatalf("Phase 13 security oracle violation: unbound observation was not blocked: %s", unboundOut)
+	}
+
+	// 5b. Positive path: real owner submitting a semantically bound observation matching the
+	//     persisted Common Oracle "bugfix" experiment (winning arm A + real impl.go fixture anchor) promotes!
+	realOut, err := cmRestarted.Execute(sessA, "learning_record_verified", map[string]any{
+		"experiment_id": expParsed.ExperimentID,
+		"candidate_arm": "A",
+		"observation":   "In impl.go fixture, candidate arm A passed the Common Oracle correctness gate while baseline failed.",
+		"scope":         "fixture/impl.go",
+	})
+	if err != nil {
 		t.Fatalf("learning_record_verified real owner failed: %v", err)
 	}
-	if !strings.Contains(realOut, expParsed.OracleDigest) || !strings.Contains(strings.ToUpper(realOut), "ORACLE_VERIFIED") {
-		t.Fatalf("expected real persisted experiment to promote with ORACLE_VERIFIED and oracleDigest, got: %s", realOut)
+	if !strings.Contains(realOut, expParsed.OracleDigest) || !strings.Contains(strings.ToUpper(realOut), "VERIFIED_POSITIVE_FINDING") {
+		t.Fatalf("expected real semantically bound persisted experiment to promote with VERIFIED_POSITIVE_FINDING and oracleDigest, got: %s", realOut)
 	}
 }
 

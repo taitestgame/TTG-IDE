@@ -1306,7 +1306,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			}
 			wsRoot := ""
 			if h.contextEngine != nil {
-				wsRoot = h.contextEngine.GetWorkspaceRoot()
+				wsRoot = ownerProjectRootForScope(h.contextEngine.GetWorkspaceRoot())
 			}
 			receipts := BuildExecutionReceipts(result.ToolCalls, h.capManager)
 			var verdict CompletionVerdict

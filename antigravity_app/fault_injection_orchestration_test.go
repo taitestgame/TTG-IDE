@@ -97,17 +97,74 @@ func TestTask6_LocalFaultInjectionSuite_16Scenarios(t *testing.T) {
 	})
 
 	// =========================================================================
-	// FI-03: Child edits code correctly (oracle PASS) then fails on final turn -> state=FAILED, oracle=PASS separated
+	// FI-03: Child edits code correctly (genuine host receipt) then fails on final turn -> state=FAILED, ArtifactsVerified=true separated
 	// =========================================================================
 	t.Run("FI_03_ChildEditsCorrectlyThenFails_SeparatedVerdicts", func(t *testing.T) {
-		state, ev := evaluateChildCompletion("Fix calc.go", &agent.Plan{
+		// Negative security check (Phase 9C/14 preserved): bare ToolCall without host ExecutionReceipt MUST NOT set ArtifactsVerified=true!
+		negState, negEv := evaluateChildCompletion("Fix calc.go", &agent.Plan{
 			TaskCompleted: false,
 			ToolCalls: []agent.ToolCall{
-				{Name: "write_file", Arguments: map[string]any{"path": "calc.go"}, IsError: false},
+				{Name: "write_file", Arguments: map[string]any{"path": "calc.go"}, IsError: false, Receipt: nil},
 			},
 		}, fmt.Errorf("stream interrupted"), "")
+		if negState != "FAILED" || negEv.ArtifactsVerified || len(negEv.FilesChanged) != 0 {
+			t.Fatalf("Phase 9C/14 security violation: bare unverified ToolCall must NEVER yield ArtifactsVerified=true, got state=%s ev=%+v", negState, negEv)
+		}
+
+		// Positive path: real AgentRuntime executes write_file on disk (producing a genuine host-verified
+		// ExecutionReceipt with canonical absolute path, live postimage SHA-256, and session lineage),
+		// then the model stream is interrupted on Turn 2 -> separated verdicts: FAILED + ArtifactsVerified=true!
+		ws := t.TempDir()
+		_ = os.WriteFile(filepath.Join(ws, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a }\n"), 0644)
+		var turn int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch atomic.AddInt32(&turn, 1) {
+			case 1:
+				writeSSENativeToolCallWithContract(
+					w,
+					`{"expectation":"state_change","capabilities":["project_read","project_write"],"target_files":["calc.go"]}`,
+					"fi03_read_calc",
+					"read_file",
+					map[string]any{"path": "calc.go"},
+				)
+				return
+			case 2:
+				writeSSENativeToolCall(
+					w,
+					"fi03_write_calc",
+					"write_file",
+					map[string]any{
+						"path":    "calc.go",
+						"content": "package calc\n\nfunc Add(a, b int) int { return a + b }\n",
+					},
+				)
+				return
+			}
+			// Simulate hard transport/stream interruption on final turn after real verified write_file!
+			hj, ok := w.(http.Hijacker)
+			if ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer srv.Close()
+
+		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+		defer app.shutdown(context.Background())
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("fi03_write_grant", []agent.ActionCapability{agent.CapProjectRead, agent.CapProjectWrite}, []string{"calc.go"}))
+		childPlan, childErr := app.agentRuntime.Execute(ctx, "code_fi03_child", "Fix calc.go", "", nil)
+		if childErr == nil {
+			t.Fatalf("expected Turn 2 stream interruption to return non-nil error")
+		}
+		state, ev := evaluateChildCompletion("Fix calc.go", childPlan, childErr, "")
 		if state != "FAILED" || !ev.ArtifactsVerified || len(ev.FilesChanged) != 1 || ev.ChildExecutionFinished {
-			t.Fatalf("expected FAILED with ArtifactsVerified=true, got state=%s ev=%+v", state, ev)
+			t.Fatalf("expected FAILED with genuine host-receipt ArtifactsVerified=true, got state=%s ev=%+v", state, ev)
 		}
 	})
 
