@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { Bell, CheckCheck, Info, RefreshCw, X } from 'lucide-react';
+import { Bell, CheckCheck, Info, RefreshCw, Trash2, X } from 'lucide-react';
 import AnchoredPopover from './AnchoredPopover';
 import type { NotificationEntry } from '../../services/notifications';
 import './NotificationCenter.css';
 
 const timeFormat = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit' });
 
-export function NotificationCenter({ entries, onMarkRead, onDismiss }: {
+export function NotificationCenter({ entries, onMarkRead, onClear, onDismiss }: {
   entries: NotificationEntry[];
   onMarkRead: () => void;
+  onClear: () => void;
   onDismiss: (id: number) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -54,6 +55,14 @@ export function NotificationCenter({ entries, onMarkRead, onDismiss }: {
                 {unread > 0 && (
                   <button type="button" className="ttg-notifications-read" onClick={onMarkRead}>
                     <CheckCheck size={14} aria-hidden="true" /> Đọc hết
+                  </button>
+                )}
+                {entries.length > 0 && (
+                  <button type="button" className="ttg-notifications-read" onClick={() => {
+                    onClear();
+                    panel.current?.focus();
+                  }}>
+                    <Trash2 size={14} aria-hidden="true" /> Xóa hết
                   </button>
                 )}
                 <button type="button" className="ttg-icon-action" aria-label="Đóng thông báo" onClick={() => {

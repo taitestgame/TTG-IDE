@@ -88,6 +88,8 @@ export interface Plan {
   steps: PlanStep[];
   currentStep: number;
   checkpointId?: string;
+  taskCompleted?: boolean;
+  providerFailure?: ProviderFailureDetails;
   answer?: string;
   thinking?: string;
   toolCalls?: ToolCall[];
@@ -255,6 +257,7 @@ export interface UnifiedMessage {
   workedTime?: string;
   statusNote?: string;
   providerFailure?: ProviderFailureDetails;
+  runtimeError?: string;
   plan?: Plan;
   toolCalls?: ToolCall[];
   trajectory?: TrajectoryItem[];

@@ -704,6 +704,19 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                   />
                 )}
 
+                {msg.runtimeError && (
+                  <details className="ttg-assistant-error">
+                    <summary>Chi tiết lỗi thực thi</summary>
+                    <pre>{msg.runtimeError}</pre>
+                  </details>
+                )}
+                {msg.providerFailure && (
+                  <details className="ttg-assistant-error">
+                    <summary>Chi tiết lỗi nhà cung cấp</summary>
+                    <pre>{[msg.providerFailure.httpStatus ? `HTTP ${msg.providerFailure.httpStatus}` : '',
+                      msg.providerFailure.reason, msg.providerFailure.stopReason, msg.providerFailure.message].filter(Boolean).join('\n')}</pre>
+                  </details>
+                )}
                 {/* Main Message Content */}
                 {((msg.text && msg.text.trim()) || (msg.images && msg.images.length > 0) || (msg.files && msg.files.length > 0)) && (
                   <div
@@ -901,28 +914,6 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                           title={copiedId === msg.id ? 'Đã sao chép' : 'Sao chép phản hồi'}
                         >
                           {copiedId === msg.id ? <Check size={12} /> : <Copy size={12} />}
-                        </button>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleUndo(msg);
-                          }}
-                          style={{
-                            background: 'none',
-                            border: 'none',
-                            padding: '2px 4px',
-                            cursor: 'pointer',
-                            color: '#71717a',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '4px',
-                            fontSize: '11px',
-                          }}
-                          className="hover:text-zinc-200"
-                          title="Hoàn tác lượt này và khôi phục mã nguồn (Undo / Reject)"
-                        >
-                          <Undo2 size={12} />
-                          <span>Undo</span>
                         </button>
                       </div>
                     )}

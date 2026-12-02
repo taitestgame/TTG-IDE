@@ -209,6 +209,14 @@ func BenchmarkAggregate(b *testing.B) {
 	}
 }
 
+// Each experiment may run baseline plus two variants, with sequential repetitions.
+// The fixture budget covers the bound oracle trials and setup without altering the oracle.
+func phase13FixtureTimeouts(policy agent.RuntimeTimeoutPolicy, oracle experiments.WorkspaceOracleBinding) agent.RuntimeTimeoutPolicy {
+	policy.ExternalToolSeconds = (3*oracle.Repetitions + 1) * oracle.TimeoutSeconds
+	policy.TaskSeconds = 2*policy.ExternalToolSeconds + 2*60
+	return policy
+}
+
 // helperBootPhase13App boots the canonical production App wired with Research Lab tools,
 // Living Codebase, Causal Debugger, Experiment Lab, Verified Learning, and ResumableManager.
 func helperBootPhase13App(t *testing.T, dataDir, ws, baseURL, apiKey string, oracle *experiments.WorkspaceOracleBinding) *App {
@@ -570,6 +578,7 @@ func AggregateEvents(events []Event) []Summary {
 	defer app.shutdown(context.Background())
 	cfg := app.agentRuntime.GetConfig()
 	cfg.Model = "mock-research-j1-j5"
+	cfg.Timeouts = phase13FixtureTimeouts(cfg.Timeouts, oracle)
 	cfg.MaxTurns = 10
 	cfg.MaxOutputTokens = 1024
 	app.agentRuntime.SetConfig(cfg)
@@ -1109,6 +1118,7 @@ func ScoreBatch(rules []Rule, paths []string) int {
 	app1.agentRuntime.SetResumableBudgetLimits(50000, 20, 1.0)
 	cfg1 := app1.agentRuntime.GetConfig()
 	cfg1.Model = "mock-research-j6"
+	cfg1.Timeouts = phase13FixtureTimeouts(cfg1.Timeouts, oracle)
 	cfg1.MaxTurns = 12
 	app1.agentRuntime.SetConfig(cfg1)
 
@@ -1143,6 +1153,7 @@ func ScoreBatch(rules []Rule, paths []string) int {
 	app2.agentRuntime.SetResumableBudgetLimits(50000, 20, 1.0)
 	cfg2 := app2.agentRuntime.GetConfig()
 	cfg2.Model = "mock-research-j6"
+	cfg2.Timeouts = phase13FixtureTimeouts(cfg2.Timeouts, oracle)
 	cfg2.MaxTurns = 12
 	app2.agentRuntime.SetConfig(cfg2)
 

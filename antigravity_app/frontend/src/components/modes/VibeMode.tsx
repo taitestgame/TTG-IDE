@@ -859,6 +859,10 @@ export const VibeMode: React.FC<VibeModeProps> = ({
 
         {/* Middle Scrollable Conversation Stream (Halyard 748px content width) */}
         <div style={{ flex: 1, width: '100%', display: 'flex', position: 'relative', overflow: 'hidden', minHeight: 0 }}>
+          <QuestionTimelineRail
+            messages={conversationMessages}
+            scrollContainerRef={chatScrollContainerRef}
+          />
           <div
             ref={chatScrollContainerRef}
             className="chat-drop-zone vibe-transcript"
@@ -1006,7 +1010,6 @@ export const VibeMode: React.FC<VibeModeProps> = ({
                         }}
                         onRejectAll={onRollback}
                         onCloseDiffCard={onCloseDiffCard}
-                        onUndo={handleUndo}
                         copiedId={copiedId}
                         onCopyText={handleCopyText}
                       />
@@ -1202,13 +1205,6 @@ export const VibeMode: React.FC<VibeModeProps> = ({
             </button>
           )}
 
-          {/* Vertical Session Question Timeline Rail (Sát bên lề trái, căn giữa chiều dọc) */}
-          <div style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', zIndex: 35 }}>
-            <QuestionTimelineRail
-              messages={conversationMessages}
-              scrollContainerRef={chatScrollContainerRef}
-            />
-          </div>
         </div>
 
         {/* Composer and task controls (V3: no floating Hoạt động / Auto-Approve bar above composer) */}

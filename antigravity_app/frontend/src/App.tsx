@@ -332,6 +332,7 @@ export const App: React.FC = () => {
   };
 
   const notificationsControl = <NotificationCenter entries={notifications} onMarkRead={markNotificationsRead}
+    onClear={() => setNotifications([])}
     onDismiss={id => setNotifications(previous => previous.filter(entry => entry.id !== id))} />;
 
   // Khởi tạo và lắng nghe cập nhật chủ đề màu sắc giao diện tức thì (Đảm bảo lưu vĩnh viễn qua SQLite)
@@ -1237,6 +1238,7 @@ export const App: React.FC = () => {
               workedTime: extraData.workedTime,
               statusNote: extraData.statusNote,
               providerFailure: extraData.providerFailure,
+              runtimeError: extraData.runtimeError,
               timestamp: m.timestamp || m.Timestamp,
               multiArena: extraData.multiArena,
             };
@@ -1497,7 +1499,7 @@ export const App: React.FC = () => {
             }
           }
           setLiveToolCalls([...currentRunTools]);
-          setLiveStatus(`Đã hoàn thành: ${tc.name}`);
+          setLiveStatus(tc.isError ? `Lỗi khi chạy ${tc.name}` : `Đã hoàn thành: ${tc.name}`);
 
           const traj = currentRunTrajectoryRef.current;
           let tIdx = tc.id ? traj.findIndex((item) => item.type === 'tool' && item.toolCall.id === tc.id) : -1;
@@ -1715,8 +1717,12 @@ export const App: React.FC = () => {
         throw new Error(planAns);
       }
 
-      answerText = planAns || streamedAns;
+      const incomplete = plan.taskCompleted === false;
+      answerText = planAns || (incomplete ? '' : streamedAns);
 
+      if (!answerText && incomplete) {
+        answerText = 'Tác vụ chưa hoàn tất. Xem các bước thực thi trong hội thoại.';
+      }
       if (!answerText && finalTools.length > 0) {
         answerText = `Đã thực thi thành công ${finalTools.length} công cụ: ${finalTools.map((t) => t.name).join(', ')}.`;
       }
@@ -1742,6 +1748,7 @@ export const App: React.FC = () => {
         toolCalls: finalTools.length > 0 ? finalTools : undefined,
         trajectory: traj.length > 0 ? [...traj] : undefined,
         plan: plan,
+        providerFailure: plan.providerFailure || providerFailure,
         workedTime: `Phản hồi từ ${selectedModel} (${durationSec}s)`,
         timestamp: new Date().toISOString(),
       };
@@ -1767,25 +1774,32 @@ export const App: React.FC = () => {
         plan: plan,
         workedTime: botMsg.workedTime,
         trajectory: botMsg.trajectory,
+        providerFailure: botMsg.providerFailure,
       });
       // Luôn lưu vào SQLite theo đúng targetSessionId
       await WailsService.saveMessage(botMsgId, targetSessionId, 'agent', answerText, toolCallsJson);
     } catch (err: any) {
       if (abortCtrl.signal.aborted) return;
       updateLiveAnswer(null);
+      const runtimeError = String(err?.message || err);
       const errMsg: UnifiedMessage = {
         id: `err_${Date.now()}`,
         sender: 'agent',
         text: providerFailure
           ? 'Nhà cung cấp mô hình không tiếp nhận được yêu cầu. Tác vụ chưa hoàn tất.'
-          : `⚠️ Lỗi kết nối AI hoặc thực thi Agent Harness: ${err?.message || err}\n\nVui lòng đảm bảo API Bridge hoặc nhà cung cấp AI đang hoạt động bình thường.`,
+          : runtimeError.includes('UNKNOWN_OUTCOME')
+            ? 'Tác vụ đã dừng vì chưa xác minh được kết quả của công cụ. Cần đối soát trước khi chạy lại.'
+            : 'Tác vụ chưa hoàn tất. Xem bước gặp lỗi và chi tiết kỹ thuật bên dưới.',
         providerFailure,
+        runtimeError: providerFailure ? undefined : runtimeError,
+        toolCalls: [...currentRunTools],
+        trajectory: currentRunTrajectoryRef.current.filter(item => item.type !== 'text'),
         timestamp: new Date().toISOString(),
       };
       if (currentSessionIdRef.current === targetSessionId) {
         setChatMessages((prev) => [...prev, errMsg]);
       }
-      await WailsService.saveMessage(errMsg.id, targetSessionId, 'error', errMsg.text, JSON.stringify({ providerFailure }));
+      await WailsService.saveMessage(errMsg.id, targetSessionId, 'error', errMsg.text, JSON.stringify({ providerFailure, runtimeError: errMsg.runtimeError, toolCalls: errMsg.toolCalls, trajectory: errMsg.trajectory }));
     } finally {
       clearInterval(liveTimer);
       unsubAgent();

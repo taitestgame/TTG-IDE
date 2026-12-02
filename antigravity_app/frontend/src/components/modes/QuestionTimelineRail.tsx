@@ -88,11 +88,11 @@ export const QuestionTimelineRail: React.FC<QuestionTimelineRailProps> = ({
     }
   };
 
-  const handleMouseEnter = (e: React.MouseEvent<HTMLDivElement>, idx: number) => {
+  const handleMouseEnter = (e: React.SyntheticEvent<HTMLButtonElement>, idx: number) => {
     const rect = e.currentTarget.getBoundingClientRect();
     setTooltipPos({
       top: rect.top + rect.height / 2,
-      left: rect.right + 10,
+      left: rect.left - 8,
     });
     setHoveredIdx(idx);
   };
@@ -105,6 +105,8 @@ export const QuestionTimelineRail: React.FC<QuestionTimelineRailProps> = ({
         className="hide-scrollbar"
         style={{
           position: 'relative',
+          flex: '0 0 28px',
+          alignSelf: 'center',
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
@@ -134,10 +136,13 @@ export const QuestionTimelineRail: React.FC<QuestionTimelineRailProps> = ({
             const isHovered = hoveredIdx === idx;
 
             return (
-              <div
+              <button
+                type="button"
                 key={q.id}
                 onMouseEnter={(e) => handleMouseEnter(e, idx)}
                 onMouseLeave={() => setHoveredIdx(null)}
+                onFocus={(e) => handleMouseEnter(e, idx)}
+                onBlur={() => setHoveredIdx(null)}
                 onClick={() => scrollToQuestion(q.id)}
                 style={{
                   display: 'flex',
@@ -146,6 +151,8 @@ export const QuestionTimelineRail: React.FC<QuestionTimelineRailProps> = ({
                   width: '28px',
                   height: '14px',
                   cursor: 'pointer',
+                  border: 0,
+                  background: 'none',
                   padding: '2px 0',
                 }}
                 aria-label={`Cuộn đến câu hỏi #${q.index}`}
@@ -161,22 +168,22 @@ export const QuestionTimelineRail: React.FC<QuestionTimelineRailProps> = ({
                     boxShadow: 'none',
                   }}
                 />
-              </div>
+              </button>
             );
           })}
         </div>
       </div>
 
       {/* Floating Tooltip positioned via createPortal directly into document.body (Free from any ancestor CSS transform) */}
-      {hoveredIdx !== null && tooltipPos && userQuestions[hoveredIdx] && createPortal(
+      {hoveredIdx !== null && tooltipPos && tooltipPos.left >= 100 && userQuestions[hoveredIdx] && createPortal(
         <div
           style={{
             position: 'fixed',
             left: `${tooltipPos.left}px`,
             top: `${tooltipPos.top}px`,
-            transform: 'translateY(-50%)',
+            transform: 'translate(-100%, -50%)',
             width: 'max-content',
-            maxWidth: '300px',
+            maxWidth: `min(280px, ${tooltipPos.left - 8}px)`,
             background: 'var(--ttg-bg-elevated)',
             border: '1px solid var(--ttg-border-default)',
             borderRadius: '8px',

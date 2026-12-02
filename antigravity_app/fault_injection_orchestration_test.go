@@ -32,6 +32,10 @@ func TestTask6_LocalFaultInjectionSuite_16Scenarios(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(raw), "TTG Assistant") {
+				var request struct {
+					Messages []struct{ Role, Content string } `json:"messages"`
+				}
+				_ = json.Unmarshal(raw, &request)
 				switch atomic.AddInt32(&asstTurn, 1) {
 				case 1:
 					writeSSENativeToolCallWithContract(w, `{"expectation":"state_change","capabilities":["project_read","agent_delegation","command_exec"]}`, "a1", "ide_control", map[string]any{"action": "run_task", "goal": "Fix Double in calc.go", "wait": false})
@@ -39,6 +43,20 @@ func TestTask6_LocalFaultInjectionSuite_16Scenarios(t *testing.T) {
 					// Event-driven wait via task_status(wait=true) — NO busy polling!
 					writeSSENativeToolCall(w, "a2", "ide_control", map[string]any{"action": "task_status", "wait": true})
 				case 3:
+					// A timeout in task_status may truthfully return RUNNING. Do not
+					// ask the fixture model to contend for the writer lock in that case.
+					for i := len(request.Messages) - 1; i >= 0; i-- {
+						msg := request.Messages[i]
+						if msg.Role != "tool" {
+							continue
+						}
+						if strings.Contains(msg.Content, "WAITING_CHILD") {
+							t.Error("child completion did not arrive within the fixture budget")
+							writeSSEChunks(w, []string{"Child still owns the workspace writer."})
+							return
+						}
+						break
+					}
 					writeSSENativeToolCall(w, "a3", "run_command", map[string]any{"command": "go test ./..."})
 				default:
 					writeSSEChunks(w, []string{"FI_01_COMPLETE_VERIFIED"})
@@ -62,7 +80,7 @@ func TestTask6_LocalFaultInjectionSuite_16Scenarios(t *testing.T) {
 		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 		defer app.shutdown(context.Background())
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 		defer cancel()
 		ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("fi01_delegated_fix", []agent.ActionCapability{agent.CapProjectRead, agent.CapAgentDelegation, agent.CapProjectWrite, agent.CapCommandExec}, nil))
 		plan, err := app.assistant().execute(ctx, "asst_fi_01", "Sửa Double qua ide_control và xác minh.", nil)

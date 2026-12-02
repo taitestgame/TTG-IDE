@@ -39,6 +39,7 @@
 
 .ttg-notifications-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   color: var(--ttg-text-primary);
   font-size: 13px;
@@ -59,6 +60,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
   min-height: 56px;
   padding: 9px 10px 9px 15px;
   border-radius: 18px;
@@ -80,6 +82,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
+  flex-wrap: wrap;
 }
 
 .ttg-notifications-read,
@@ -131,7 +134,10 @@
   padding: 0;
   margin: 0;
   max-height: min(380px, 54vh);
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-width: thin;
   overscroll-behavior: contain;
 }
@@ -171,6 +177,7 @@
 }
 
 .ttg-notifications-entry-heading strong {
+  overflow-wrap: anywhere;
   font-weight: 620;
   font-size: 12px;
 }
@@ -192,16 +199,17 @@
 
 .ttg-notifications-route {
   display: flex;
-  align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 5px;
   font-size: 11px;
 }
 
 .ttg-notifications-route span {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .ttg-notifications-route span[aria-label] {

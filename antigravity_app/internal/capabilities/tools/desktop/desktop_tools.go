@@ -545,53 +545,67 @@ func launchDesktopAppObserved(ctx context.Context, workDir, appName string) (str
 	ev.PID = pid
 	ev.LifecycleState = capabilities.ProcessLifecycleStarted
 
+	return observeStartedDesktopApp(ctx, cmd, appName, targetExe, ev, boundary)
+}
+
+func observeStartedDesktopApp(ctx context.Context, cmd *exec.Cmd, appName, targetExe string, ev capabilities.ProcessEvidence, boundary capabilities.ExecutionBoundaryEvidence) (string, capabilities.ProcessEvidence, capabilities.ExecutionBoundaryEvidence, error) {
 	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- cmd.Wait()
-	}()
+	go func() { waitCh <- cmd.Wait() }()
 
-	// Observe brief startup window to distinguish immediate crash/exit from active RUNNING process.
-	probeTimer := time.NewTimer(150 * time.Millisecond)
-	defer probeTimer.Stop()
-
-	select {
-	case <-ctx.Done():
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+	observeExit := func(waitErr error) (string, capabilities.ProcessEvidence, capabilities.ExecutionBoundaryEvidence, error) {
+		if cmd.ProcessState == nil {
+			ev.LifecycleState = capabilities.ProcessLifecycleUnknown
+			return "", ev, boundary, fmt.Errorf("could not observe the exit of %q: %v", appName, waitErr)
 		}
+		code := cmd.ProcessState.ExitCode()
+		ev.Done = true
+		ev.ExitCode = &code
+		ev.LifecycleState = capabilities.ProcessLifecycleExited
+		if waitErr != nil {
+			return "", ev, boundary, fmt.Errorf("launched %q (pid=%d) exited during observation: %w", appName, ev.PID, waitErr)
+		}
+		return fmt.Sprintf("Launched %q (%s, pid=%d), launcher process exited (exit=%d). Verify target window state before confirming completion.", appName, targetExe, ev.PID, code), ev, boundary, nil
+	}
+	cancelObservation := func() (string, capabilities.ProcessEvidence, capabilities.ExecutionBoundaryEvidence, error) {
+		_ = cmd.Process.Kill()
 		select {
 		case <-waitCh:
 		case <-time.After(2 * time.Second):
 		}
 		ev.Canceled = true
-		ev.Done = false
-		ev.ExitCode = nil
 		ev.LifecycleState = capabilities.ProcessLifecycleUnknown
 		return "", ev, boundary, ctx.Err()
-
-	case waitErr := <-waitCh:
-		ev.Done = true
-		ev.LifecycleState = capabilities.ProcessLifecycleExited
-		if cmd.ProcessState != nil {
-			code := cmd.ProcessState.ExitCode()
-			ev.ExitCode = &code
-		}
-		if waitErr != nil {
-			return "", ev, boundary, fmt.Errorf("launched %q (pid=%d) exited immediately with error: %w", appName, pid, waitErr)
-		}
-		return fmt.Sprintf("Launched %q (%s, pid=%d), launcher process exited (exit=%d). Verify target window state before confirming completion.", appName, targetExe, pid, *ev.ExitCode), ev, boundary, nil
-
-	case <-probeTimer.C:
-		// Process is still alive; NEVER mark Done=true or synthesize ExitCode=0!
-		ev.Done = false
-		ev.ExitCode = nil
-		if capabilities.IsProcessRunning(pid) {
-			ev.LifecycleState = capabilities.ProcessLifecycleRunning
-		} else {
-			ev.LifecycleState = capabilities.ProcessLifecycleStarted
-		}
-		return fmt.Sprintf("Launched %q (%s, pid=%d, state=%s). Process is not exited; verify window state before confirming completion.", appName, targetExe, pid, ev.LifecycleState), ev, boundary, nil
 	}
+
+	probeTimer := time.NewTimer(150 * time.Millisecond)
+	defer probeTimer.Stop()
+	select {
+	case <-ctx.Done():
+		return cancelObservation()
+	case waitErr := <-waitCh:
+		return observeExit(waitErr)
+	case <-probeTimer.C:
+	}
+
+	// The timer and cmd.Wait may become ready together. Query the original process
+	// handle so a signaled process cannot be reported as running, even if the
+	// waiter has not yet published its result. A process can exit after this snapshot.
+	exited, probeErr := desktopProcessSignaled(cmd.Process, 0)
+	if exited || errors.Is(probeErr, os.ErrProcessDone) {
+		select {
+		case waitErr := <-waitCh:
+			return observeExit(waitErr)
+		case <-ctx.Done():
+			return cancelObservation()
+		}
+	}
+	if ctx.Err() != nil {
+		return cancelObservation()
+	}
+	if probeErr == nil {
+		ev.LifecycleState = capabilities.ProcessLifecycleRunning
+	}
+	return fmt.Sprintf("Launched %q (%s, pid=%d, observation=%s). Verify target window state before confirming completion.", appName, targetExe, ev.PID, ev.LifecycleState), ev, boundary, nil
 }
 
 // [TakeDesktopScreenshot] Tác dụng: Xử lý nghiệp vụ take desktop screenshot.

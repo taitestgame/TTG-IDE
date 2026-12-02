@@ -430,6 +430,18 @@ export default function AssistantWindow({
   }
 
   const activityEvents = assistantActivityEvents(snapshot.events);
+  const currentTools = new Map<string, { name: string; status: string }>();
+  let lastRunStart = snapshot.events.length - 1;
+  while (lastRunStart >= 0 && snapshot.events[lastRunStart].type !== 'run_started') lastRunStart--;
+  for (const event of snapshot.events.slice(Math.max(0, lastRunStart))) {
+    const tool = event.payload;
+    if ((event.type === 'tool_start' || event.type === 'tool_end') && tool?.id && tool?.name) {
+      const status = event.type === 'tool_end'
+        ? (tool.isError ? 'Gặp lỗi' : 'Đã kết thúc')
+        : (snapshot.running ? 'Đang chạy' : 'Chưa có kết quả');
+      currentTools.set(tool.id, { name: tool.name, status });
+    }
+  }
   const hasRunningTask = snapshot.running || snapshot.delegations?.some(task => task.state === 'RUNNING');
   const showStop = hasRunningTask && !text.trim();
   const composerAction = showStop ? 'Dừng tác vụ' : snapshot.question ? 'Gửi câu trả lời' : snapshot.running ? 'Gửi bổ sung' : 'Gửi yêu cầu';
@@ -838,6 +850,14 @@ export default function AssistantWindow({
                   ))}
                 </div>
                 <small>Chọn đáp án hoặc nhập câu trả lời bên dưới.</small>
+              </div>
+            )}
+
+            {currentTools.size > 0 && (
+              <div aria-label="Các bước thực thi" aria-live="polite" className="asst-execution-steps">
+                {[...currentTools].map(([key, tool]) => (
+                  <p key={key}><strong>{tool.name}</strong> · {tool.status}</p>
+                ))}
               </div>
             )}
 

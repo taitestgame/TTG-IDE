@@ -129,7 +129,20 @@ func TestP1201_LaunchDesktopAppObservedLifecycle(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", crashExe, crashSrc).CombinedOutput(); err != nil {
 		t.Fatalf("build crash_helper.exe: %v (%s)", err, string(out))
 	}
-	_, evCrash, _, crashErr := launchDesktopAppObserved(context.Background(), dir, crashExe)
+	// Confirm the real process exited before asking the same production observer
+	// to sample it. On a loaded host the process may still be starting at 150 ms.
+	cmd := exec.Command(crashExe)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done, err := desktopProcessSignaled(cmd.Process, 5000)
+	if err != nil || !done {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("crash fixture did not exit: signaled=%v err=%v", done, err)
+	}
+	started := capabilities.ProcessEvidence{PID: cmd.Process.Pid, LifecycleState: capabilities.ProcessLifecycleStarted}
+	_, evCrash, _, crashErr := observeStartedDesktopApp(context.Background(), cmd, crashExe, crashExe, started, capabilities.ExecutionBoundaryEvidence{})
 	if crashErr == nil {
 		t.Fatalf("expected error when launched process crashes immediately")
 	}

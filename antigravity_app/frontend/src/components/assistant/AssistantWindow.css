@@ -1774,3 +1774,12 @@ button.asst-danger:hover {
     grid-template-columns: 1fr;
   }
 }
+
+.asst-execution-steps {
+  font-size: 12px;
+  color: var(--ttg-text-secondary);
+  overflow-wrap: anywhere;
+}
+.asst-execution-steps p {
+  margin: 4px 0;
+}

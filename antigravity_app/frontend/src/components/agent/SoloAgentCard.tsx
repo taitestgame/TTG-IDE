@@ -8,7 +8,6 @@ import React from 'react';
 import {
   Check,
   Copy,
-  Undo2,
 } from 'lucide-react';
 import { UnifiedMessage, ToolCall } from '../../types';
 import { MarkdownMessage } from './MarkdownMessage';
@@ -23,7 +22,6 @@ export interface SoloAgentCardProps {
   onAcceptAll?: () => void;
   onRejectAll?: () => void;
   onCloseDiffCard?: () => void;
-  onUndo?: (msg: UnifiedMessage) => void;
   copiedId?: string | null;
   onCopyText?: (text: string, id: string) => void;
   // Live running turn props
@@ -44,7 +42,6 @@ export const SoloAgentCard: React.FC<SoloAgentCardProps> = ({
   onAcceptAll,
   onRejectAll,
   onCloseDiffCard,
-  onUndo,
   copiedId,
   onCopyText,
   isLive = false,
@@ -135,13 +132,20 @@ export const SoloAgentCard: React.FC<SoloAgentCardProps> = ({
         </details>
       )}
 
+      {message?.runtimeError && (
+        <details className="ttg-assistant-error">
+          <summary>Chi tiết lỗi thực thi</summary>
+          <pre>{message.runtimeError}</pre>
+        </details>
+      )}
+
       {isLive && !effectiveText && effectiveTrajectory.length === 0 && (
         <div style={{ padding: '4px 0' }}>
           <WorkingIndicator />
         </div>
       )}
 
-      {/* 4. Minimal Action Row (Copy & Undo) - Không khung hộp, nhỏ gọn tinh tế dưới chân tin nhắn */}
+      {/* 4. Minimal Action Row (Copy) - Không khung hộp, nhỏ gọn tinh tế dưới chân tin nhắn */}
       {!isLive && effectiveText && (
         <div
           style={{
@@ -175,28 +179,6 @@ export const SoloAgentCard: React.FC<SoloAgentCardProps> = ({
             <span>{copiedId === message?.id ? 'Đã sao chép' : 'Sao chép'}</span>
           </button>
 
-          {onUndo && message && (
-            <button
-              type="button"
-              onClick={() => onUndo(message)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '4px',
-                background: 'none',
-                border: 'none',
-                color: '#71717a',
-                fontSize: '11px',
-                cursor: 'pointer',
-                padding: '2px 4px',
-              }}
-              className="hover:text-zinc-200"
-              title="Thu hồi và chỉnh sửa lại tin nhắn này (Undo)"
-            >
-              <Undo2 size={12} />
-              <span>Undo</span>
-            </button>
-          )}
         </div>
       )}
 
