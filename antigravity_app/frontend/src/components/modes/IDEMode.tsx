@@ -596,14 +596,6 @@ export const IDEMode: React.FC<IDEModeProps> = ({
             <span style={{ fontSize: '10px', color: 'var(--ttg-text-muted)' }}>powershell</span>
           </div>
         )}
-        {/* Local Editor Status Bar (clean metadata only — no duplicate layout toggles) */}
-        <footer className="workbench-status" data-testid="code-local-status">
-          <span title={workspace}>{workspace || 'Chưa mở dự án'}</span>
-          <div>
-            {activeFile && <span>{activeFile.split(/[/\\]/).pop()}</span>}
-            <span>{checkpoints.length} điểm lưu</span>
-          </div>
-        </footer>
       </div>
 
       {/* DRAGGABLE RESIZER: Editor - Chat & RIGHT: AI Assistant Panel */}

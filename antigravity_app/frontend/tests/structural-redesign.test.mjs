@@ -58,7 +58,7 @@ test('Phase 2 Structural Acceptance Gate: Halyard 3-column WorkbenchShell & layo
   assert.match(sidebar, /id:\s*'multi-ai'/, 'Primary navigation must expose Multi-AI directly');
 
   // 11. Code Mode has local editor status (not global footer)
-  assert.match(ide, /data-testid="code-local-status"/, 'Code Mode must own its local editor status bar');
+  assert.doesNotMatch(ide, /data-testid="code-local-status"/, 'Code Mode hides the redundant footer');
 
   // 12 & 15. Vibe Mode removed duplicate internal sidebar & uses shared ConversationHeader/EmptyState
   assert.doesNotMatch(vibe, /className="vibe-sidebar workbench-sidebar"/, 'VibeMode must not render duplicate sidebar');

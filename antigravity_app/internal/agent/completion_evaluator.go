@@ -52,6 +52,7 @@ type UnifiedCompletionInput struct {
 	TurnBudgetExhausted      bool
 	IncompleteRecoveryReason string
 	HasCallError             bool
+	ProviderFailure          *ProviderFailureDetails
 }
 
 // UnifiedCompletionResult is the single authoritative completion decision consumed by
@@ -87,7 +88,7 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 	enforcedHostReport := false
 
 	// 1. Apply existing Phase 13/14 Host-Rendered Authoritative Report when present.
-	if in.HostReport != nil && strings.TrimSpace(in.HostReport.ComposedFinalAnswer) != "" {
+	if in.ProviderFailure == nil && in.HostReport != nil && strings.TrimSpace(in.HostReport.ComposedFinalAnswer) != "" {
 		answer = in.HostReport.ComposedFinalAnswer
 		enforcedHostReport = true
 	}
@@ -163,7 +164,7 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 			// deliverable EXCLUSIVELY from host constraint-matched evidence whenever there is any
 			// shortfall, excluded/unmatched records, non-completed status, or verified structured
 			// list — completely eliminating fabricated items and false count claims (e.g., 10/10 vs 3/10).
-			if !enforcedHostReport && g.Constraints.TargetCount > 0 &&
+			if in.ProviderFailure == nil && !enforcedHostReport && g.Constraints.TargetCount > 0 &&
 				(g.VerifiedCount < g.Constraints.TargetCount ||
 					g.ObservedCount > g.VerifiedCount ||
 					len(g.VerifiedResources) > 0 ||
@@ -180,7 +181,7 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 	// Fallback authoritative replacement when StructuredLedger itself proves truncation shortfall,
 	// search_web count shortfall, OR multi-batch under-reporting (e.g., host collected 13 verified
 	// records across batches for a requested count of 10, yet the model only summarized 6 from one batch).
-	if !enforcedHostReport && !in.ConversationalFastPath && in.StructuredLedger != nil {
+	if in.ProviderFailure == nil && !enforcedHostReport && !in.ConversationalFastPath && in.StructuredLedger != nil {
 		needCoverageRepair := false
 		if in.StructuredLedger.SearchRequestedCount > 0 && len(in.StructuredLedger.Records) > 0 {
 			wantCoverage := in.StructuredLedger.SearchRequestedCount
@@ -206,6 +207,10 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 
 	unknownOutcome := in.HaltedUncertain || verdict.UnknownOutcome
 	execVerified := verdict.ExecutionEvidenceVerified && len(in.ExecutedToolCalls) > 0
+	if in.ProviderFailure != nil {
+		verdict.Accepted = false
+		verdict.Reason = in.ProviderFailure.StopReason
+	}
 
 	res := UnifiedCompletionResult{
 		Verdict:                   verdict,
@@ -233,11 +238,14 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 		res.TaskCompleted = false
 		res.CheckpointStatus = TaskStateInterrupted
 		res.CheckpointReason = "INCOMPLETE:" + in.IncompleteRecoveryReason
-	case in.HasCallError:
+	case in.HasCallError || in.ProviderFailure != nil:
 		res.TaskStatus = "FAILED"
 		res.TaskCompleted = false
 		res.CheckpointStatus = TaskStateFailed
 		res.CheckpointReason = "FAILED"
+		if in.ProviderFailure != nil {
+			res.CheckpointReason = in.ProviderFailure.StopReason
+		}
 	case goalUnsatisfiedStatus == "BLOCKED":
 		res.TaskStatus = "BLOCKED"
 		res.TaskCompleted = false

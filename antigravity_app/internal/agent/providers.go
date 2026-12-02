@@ -915,6 +915,7 @@ type modelHTTPAttempt struct {
 	dispatchState *modelAttemptDispatchState
 	resp          *http.Response
 	rawBody       io.ReadCloser
+	diagnostic    *diagnosticResponseBody
 	closeOnce     sync.Once
 	finalizeOnce  sync.Once
 }
@@ -930,7 +931,11 @@ type trackedAttemptBody struct {
 }
 
 func (b *trackedAttemptBody) Read(p []byte) (int, error) {
-	return b.attempt.rawBody.Read(p)
+	n, err := b.attempt.rawBody.Read(p)
+	if b.attempt.diagnostic != nil {
+		b.attempt.diagnostic.record(p[:n])
+	}
+	return n, err
 }
 
 func (b *trackedAttemptBody) Close() error {
@@ -946,6 +951,12 @@ func (a *modelHTTPAttempt) closeRawBody() error {
 	a.closeOnce.Do(func() {
 		if a.rawBody != nil {
 			err = a.rawBody.Close()
+		}
+		if a.diagnostic != nil {
+			appendForensicDiagnostic(a.cfg.WorkspaceRoot, a.logical.sessionID, "provider_response_body", map[string]any{
+				"provider": a.provider, "model": a.cfg.Model, "correlation_id": a.corrID,
+				"http_status": a.resp.StatusCode, "body": a.diagnostic.snapshot(a.cfg.APIKey),
+			})
 		}
 	})
 	return err
@@ -1396,6 +1407,17 @@ func doTrackedModelAttempt(
 		resp:          resp,
 		rawBody:       resp.Body,
 	}
+	if currentWireLogMode() == WireLogModeDiagnostic {
+		att.diagnostic = &diagnosticResponseBody{}
+		requestBody, ok := diagnosticJSON(payload, cfg.APIKey)
+		if !ok {
+			requestBody = "[OMITTED: invalid JSON or body exceeds capture limit]"
+		}
+		appendForensicDiagnostic(cfg.WorkspaceRoot, sessionID, "provider_request_body", map[string]any{
+			"provider": providerName, "model": cfg.Model, "correlation_id": corrID, "attempt": attemptNum,
+			"body": requestBody,
+		})
+	}
 	resp.Body = &trackedAttemptBody{attempt: att}
 	return att, resp, nil
 }
@@ -1639,6 +1661,10 @@ func (h *AgentRuntime) callModelWithConfigRaw(ctx context.Context, sessionID str
 				statusCode := 200
 				if err != nil {
 					statusCode = 500
+					var providerErr *ProviderError
+					if errors.As(err, &providerErr) && providerErr.HTTPStatus > 0 {
+						statusCode = providerErr.HTTPStatus
+					}
 				}
 				if !hostOwnsModelEvidence(ctx) {
 					LogAIWireTraffic(cfg.WorkspaceRoot, cfg.BaseURL, cfg.Model, sessionID, reqMap, output, reqDuration, statusCode, err)
@@ -2381,6 +2407,7 @@ func callGeminiNative(ctx context.Context, sessionID string, cfg AgentRuntimeCon
 	var resp *http.Response
 	var capturedLimits *ModelRateLimitState
 	var retryWaited time.Duration
+	schemaRecovered := false
 	for retries := 0; ; retries++ {
 		curAttempt, resp, err = doTrackedModelAttempt(ctx, cfg, "gemini-native", sessionID, &callbacks, endpoint, payload, imgCount, outputLimit, buildReq)
 		if err != nil {
@@ -2391,6 +2418,21 @@ func callGeminiNative(ctx context.Context, sessionID string, cfg AgentRuntimeCon
 		}
 		if st := callbacks.captureRateLimits(sessionID, "gemini-native", cfg.Model, resp.Header); st != nil {
 			capturedLimits = st
+		}
+		if resp.StatusCode == http.StatusBadRequest {
+			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			curAttempt.FinishHTTPError(resp.StatusCode, errBody, 0, false, false)
+			providerErr := parseProviderErrorFromBody("Gemini API", resp.StatusCode, errBody)
+			if !schemaRecovered && recoverGeminiDeclaration(body, tools, providerErr) {
+				payload, err = json.Marshal(body)
+				if err != nil {
+					return nil, fmt.Errorf("encode Gemini schema recovery: %w", err)
+				}
+				schemaRecovered = true
+				callbacks.emit("provider_schema_recovery", sessionID, map[string]any{"http_status": providerErr.HTTPStatus, "reason": providerErr.ProviderStatus})
+				continue
+			}
+			return nil, providerErr
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -2586,19 +2628,36 @@ func geminiRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]any,
 	body["generationConfig"] = map[string]any{"maxOutputTokens": maxOutput}
 	if useNativeTools {
 		declarations := make([]map[string]any, 0, len(tools))
+		names := make(map[string]bool, len(tools))
 		for _, tool := range tools {
 			function, _ := tool["function"].(map[string]any)
 			if function == nil {
-				continue
+				return nil, fmt.Errorf("GEMINI_SCHEMA_INVALID: tool is missing a function declaration")
 			}
-			declaration := map[string]any{"name": function["name"]}
+			name, _ := function["name"].(string)
+			if !geminiFunctionName.MatchString(name) {
+				return nil, fmt.Errorf("GEMINI_SCHEMA_INVALID: invalid function name %q", name)
+			}
+			if names[name] {
+				return nil, fmt.Errorf("GEMINI_SCHEMA_INVALID: duplicate function %q", name)
+			}
+			names[name] = true
+			declaration := map[string]any{"name": name}
 			if description, ok := function["description"]; ok {
 				declaration["description"] = description
 			}
 			if parameters, ok := function["parameters"]; ok {
-				declaration["parameters"] = sanitizeGeminiSchema(parameters)
+				canonical, wire, useJSON, _, err := prepareGeminiParameters(parameters)
+				if err != nil {
+					return nil, fmt.Errorf("GEMINI_SCHEMA_INVALID: %s: %w", name, err)
+				}
+				if useJSON {
+					declaration["parametersJsonSchema"] = canonical
+				} else {
+					declaration["parameters"] = wire
+				}
 			}
-			if declaration["parameters"] == nil {
+			if _, hasParameters := function["parameters"]; !hasParameters {
 				declaration["parameters"] = map[string]any{
 					"type":       "OBJECT",
 					"properties": map[string]any{},
@@ -2659,6 +2718,8 @@ func sanitizeGeminiSchema(value any) any {
 			"type": true, "format": true, "description": true, "nullable": true, "enum": true,
 			"items": true, "properties": true, "required": true, "minimum": true, "maximum": true,
 			"minLength": true, "maxLength": true, "minItems": true, "maxItems": true, "pattern": true,
+			"minProperties": true, "maxProperties": true, "anyOf": true, "title": true,
+			"default": true, "propertyOrdering": true,
 		}
 		clean := make(map[string]any)
 
@@ -2705,13 +2766,26 @@ func sanitizeGeminiSchema(value any) any {
 
 		// 4. Copy other allowed keywords
 		for key, child := range node {
-			if key == "type" || key == "properties" || key == "items" || key == "required" {
+			if key == "type" || key == "properties" || key == "items" || key == "required" || key == "enum" {
 				continue
 			}
 			if !allowed[key] {
 				continue
 			}
-			clean[key] = sanitizeGeminiSchema(child)
+			if key == "anyOf" {
+				clean[key] = sanitizeGeminiSchema(child)
+			} else {
+				clean[key] = child
+			}
+		}
+		if values, ok := node["enum"].([]any); ok && len(values) > 0 {
+			if clean["type"] == "STRING" {
+				clean["enum"] = values
+			} else if len(values) == 1 {
+				if n, ok := values[0].(json.Number); ok {
+					clean["minimum"], clean["maximum"] = n, n
+				}
+			}
 		}
 
 		// 5. Sanitize Required:
@@ -5034,6 +5108,9 @@ func classifyModelError(err error) modelErrorClass {
 	}
 	var provErr *ProviderError
 	if errors.As(err, &provErr) {
+		if geminiSchemaRejection(provErr) != nil {
+			return modelErrorClass{permanent: true, label: "provider tool schema rejection"}
+		}
 		statusUpper := strings.ToUpper(strings.TrimSpace(provErr.ProviderStatus))
 		msgLower := strings.ToLower(provErr.Message)
 		if containsAny(msgLower, "image too large", "image dimensions", "image size", "exceeds maximum") ||

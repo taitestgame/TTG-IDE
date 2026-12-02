@@ -756,10 +756,19 @@ export default function AssistantWindow({
                   className={`asst-message${message.sender === 'user' ? ' asst-user' : ''}${message.sender === 'error' ? ' asst-message-error' : ''}`}
                   key={message.id}
                 >
-                  <small>
-                    {message.sender === 'user' ? 'Anh' : message.sender === 'error' ? 'Lỗi' : 'Trợ lý'}
-                  </small>
-                  {message.sender === 'error' && /Lỗi gọi Model AI|upstream_failed|HTTP [45]\d\d/i.test(message.content) ? (
+                  {message.sender === 'error' && <small>Lỗi</small>}
+                  {message.sender === 'error' && meta.providerFailure ? (
+                    <div className="ttg-assistant-error">
+                      <p>{message.content}</p>
+                      <details><summary>Chi tiết kỹ thuật</summary><pre>{[
+                        meta.providerFailure.provider,
+                        meta.providerFailure.httpStatus ? `HTTP ${meta.providerFailure.httpStatus}` : '',
+                        meta.providerFailure.reason,
+                        meta.providerFailure.stopReason,
+                        meta.providerFailure.message,
+                      ].filter(Boolean).join('\n')}</pre></details>
+                    </div>
+                  ) : message.sender === 'error' && /Lỗi gọi Model AI|upstream_failed|HTTP [45]\d\d/i.test(message.content) ? (
                     <div className="ttg-assistant-error">
                       <strong>Mô hình chưa trả lời được</strong>
                       <p>Nhà cung cấp trả về lỗi. Bạn có thể thử lại hoặc chọn mô hình khác.</p>

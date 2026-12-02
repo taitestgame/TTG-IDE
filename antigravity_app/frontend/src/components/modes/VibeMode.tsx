@@ -857,13 +857,6 @@ export const VibeMode: React.FC<VibeModeProps> = ({
           onToggleTimeline={onToggleTimeline}
         />
 
-        {(loading || pendingApproval) && <div className="vibe-operation-bar" role="status" aria-live="polite">
-          <span className={`vibe-state-dot ${loading ? 'is-running' : ''}`} />
-          <span className="vibe-operation-phase" title={liveStatus || undefined}>{pendingApproval ? 'Đang chờ phê duyệt' : loading ? liveStatus || 'Đang xử lý yêu cầu' : 'Sẵn sàng'}</span>
-          {loading && <span className="vibe-operation-time">{liveSeconds}s</span>}
-          {loading && <button type="button" onClick={onCancelChat} className="vibe-operation-stop"><Square size={10} />Dừng</button>}
-        </div>}
-
         {/* Middle Scrollable Conversation Stream (Halyard 748px content width) */}
         <div style={{ flex: 1, width: '100%', display: 'flex', position: 'relative', overflow: 'hidden', minHeight: 0 }}>
           <div

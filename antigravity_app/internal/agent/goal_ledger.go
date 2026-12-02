@@ -448,6 +448,12 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 
 	prop := in.Proposal
 	hasProp := prop != nil
+	calendarWindow := explicitUserCalendarWindow(in.TurnUserText)
+	if calendarWindow != "" && hasProp {
+		copy := *prop
+		copy.TimeWindow = calendarWindow
+		prop = &copy
+	}
 
 	// Determine effective category & action purely from structured proposal + host contract.
 	cat := GoalCategory("")
@@ -550,6 +556,9 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 			}
 		}
 		applyContractConstraintsToGoal(g, in.Contract, canMutate, canDeliver)
+		if calendarWindow != "" {
+			g.Constraints.TimeWindow = calendarWindow
+		}
 		// P0 M3 Closure: re-evaluate ALL previously observed evidence against the revised constraints!
 		// Never retain stale verified status that violates revised time_window, timezone, timestamp_field, or resource_type.
 		ReevaluateGoalEvidence(g, ledger.referenceNow())
@@ -612,6 +621,11 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 		if applyContractConstraintsToGoal(g, in.Contract, canMutate, canDeliver) {
 			changed = true
 		}
+		if calendarWindow != "" && g.Constraints.TimeWindow != calendarWindow {
+			g.Constraints.TimeWindow = calendarWindow
+			ReevaluateGoalEvidence(g, ledger.referenceNow())
+			changed = true
+		}
 		if changed || act == GoalActionContinue {
 			ledger.Revision++
 			g.Revision = ledger.Revision
@@ -659,6 +673,7 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 		UpdatedAt: now,
 		Revision:  ledger.Revision,
 	}
+	g.Constraints.TimeWindow = calendarWindow
 	if hasProp {
 		g.Expectation = clampExpectationToScope(prop.Expectation, canMutate, canDeliver)
 		g.Constraints.TargetCount = prop.TargetCount

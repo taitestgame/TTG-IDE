@@ -218,7 +218,7 @@ func (e *DiagnosticPivotEngine) Evaluate(h *AgentRuntime, in DiagnosticPivotInpu
 
 	// 3. Search tool insufficient -> pivot to structured source (fetch_web_request or connected MCP tools).
 	canAutoFetch := false
-	if h != nil && h.capManager != nil && h.capManager.ToolEnabled("fetch_web_request") && in.ActiveScope.AllowsEffects([]EffectKind{EffectRead}) {
+	if canUseTool("fetch_web_request") && in.ActiveScope.AllowsEffects([]EffectKind{EffectRead}) {
 		if def, ok := h.capManager.GetDefinition("fetch_web_request"); ok {
 			canAutoFetch = !def.RequiresAuth || strings.EqualFold(strings.TrimSpace(in.PermissionMode), "full")
 		}

@@ -158,8 +158,12 @@ func TestAutonomous_01_IncidentReplay_55KBJSONDeliversAll10VerifiedRecords(t *te
 	defer modelSrv.Close()
 
 	rt, _ := newAutonomousTestRuntime(t, modelSrv.URL, "gemini-native", "native", "")
-	sys := asstPrompt.BuildTurnSystemPromptForProfile("full", "", "", time.Date(2026, 12, 1, 20, 30, 0, 0, time.FixedZone("+07", 7*3600)))
-	plan, err := rt.ExecuteWithSystemAndConfig(context.Background(), "asst_incident_replay", sys, "Tìm cho tôi 10 repository mới nhất hôm nay", nil, rt.GetConfig())
+	incidentClock := time.Date(2026, 12, 1, 20, 30, 0, 0, time.FixedZone("+07", 7*3600))
+	seed := NewGoalLedger("asst_incident_replay")
+	seed.ReferenceTime = &incidentClock
+	rt.sessions.setGoalLedger(seed.SessionID, seed)
+	sys := asstPrompt.BuildTurnSystemPromptForProfile("full", "", "", incidentClock)
+	plan, err := rt.ExecuteWithSystemAndConfig(context.Background(), seed.SessionID, sys, "Tìm cho tôi 10 repository mới nhất hôm nay", nil, rt.GetConfig())
 	if err != nil {
 		t.Fatalf("incident replay failed: %v", err)
 	}

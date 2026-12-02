@@ -338,6 +338,12 @@ func TestM3_GoalLedger_ExactIncident_10ItemsToday_ToolDefault5_FollowUpContinuat
 	})
 
 	sessID := "asst_m3_incident_10_items"
+	// Keep the fixture's original record timestamps and evaluate "today" on
+	// the incident date, independently of the wall clock running this test.
+	reference := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+	seed := NewGoalLedger(sessID)
+	seed.ReferenceTime = &reference
+	rt.sessions.setGoalLedger(sessID, seed)
 	plan1, err := rt.Execute(context.Background(), sessID, "Tìm 10 repository tạo hôm nay (+07:00)", "", nil)
 	if err != nil {
 		mu.Lock()

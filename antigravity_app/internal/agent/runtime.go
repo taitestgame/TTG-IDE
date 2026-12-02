@@ -1951,6 +1951,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
 	executedKeys, persistedOpResults := ReconcileAndLoadPersistedOps(ctx, h.capManager, workspaceRoot, runConfig.SessionDir, sessionID, requestID)
 	hasCallError := false
+	var providerFailure *ProviderFailureDetails
 	consecutiveEmptyTurns := 0
 	consecutiveNoToolTurns := 0
 	autonomousEvidenceNudges := 0
@@ -2401,6 +2402,22 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			errStr := fmt.Sprintf("Lỗi gọi Model AI: %v", callErr)
 			if currentImageCount > 0 {
 				errStr = fmt.Sprintf("Lỗi xử lý ảnh cho model đang chọn %q: %v", runConfig.Model, callErr)
+			}
+			var apiErr *ProviderError
+			if errors.As(callErr, &apiErr) {
+				stopReason := "PROVIDER_REQUEST_FAILED"
+				if geminiSchemaRejection(apiErr) != nil {
+					stopReason = "PROVIDER_TOOL_SCHEMA_REJECTED"
+				}
+				providerFailure = &ProviderFailureDetails{
+					Provider: apiErr.Provider, HTTPStatus: apiErr.HTTPStatus,
+					Reason: apiErr.ProviderStatus, Message: compactText(redactWireSecrets(apiErr.Message), 1200), StopReason: stopReason,
+				}
+				errStr = "Nhà cung cấp mô hình từ chối yêu cầu. Tác vụ chưa hoàn tất."
+				if stopReason == "PROVIDER_TOOL_SCHEMA_REJECTED" {
+					errStr = "Nhà cung cấp mô hình từ chối cấu hình công cụ. Tác vụ chưa hoàn tất."
+				}
+				h.emit("provider_failure", sessionID, providerFailure)
 			}
 			h.emit("error", sessionID, errStr)
 			h.emit("status", sessionID, StatusFailed)
@@ -4086,6 +4103,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				}
 
 				histContent, _ := taskProgress.ObserveToolResult(canonicalToolName, tc)
+				if canonicalToolName == "search_web" && !tc.IsError {
+					histContent += adviseSearchCalendarMismatch(activeUserGoal, tc.Arguments)
+				}
 				history.Add(map[string]any{
 					"role":         "tool",
 					"tool_call_id": tc.ID,
@@ -4149,6 +4169,28 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 
 		postBatchReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 		orch.RecordObservedBatch(turn, len(executedBatchNames), postBatchReceipts)
+		if !orch.LegacyMode && !terminalToolFailure && !completionPending && turn < runConfig.MaxTurns {
+			ledger := BuildHostStructuredEvidenceLedger(postBatchReceipts)
+			if ledger != nil && ledger.SearchRequestedCount > ledger.SearchVerifiedMatchedCount && ledger.FetchCalls == 0 &&
+				!haltedUncertain && !hasUnknownOutcomeReceipt(postBatchReceipts) {
+				// Advise the next turn without consuming a diagnostic pivot.
+				// The pivot remains available if the model tries to stop early.
+				history.Add(map[string]any{
+					"role": "user",
+					"content": fmt.Sprintf("[HOST EVIDENCE SHORTFALL] Search verified %d of %d requested records. Continue using an authorized structured source if available. Preserve the original criteria and do not infer timestamps from trending lists.",
+						ledger.SearchVerifiedMatchedCount, ledger.SearchRequestedCount),
+					"_transient_nudge": true, "_provenance": "runtime_internal",
+				})
+			}
+		}
+		if currentWireLogMode() == WireLogModeDiagnostic && goalLedger != nil && goalLedger.ActiveGoal != nil {
+			g := goalLedger.ActiveGoal
+			appendForensicDiagnostic(workspaceRoot, sessionID, "goal_snapshot", map[string]any{
+				"turn": turn, "revision": goalLedger.Revision, "goal_id": g.ID, "status": g.Status,
+				"target_count": g.Constraints.TargetCount, "time_window": g.Constraints.TimeWindow,
+				"timestamp_field": g.Constraints.TimestampField, "verified_count": g.VerifiedCount,
+			})
+		}
 		var validatedToolNames []string
 		for _, tc := range parsedOutput.ToolCalls {
 			validatedToolNames = append(validatedToolNames, tc.Name)
@@ -4558,6 +4600,13 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if structuredLedger != nil {
 		plan.StructuredEvidence = structuredLedger
 	}
+	if explicitUserCalendarWindow(activeUserGoal) != "" && structuredLedger != nil && structuredLedger.SearchRequestedCount > 0 &&
+		(goalLedger == nil || goalLedger.ActiveGoal == nil || goalLedger.ActiveGoal.IsConversational()) {
+		goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
+			SessionID: sessionID, TurnUserText: activeUserGoal, Contract: contract,
+			EffectiveScope: actionScope, ExecutedToolCount: len(executedToolCalls),
+		})
+	}
 
 	// Phase: Complete — Single Unified CompletionEvaluator reconciling GoalLedger,
 	// CompletionContract, CompletionVerdict, Evidence-Bound Authoritative Rendering,
@@ -4580,9 +4629,15 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		TurnBudgetExhausted:      turnBudgetExhausted,
 		IncompleteRecoveryReason: incompleteRecoveryReason,
 		HasCallError:             hasCallError,
+		ProviderFailure:          providerFailure,
 	})
 	finalAnswer = unifiedCompletion.FinalAnswer
 	finalVerdict := unifiedCompletion.Verdict
+	appendForensicDiagnostic(workspaceRoot, sessionID, "terminal_state", map[string]any{
+		"request_id": requestID, "transitions": orch.Trace, "task_status": unifiedCompletion.TaskStatus,
+		"task_completed": unifiedCompletion.TaskCompleted, "stop_reason": unifiedCompletion.CheckpointReason,
+		"provider_failure": providerFailure,
+	})
 	// Persist session history strictly AFTER UnifiedCompletionEvaluator so follow-up
 	// turns receive ONLY the host-verified answer (never fabricated claims/items).
 	orch.PersistVerifiedTurnHistory(h, sessionID, history, finalAnswer, hasCallError, conversationalFastPath, activeUserMsg)
@@ -4619,6 +4674,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	plan.UnknownOutcome = unifiedCompletion.UnknownOutcome
 	plan.TaskStatus = unifiedCompletion.TaskStatus
 	plan.TaskCompleted = unifiedCompletion.TaskCompleted
+	plan.ProviderFailure = providerFailure
 	if cpErr := h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(unifiedCompletion.CheckpointStatus, unifiedCompletion.CheckpointReason, 0, 0, false)); cpErr != nil && unifiedCompletion.TaskCompleted {
 		return plan, cpErr
 	}
@@ -4705,13 +4761,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"unknownOutcome":            plan.UnknownOutcome,
 		"authoritativeReport":       plan.AuthoritativeReport,
 		"structuredEvidence":        plan.StructuredEvidence,
+		"providerFailure":           providerFailure,
 		"partialText":               partialText,
 	})
 
 	if hasCallError {
 		h.emit("status", sessionID, StatusFailed)
 		if tl != nil {
-			tl.Log("session_failed", map[string]any{"status": StatusFailed, "error": finalAnswer})
+			tl.Log("session_failed", map[string]any{"status": StatusFailed, "error": finalAnswer, "providerFailure": providerFailure})
 		}
 		return plan, fmt.Errorf("%s", finalAnswer)
 	}

@@ -237,6 +237,14 @@ export type TrajectoryItem =
   | { type: 'text'; id: string; text: string; turn?: number; attemptId?: string };
 
 // [UnifiedMessage] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho unified tin nhắn hội thoại | Liên kết: frontend/src/types/index.ts.
+export interface ProviderFailureDetails {
+  provider: string;
+  httpStatus?: number;
+  reason?: string;
+  message: string;
+  stopReason: string;
+}
+
 export interface UnifiedMessage {
   id: string;
   sender: 'user' | 'agent';
@@ -246,6 +254,7 @@ export interface UnifiedMessage {
   thinking?: string;
   workedTime?: string;
   statusNote?: string;
+  providerFailure?: ProviderFailureDetails;
   plan?: Plan;
   toolCalls?: ToolCall[];
   trajectory?: TrajectoryItem[];

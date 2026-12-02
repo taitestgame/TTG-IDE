@@ -1236,6 +1236,7 @@ export const App: React.FC = () => {
               trajectory: extraData.trajectory || undefined,
               workedTime: extraData.workedTime,
               statusNote: extraData.statusNote,
+              providerFailure: extraData.providerFailure,
               timestamp: m.timestamp || m.Timestamp,
               multiArena: extraData.multiArena,
             };
@@ -1400,13 +1401,16 @@ export const App: React.FC = () => {
     let currentTurnStreamText = '';
     let currentTurnTextId = '';
     let currentTurnThoughtId = '';
+    let providerFailure: UnifiedMessage['providerFailure'];
     const unsubAgent = WailsService.onAgentEvent((evt: any) => {
       if (!evt) return;
       const evtSession = evt.sessionId || evt.sessionID;
       // Chỉ nhận sự kiện thuộc đúng session đang chạy hoặc active_session
       if (evtSession && evtSession !== targetSessionId && evtSession !== 'active_session') return;
 
-      if (evt.type === 'response_retracted') {
+      if (evt.type === 'provider_failure' && evt.payload?.stopReason) {
+        providerFailure = evt.payload;
+      } else if (evt.type === 'response_retracted') {
         const retractedAttemptId = typeof evt.payload?.attemptId === 'string' ? evt.payload.attemptId : '';
         const shouldRetractThought = Boolean(retractedAttemptId || evt.payload?.reason === 'transient_stream_error_retry');
         currentRunTrajectoryRef.current = retractTurnText(currentRunTrajectoryRef.current, currentTurnTextId, {
@@ -1772,13 +1776,16 @@ export const App: React.FC = () => {
       const errMsg: UnifiedMessage = {
         id: `err_${Date.now()}`,
         sender: 'agent',
-        text: `⚠️ Lỗi kết nối AI hoặc thực thi Agent Harness: ${err?.message || err}\n\nVui lòng đảm bảo API Bridge hoặc nhà cung cấp AI đang hoạt động bình thường.`,
+        text: providerFailure
+          ? 'Nhà cung cấp mô hình không tiếp nhận được yêu cầu. Tác vụ chưa hoàn tất.'
+          : `⚠️ Lỗi kết nối AI hoặc thực thi Agent Harness: ${err?.message || err}\n\nVui lòng đảm bảo API Bridge hoặc nhà cung cấp AI đang hoạt động bình thường.`,
+        providerFailure,
         timestamp: new Date().toISOString(),
       };
       if (currentSessionIdRef.current === targetSessionId) {
         setChatMessages((prev) => [...prev, errMsg]);
       }
-      await WailsService.saveMessage(errMsg.id, targetSessionId, 'error', errMsg.text, '{}');
+      await WailsService.saveMessage(errMsg.id, targetSessionId, 'error', errMsg.text, JSON.stringify({ providerFailure }));
     } finally {
       clearInterval(liveTimer);
       unsubAgent();

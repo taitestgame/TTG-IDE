@@ -68,7 +68,12 @@ func TestM5_ExactIncidents_AllSevenRealScenarios(t *testing.T) {
 
 		rt := newM2TestRuntime(t, srv.URL, ws, "native", "full", nil)
 		agentTools.RegisterToolBridge(rt.capManager, rt)
-		todayISO := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+		// Synthetic records are inside the chosen calendar day even at midnight.
+		reference := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+		seed := NewGoalLedger("asst_m5_inc2_10vs3")
+		seed.ReferenceTime = &reference
+		rt.sessions.setGoalLedger(seed.SessionID, seed)
+		todayISO := reference.Add(-10 * time.Minute).Format(time.RFC3339)
 		rt.capManager.Register(capabilities.Tool{
 			Definition: capabilities.ToolDefinition{
 				Name:        "fetch_web_request",
@@ -158,7 +163,11 @@ func TestM5_ExactIncidents_AllSevenRealScenarios(t *testing.T) {
 		cfg3.MaxTurns = 8
 		rt.SetConfig(cfg3)
 		agentTools.RegisterToolBridge(rt.capManager, rt)
-		todayISO := time.Now().UTC().Add(-15 * time.Minute).Format(time.RFC3339)
+		reference := time.Date(2026, time.December, 2, 12, 0, 0, 0, time.UTC)
+		seed := NewGoalLedger("asst_m5_inc3_pivot")
+		seed.ReferenceTime = &reference
+		rt.sessions.setGoalLedger(seed.SessionID, seed)
+		todayISO := reference.Add(-15 * time.Minute).Format(time.RFC3339)
 		rt.capManager.Register(capabilities.Tool{
 			Definition: capabilities.ToolDefinition{
 				Name: "search_web", Description: "Search web", Category: "web",

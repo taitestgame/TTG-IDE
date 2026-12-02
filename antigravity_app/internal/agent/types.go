@@ -101,6 +101,7 @@ type Plan struct {
 	ToolCalls                 []ToolCall               `json:"toolCalls,omitempty"`
 	TaskStatus                string                   `json:"taskStatus,omitempty"`
 	TaskCompleted             bool                     `json:"taskCompleted"`
+	ProviderFailure           *ProviderFailureDetails  `json:"providerFailure,omitempty"`
 	ExecutionEvidenceVerified bool                     `json:"executionEvidenceVerified,omitempty"`
 	SemanticQuality           string                   `json:"semanticQuality,omitempty"`
 	VerificationCoverage      string                   `json:"verificationCoverage,omitempty"`
@@ -115,6 +116,14 @@ type Plan struct {
 	// Callers send these outward; nothing else is inferred from answer text.
 	Artifacts []string  `json:"artifacts,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
+}
+
+type ProviderFailureDetails struct {
+	Provider   string `json:"provider"`
+	HTTPStatus int    `json:"httpStatus,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Message    string `json:"message"`
+	StopReason string `json:"stopReason"`
 }
 
 // IsApproved reports whether the host/user explicitly approved this structured plan for execution.

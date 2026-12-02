@@ -122,6 +122,19 @@ export const SoloAgentCard: React.FC<SoloAgentCardProps> = ({
       )}
 
       {/* 3. Live Working Indicator if streaming without text */}
+      {message?.providerFailure && (
+        <details className="ttg-assistant-error">
+          <summary>Chi tiết kỹ thuật</summary>
+          <pre>{[
+            message.providerFailure.provider,
+            message.providerFailure.httpStatus ? `HTTP ${message.providerFailure.httpStatus}` : '',
+            message.providerFailure.reason,
+            message.providerFailure.stopReason,
+            message.providerFailure.message,
+          ].filter(Boolean).join('\n')}</pre>
+        </details>
+      )}
+
       {isLive && !effectiveText && effectiveTrajectory.length === 0 && (
         <div style={{ padding: '4px 0' }}>
           <WorkingIndicator />

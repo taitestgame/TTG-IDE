@@ -318,6 +318,10 @@ func (o *OrchestratorV2) AuthorizeBatchForExecution(
 		RequestedCapabilities: missingCaps,
 		RequestedTargets:      batchTargets,
 	})
+	appendForensicDiagnostic(workspaceRoot, o.SessionID, "permission_negotiation", map[string]any{
+		"turn": turn, "requested": missingCaps, "approved": approved,
+		"granted": grantedCaps, "handler_error": authErr != nil,
+	})
 	if authErr == nil && approved && len(grantedCaps) > 0 {
 		updatedScope = applyNegotiatedCapabilitiesToScope(actionScope, taskAuth.TrustedTaskScope, taskAuth.HostCeiling, grantedCaps)
 		updatedScope.SessionID = o.SessionID

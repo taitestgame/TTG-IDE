@@ -9457,8 +9457,10 @@ func (a *App) saveAssistantFailureForGeneration(expectedGen uint64, expectedWork
 	}
 	text := "Tác vụ chưa hoàn tất: " + runErr.Error()
 	var calls []agent.ToolCall
+	var failure *agent.ProviderFailureDetails
 	if plan != nil {
 		calls = append(calls, plan.ToolCalls...)
+		failure = plan.ProviderFailure
 		if strings.TrimSpace(plan.Answer) != "" {
 			text = plan.Answer
 		}
@@ -9466,7 +9468,7 @@ func (a *App) saveAssistantFailureForGeneration(expectedGen uint64, expectedWork
 	for i := range calls {
 		calls[i].ExtraContent = nil
 	}
-	meta, _ := json.Marshal(map[string]any{"failed": true, "error": runErr.Error(), "toolCalls": calls})
+	meta, _ := json.Marshal(map[string]any{"failed": true, "error": runErr.Error(), "toolCalls": calls, "providerFailure": failure})
 	return a.saveMessageForGeneration(expectedGen, expectedWorkspace, fmt.Sprintf("asst_error_%d", time.Now().UnixNano()), id, "error", text, string(meta))
 }
 
@@ -9478,6 +9480,7 @@ func assistantMessageForUI(message sqlite.MessageRecord) sqlite.MessageRecord {
 		ToolCalls []agent.ToolCall `json:"toolCalls,omitempty"`
 		Failed    bool             `json:"failed,omitempty"`
 		Error     string           `json:"error,omitempty"`
+		ProviderFailure *agent.ProviderFailureDetails `json:"providerFailure,omitempty"`
 	}
 	if json.Unmarshal([]byte(message.ToolCallsJSON), &meta) == nil {
 		for i := range meta.ToolCalls {
