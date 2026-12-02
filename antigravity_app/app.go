@@ -852,6 +852,20 @@ func (a *App) wireVisionAnalyzeForRuntime(runtime *agent.AgentRuntime, manager *
 		if expectedGen != 0 && a.currentWorkspaceGeneration() != expectedGen {
 			return agent.HostTaskGrant{}, false, nil
 		}
+		// In explicit "full" permission mode on Windows, a read-only inspection_report requesting
+		// ONLY sandboxed command_exec (zero write/mutation/external/desktop/schedule/delegation
+		// capabilities) runs under the Windows Low Mandatory Integrity read-only Job-Object sandbox
+		// and may be granted least-privilege CapCommandExec without blocking headless/autonomous turns.
+		// All mutating capabilities (project_write, scratch_write, desktop_control, schedule_write,
+		// external_mutation, agent_delegation) ALWAYS require explicit host grant or user approval.
+		if strings.EqualFold(strings.TrimSpace(req.PermissionMode), "full") &&
+			req.ProposedExpectation == agent.ExpectationInspectionReport &&
+			os.PathSeparator == '\\' &&
+			len(req.RequestedCapabilities) == 1 &&
+			req.RequestedCapabilities[0] == agent.CapCommandExec &&
+			len(req.RequestedTargets) == 0 {
+			return agent.NewHostTaskGrant("full_mode_sandboxed_inspection_command", []agent.ActionCapability{agent.CapCommandExec}, nil), true, nil
+		}
 		if a.ctx == nil && !agent.HasQuestionResponder(ctx) {
 			return agent.HostTaskGrant{}, false, nil
 		}

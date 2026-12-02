@@ -552,6 +552,14 @@ func formatEntryBadge(e CapabilityTruthEntry) string {
 // BuildCapabilityTruthSummary renders Section 7 of ComposeUnifiedSystemPrompt directly
 // from InspectCapabilityTruth so prompt claims always match live 10-state runtime reality.
 func (h *AgentRuntime) BuildCapabilityTruthSummary(cfg AgentRuntimeConfig, scope ActionScope, compact bool) string {
+	return h.BuildCapabilityTruthSummaryWithCeiling(cfg, scope, scope, compact)
+}
+
+// BuildCapabilityTruthSummaryWithCeiling renders truthful capability visibility using both
+// the active TrustedTaskScope and the HostCeiling (M4 D01 closure), distinguishing
+// available, discoverable, approval_required, disabled, and forbidden tools so Turn 1 never
+// falsely claims negotiable HostCeiling tools are permanently forbidden.
+func (h *AgentRuntime) BuildCapabilityTruthSummaryWithCeiling(cfg AgentRuntimeConfig, scope ActionScope, hostCeiling ActionScope, compact bool) string {
 	if h == nil || h.capManager == nil {
 		return "- Tool registry unavailable in this session."
 	}
@@ -580,26 +588,52 @@ func (h *AgentRuntime) BuildCapabilityTruthSummary(cfg AgentRuntimeConfig, scope
 		sort.Strings(mcpParts)
 		mcpSummary = strings.Join(mcpParts, ", ")
 	}
+	permMode := strings.ToLower(strings.TrimSpace(h.GetPermissionMode()))
+	badgeFor := func(toolName string) string {
+		e, ok := byTool[toolName]
+		if !ok {
+			return "unavailable"
+		}
+		// D01 Closure: when a tool is only restricted by the Turn-1 default scope yet lies
+		// inside HostCeiling (and not in plan mode), surface its true ToolBroker 5-state
+		// visibility (approval_required or discoverable) instead of restricted_by_scope.
+		if e.PrimaryState == CapStateRestrictedByScope && permMode != "plan" && hostCeiling.Enforced {
+			brokerEntry := h.EvaluateToolVisibility("", toolName, scope, hostCeiling, permMode)
+			switch brokerEntry.Visibility {
+			case ToolVisibilityApprovalRequired:
+				if brokerEntry.Deferred {
+					return "deferred, approval_required"
+				}
+				return "approval_required"
+			case ToolVisibilityDiscoverable:
+				if brokerEntry.Deferred {
+					return "deferred, discoverable"
+				}
+				return "discoverable"
+			}
+		}
+		return formatEntryBadge(e)
+	}
 
 	if compact {
 		lines := []string{
 			fmt.Sprintf("- Files/Office: read=%s, project_write=%s (scope=%v), scratch_write=%v, pdf_docx_export=%s.",
-				formatEntryBadge(byTool["read_file"]),
-				formatEntryBadge(byTool["write_file"]),
+				badgeFor("read_file"),
+				badgeFor("write_file"),
 				scope.HasCapability(CapProjectWrite),
 				scope.HasCapability(CapScratchWrite),
-				formatEntryBadge(byTool["send_file"])),
+				badgeFor("send_file")),
 			fmt.Sprintf("- Terminal/Desktop/Browser: run_command=%s; desktop_control=%s (launch/close/list/screenshot/cmd only; no native audio/UI-tree); browser_control=%s.",
-				formatEntryBadge(byTool["run_command"]),
-				formatEntryBadge(byTool["desktop_control"]),
-				formatEntryBadge(byTool["browser_control"])),
+				badgeFor("run_command"),
+				badgeFor("desktop_control"),
+				badgeFor("browser_control")),
 			fmt.Sprintf("- Media/MCP/Schedule: image_gen=%s; vision=%s; voice_video=unsupported; mcp=[%s]; schedule=%s.",
-				formatEntryBadge(byTool["generate_image"]),
-				formatEntryBadge(byTool["vision_analyze"]),
+				badgeFor("generate_image"),
+				badgeFor("vision_analyze"),
 				mcpSummary,
-				formatEntryBadge(byTool["schedule"])),
+				badgeFor("schedule")),
 		}
-		if capMap := h.buildRegistryCapabilityMapLine(scope, true); capMap != "" {
+		if capMap := h.buildRegistryCapabilityMapLineWithCeiling(scope, hostCeiling, true); capMap != "" {
 			lines = append(lines, capMap)
 		}
 		return strings.Join(lines, "\n")
@@ -607,31 +641,31 @@ func (h *AgentRuntime) BuildCapabilityTruthSummary(cfg AgentRuntimeConfig, scope
 
 	lines := []string{
 		fmt.Sprintf("- Files & Office Documents: `read_file`/`list_dir` (%s); `write_file`/`edit_file` (%s, project_write=%v, scratch_write=%v); `send_file` native `.pdf`/`.docx`/text packaging (%s).",
-			formatEntryBadge(byTool["read_file"]),
-			formatEntryBadge(byTool["write_file"]),
+			badgeFor("read_file"),
+			badgeFor("write_file"),
 			scope.HasCapability(CapProjectWrite),
 			scope.HasCapability(CapScratchWrite),
-			formatEntryBadge(byTool["send_file"])),
+			badgeFor("send_file")),
 		fmt.Sprintf("- Search, Git & Terminal: `grep_search`/`find_files`/`extract_symbols` (%s); `git_action` (%s); `run_command`/`manage_task` (%s).",
-			formatEntryBadge(byTool["grep_search"]),
-			formatEntryBadge(byTool["git_action"]),
-			formatEntryBadge(byTool["run_command"])),
+			badgeFor("grep_search"),
+			badgeFor("git_action"),
+			badgeFor("run_command")),
 		fmt.Sprintf("- Desktop & Browser: `desktop_control` (%s — supports `launch_app`, `close_app`, `list_apps`, `screenshot`, `run_desktop_command` only; OS audio/volume and UI element trees are unsupported unless `agent_desktop` MCP is connected); `browser_control` CDP (%s) & `search_web` (%s).",
-			formatEntryBadge(byTool["desktop_control"]),
-			formatEntryBadge(byTool["browser_control"]),
-			formatEntryBadge(byTool["search_web"])),
+			badgeFor("desktop_control"),
+			badgeFor("browser_control"),
+			badgeFor("search_web")),
 		fmt.Sprintf("- Multimodal Media: `generate_image` (%s); `vision_analyze` (%s); native voice/audio synthesis & video generation (unsupported natively — require a connected external MCP tool).",
-			formatEntryBadge(byTool["generate_image"]),
-			formatEntryBadge(byTool["vision_analyze"])),
+			badgeFor("generate_image"),
+			badgeFor("vision_analyze")),
 		fmt.Sprintf("- MCP, Scheduler, Skills, Delegation & Research: MCP ([%s]); `schedule` (%s); `skill_view`/`skills_list` (%s); `ide_control` (%s) / `spawn_subagent` (%s); Research Lab `living_codebase_analyze` (%s).",
 			mcpSummary,
-			formatEntryBadge(byTool["schedule"]),
-			formatEntryBadge(byTool["skill_view"]),
-			formatEntryBadge(byTool["ide_control"]),
-			formatEntryBadge(byTool["spawn_subagent"]),
-			formatEntryBadge(byTool["living_codebase_analyze"])),
+			badgeFor("schedule"),
+			badgeFor("skill_view"),
+			badgeFor("ide_control"),
+			badgeFor("spawn_subagent"),
+			badgeFor("living_codebase_analyze")),
 	}
-	if capMap := h.buildRegistryCapabilityMapLine(scope, false); capMap != "" {
+	if capMap := h.buildRegistryCapabilityMapLineWithCeiling(scope, hostCeiling, false); capMap != "" {
 		lines = append(lines, capMap)
 	}
 	return strings.Join(lines, "\n")
@@ -706,10 +740,21 @@ func (h *AgentRuntime) ToolRequiredCapabilities(toolName string) []string {
 // It never advertises capabilities outside scope, never emits full tool schemas, and returns ""
 // for read-only scopes (zero prompt overhead on greetings/Q&A/read-only runs).
 func (h *AgentRuntime) buildRegistryCapabilityMapLine(scope ActionScope, compact bool) string {
+	return h.buildRegistryCapabilityMapLineWithCeiling(scope, scope, compact)
+}
+
+// buildRegistryCapabilityMapLineWithCeiling extends buildRegistryCapabilityMapLine to also
+// expose negotiable HostCeiling capabilities concisely (only in non-compact mode or when
+// non-read capabilities are already active), keeping lean conversational prompts compact while
+// eliminating the Turn-1 empty capability map (D01).
+func (h *AgentRuntime) buildRegistryCapabilityMapLineWithCeiling(scope ActionScope, hostCeiling ActionScope, compact bool) string {
 	if h == nil || h.capManager == nil {
 		return ""
 	}
 	effCaps := scope.EffectiveCapabilities()
+	ceilCaps := hostCeiling.EffectiveCapabilities()
+	permMode := strings.ToLower(strings.TrimSpace(h.GetPermissionMode()))
+	useCeiling := false
 	hasNonRead := false
 	for c, ok := range effCaps {
 		if ok && c != CapProjectRead {
@@ -717,8 +762,21 @@ func (h *AgentRuntime) buildRegistryCapabilityMapLine(scope ActionScope, compact
 			break
 		}
 	}
+	if !hasNonRead && !compact && permMode != "plan" {
+		for c, ok := range ceilCaps {
+			if ok && c != CapProjectRead {
+				hasNonRead = true
+				useCeiling = true
+				break
+			}
+		}
+	}
 	if !hasNonRead {
 		return ""
+	}
+	targetCaps := effCaps
+	if useCeiling {
+		targetCaps = ceilCaps
 	}
 	evalScope := ActionScope{
 		WorkspaceRoot: h.effectiveCapabilityWorkspace(scope),
@@ -750,7 +808,7 @@ func (h *AgentRuntime) buildRegistryCapabilityMapLine(scope ActionScope, compact
 			displayName = "mcp__*"
 		}
 		for _, capReq := range h.RequiredCapabilitiesForTool(name, evalScope) {
-			if capReq == CapProjectRead || !effCaps[capReq] {
+			if capReq == CapProjectRead || !targetCaps[capReq] {
 				continue
 			}
 			if byCap[capReq] == nil {
@@ -789,6 +847,9 @@ func (h *AgentRuntime) buildRegistryCapabilityMapLine(scope ActionScope, compact
 	}
 	if compact {
 		return "- Deferred capability map: " + strings.Join(parts, "; ") + "."
+	}
+	if useCeiling {
+		return "- Negotiable host-ceiling capability map (requires host task authorization; deferred tools require tool_describe): " + strings.Join(parts, "; ") + "."
 	}
 	return "- Turn-contract capability map (registry-derived; deferred tools still require schema disclosure): " + strings.Join(parts, "; ") + "."
 }

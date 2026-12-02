@@ -297,7 +297,12 @@ func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope Acti
 		effectiveTC.Arguments = dispatchArgs
 		effects := capabilities.ResolveToolCallEffects(manager, canonicalName, dispatchArgs)
 		if authCode, authErr := AuthorizeCall(scope, canonicalName, effects, effectiveTC); authErr != nil {
-			return located(formatBatchValidationError(transportERTB, authCode, canonicalName, authErr.Error()))
+			// M4 D06 closure: APPROVAL_REQUIRED defers cleanly to PreparedOperation -> RequestToolApproval
+			// (matching prepared_operation.go:176 and execution_safety.go:286) instead of atomically wiping
+			// ToolCalls before the approval UI can run. In plan mode or revoked scope it remains blocked.
+			if !(authCode == "APPROVAL_REQUIRED" && !strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan")) {
+				return located(formatBatchValidationError(transportERTB, authCode, canonicalName, authErr.Error()))
+			}
 		}
 		if h.IsToolDeferred(canonicalName) && !h.hasDescribedTool(sessionID, canonicalName) {
 			return located(formatBatchValidationError(transportERTB, "DEFERRED_TOOL_UNDISCLOSED", canonicalName, fmt.Sprintf("deferred tool %q must be disclosed via tool_search and tool_describe before calling", canonicalName)))
@@ -1659,8 +1664,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			ctxPropPtr = &cp
 		}
 	}
+	_, hasCallerPinnedScope := ctx.Value(actionScopeContextKey{}).(ActionScope)
 	scopeLocked := hasExplicitTaskAuth
-	taskAuthAsked := false
+	permNegotiator := newPermissionNegotiator()
+	if hasCallerPinnedScope || planningRequest || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") {
+		taskAuth.AllowInteractiveUpgrade = false
+	}
 
 	if hasExplicitTaskAuth && !planningRequest && len(toolSchemas) > 0 {
 		toolSchemas = h.filterToolSchemasByActionScope(toolSchemas, actionScope, true)
@@ -1731,7 +1740,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		HasExplicitTaskScope:  hasExplicitTaskAuth,
 		Contract:              contract,
 		IncludeContractBlock:  includeContractBlock,
-		CapabilitySummary:     h.BuildCapabilityTruthSummary(runConfig, actionScope, isCompactProfile),
+		CapabilitySummary:     h.BuildCapabilityTruthSummaryWithCeiling(runConfig, actionScope, taskAuth.HostCeiling, isCompactProfile),
 		DynamicContext:        contextData,
 		CompactedContext:      compactedContext,
 		ExtraTurnContext:      extraPrompt,
@@ -1863,6 +1872,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	runTurnOffset := 0
 	if resumedTask != nil {
 		resumedPermScope = resumedTask.PermissionScope
+		if resumedPermScope != nil && resumedPermScope.Revoked {
+			permNegotiator.MarkRevoked()
+			taskAuth.AllowInteractiveUpgrade = false
+		}
 		if resumedTask.ContextSnapshot != nil {
 			runTurnOffset = resumedTask.ContextSnapshot.LastTurn
 			if len(resumedTask.ContextSnapshot.ConversationMessages) > 0 {
@@ -2166,7 +2179,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		requirePlanTool := planningRequest && (consecutiveNoToolTurns > 0 || planSubmissionFailures > 0)
 		activeTurnTools := h.appendSessionDescribedTools(sessionID, toolSchemas)
 		if scopeLocked && !planningRequest {
-			activeTurnTools = h.filterToolSchemasByActionScope(activeTurnTools, actionScope, true)
+			allowNegotiableHydration := taskAuth.AllowInteractiveUpgrade && !hasCallerPinnedScope && !permNegotiator.revoked && h.taskAuthorizationHandlerSnapshot() != nil
+			activeTurnTools = h.filterToolSchemasForActiveTurn(sessionID, activeTurnTools, actionScope, taskAuth.HostCeiling, allowNegotiableHydration)
 		}
 		if resumedPermScope != nil {
 			filtered := make([]map[string]any, 0, len(activeTurnTools))
@@ -2408,29 +2422,23 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				}
 				if !scopeLocked {
 					extraCaps := MissingProposedCapabilities(taskAuth.TrustedTaskScope, taskAuth.HostCeiling, proposal)
-					if len(extraCaps) > 0 && taskAuth.AllowInteractiveUpgrade && !taskAuthAsked {
-						taskAuthAsked = true
-						if authHandler := h.taskAuthorizationHandlerSnapshot(); authHandler != nil {
-							approvedGrant, approved, authErr := authHandler(loopCtx, TaskAuthorizationRequest{
-								SessionID:             sessionID,
-								RequestID:             requestID,
-								PermissionMode:        h.GetPermissionMode(),
-								WorkspaceRoot:         workspaceRoot,
-								ProposedExpectation:   proposal.Expectation,
-								RequestedCapabilities: extraCaps,
-								RequestedTargets:      proposal.TargetFiles,
-							})
-							if authErr == nil && approved {
-								if strings.TrimSpace(approvedGrant.Source) == "" {
-									approvedGrant.Source = "interactive_task_approval"
-								}
-								taskAuth.TrustedTaskScope = ApplyHostTaskGrantToCeiling(taskAuth.HostCeiling, approvedGrant)
-								taskAuth.HasExplicitTaskGrant = true
-								hasExplicitTaskAuth = true
-							}
+					if len(extraCaps) > 0 && taskAuth.AllowInteractiveUpgrade && !hasCallerPinnedScope {
+						approved, newlyGranted, authErr := permNegotiator.NegotiateCapabilities(loopCtx, h, &taskAuth, TaskAuthorizationRequest{
+							SessionID:             sessionID,
+							RequestID:             requestID,
+							PermissionMode:        h.GetPermissionMode(),
+							WorkspaceRoot:         workspaceRoot,
+							ProposedExpectation:   proposal.Expectation,
+							RequestedCapabilities: extraCaps,
+							RequestedTargets:      proposal.TargetFiles,
+						})
+						if authErr == nil && approved && len(newlyGranted) > 0 {
+							hasExplicitTaskAuth = true
 						}
 					}
-					taskAuth.AllowInteractiveUpgrade = false
+					if proposal.Expectation == ExpectationStructuredPlan || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") || hasCallerPinnedScope || permNegotiator.revoked {
+						taskAuth.AllowInteractiveUpgrade = false
+					}
 					actionScope = NarrowActionScopeByProposal(taskAuth.TrustedTaskScope, proposal)
 					actionScope.SessionID = sessionID
 					actionScope.RequestID = requestID
@@ -2468,7 +2476,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					}
 					scopeLocked = true
 				} else if turn == 1 && hasExplicitTaskAuth && contract.RequestedPatch == nil {
-					if _, hasCallerSc := ctx.Value(actionScopeContextKey{}).(ActionScope); !hasCallerSc {
+					if !hasCallerPinnedScope {
 						actionScope = NarrowActionScopeByProposal(taskAuth.TrustedTaskScope, proposal)
 						actionScope.SessionID = sessionID
 						actionScope.RequestID = requestID
@@ -2503,8 +2511,33 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						history.compactionState.SyncGoalLedger(goalLedger)
 					}
 				} else {
-					// Even after scope is locked (e.g., follow-up turn or explicit revision/cancel),
-					// reconcile GoalLedger constraints without ever expanding execution authority.
+					// Turn 2+ capability negotiation (D05 closure): if the model discovers additional
+					// capabilities within HostCeiling after inspecting workspace/tools, negotiate
+					// strictly through the host TaskAuthorizationHandler without ever self-escalating.
+					if !planningRequest && !hasCallerPinnedScope && taskAuth.AllowInteractiveUpgrade && !permNegotiator.revoked {
+						extraCaps := MissingProposedCapabilities(actionScope, taskAuth.HostCeiling, proposal)
+						if len(extraCaps) > 0 {
+							approved, newlyGranted, authErr := permNegotiator.NegotiateCapabilities(loopCtx, h, &taskAuth, TaskAuthorizationRequest{
+								SessionID:             sessionID,
+								RequestID:             requestID,
+								PermissionMode:        h.GetPermissionMode(),
+								WorkspaceRoot:         workspaceRoot,
+								ProposedExpectation:   proposal.Expectation,
+								RequestedCapabilities: extraCaps,
+								RequestedTargets:      proposal.TargetFiles,
+							})
+							if authErr == nil && approved && len(newlyGranted) > 0 {
+								actionScope = applyNegotiatedCapabilitiesToScope(actionScope, taskAuth.TrustedTaskScope, taskAuth.HostCeiling, newlyGranted)
+								actionScope.SessionID = sessionID
+								actionScope.RequestID = requestID
+								hasExplicitTaskAuth = true
+								contract = RefineCompletionContractByProposal(contract, proposal, actionScope)
+								h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
+								taskProgress.UpdateScope(actionScope)
+							}
+						}
+					}
+					// Reconcile GoalLedger constraints without ever bypassing HostCeiling.
 					goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
 						SessionID:         sessionID,
 						TurnUserText:      activeUserGoal,
@@ -2517,7 +2550,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					if proposal.GoalCategory != GoalCategoryConversational {
 						contract = goalLedger.SyncToCompletionContract(contract, actionScope)
 					}
-					loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(loopCtx, contract), goalLedger)
+					loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
 					if history.compactionState != nil && goalLedger.HasActiveNonConversationalGoal() {
 						history.compactionState.SyncGoalLedger(goalLedger)
 					}
@@ -2551,7 +2584,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					}
 				}
 			case TurnContractAbsent:
-				taskAuth.AllowInteractiveUpgrade = false
+				if planningRequest || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") || hasCallerPinnedScope || permNegotiator.revoked {
+					taskAuth.AllowInteractiveUpgrade = false
+				}
 				if !scopeLocked {
 					scopeLocked = true
 				}
@@ -2803,6 +2838,40 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		// Bước ValidatingToolBatch (Registry + Schema Validator + ActionScope Authorization):
 		// Xác thực toàn bộ batch công cụ với Capability Registry, JSON Schema và ActionScope trước khi thực thi bất kỳ công cụ nào.
 		if len(parsedOutput.ToolCalls) > 0 {
+			// Turn 2+ Tool-Driven Permission Negotiation (D05/D09 closure):
+			// When a tool call requires a HostCeiling capability not yet granted in active actionScope
+			// (e.g., discovered via tool_search/tool_describe after reading files on Turn 1), negotiate
+			// task-specific authorization via the existing host TaskAuthorizationHandler before failing.
+			if taskAuth.AllowInteractiveUpgrade && !planningRequest && !hasCallerPinnedScope && !permNegotiator.revoked {
+				missingCaps, batchTargets := h.MissingCapabilitiesForToolBatch(sessionID, parsedOutput.ToolCalls, actionScope, taskAuth.HostCeiling)
+				if len(missingCaps) > 0 {
+					proposedExp := ExpectationInspectionReport
+					for _, mc := range missingCaps {
+						if mc != CapProjectRead && mc != CapCommandExec {
+							proposedExp = ExpectationStateChange
+							break
+						}
+					}
+					approved, newlyGranted, authErr := permNegotiator.NegotiateCapabilities(loopCtx, h, &taskAuth, TaskAuthorizationRequest{
+						SessionID:             sessionID,
+						RequestID:             requestID,
+						PermissionMode:        h.GetPermissionMode(),
+						WorkspaceRoot:         workspaceRoot,
+						ProposedExpectation:   proposedExp,
+						RequestedCapabilities: missingCaps,
+						RequestedTargets:      batchTargets,
+					})
+					if authErr == nil && approved && len(newlyGranted) > 0 {
+						actionScope = applyNegotiatedCapabilitiesToScope(actionScope, taskAuth.TrustedTaskScope, taskAuth.HostCeiling, newlyGranted)
+						actionScope.SessionID = sessionID
+						actionScope.RequestID = requestID
+						hasExplicitTaskAuth = true
+						h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
+						loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
+						taskProgress.UpdateScope(actionScope)
+					}
+				}
+			}
 			if batchPE := h.validateToolBatchBeforeExecution(sessionID, actionScope, parsedOutput.ToolCalls); batchPE != nil {
 				isScopeRejection := strings.Contains(batchPE.FormattedMessage, "ACTION_OUT_OF_SCOPE") || strings.Contains(batchPE.FormattedMessage, "TARGET_OUT_OF_SCOPE") || strings.Contains(batchPE.FormattedMessage, "ACTION_SCOPE_EXPIRED")
 				if runConfig.CompactFailureCapsules {
@@ -2969,6 +3038,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			// Strictly bounded (max 2 nudges, zero impact on casual/tool-free turns, halts on no progress).
 			if len(executedToolCalls) > 0 && !executedToolCalls[len(executedToolCalls)-1].IsError && autonomousEvidenceNudges < 2 && turn < runConfig.MaxTurns {
 				curReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
+				if hasUnknownOutcomeReceipt(curReceipts) {
+					// Strictly NEVER continue or retry automatically after an UNKNOWN_OUTCOME mutation.
+					curReceipts = nil
+				}
 				curLedger := BuildHostStructuredEvidenceLedger(curReceipts)
 				recoverableTrunc := curLedger != nil && curLedger.AnyTruncatedShortfall
 				canAutoFetch := false
@@ -3459,7 +3532,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					// Áp dụng đầy đủ BeforeTool hook, authorization và AfterTool hook thông qua Native Harness 2.0 (ResearchHarness20)
 					var res ToolCall
 					if IsERTBCanaryEnabled(runConfig) {
-						res, _, _ = ExecuteERTBDirectCallViaHarness20(call, func(c ToolCall) (ToolCall, bool, error) {
+						res, _, _ = ExecuteERTBDirectCallViaHarness20WithManager(call, h.capManager, func(c ToolCall) (ToolCall, bool, error) {
 							return h.executeToolCallWithHook(opCtx, sessionID, sessionID, "", c, nil, true)
 						})
 					} else {
@@ -3855,7 +3928,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				var execErr error
 				if IsERTBCanaryEnabled(runConfig) {
 					didExecute = false // Registry rejection does not mean the handler started.
-					tc, _, execErr = ExecuteERTBDirectCallViaHarness20(tc, func(c ToolCall) (ToolCall, bool, error) {
+					tc, _, execErr = ExecuteERTBDirectCallViaHarness20WithManager(tc, h.capManager, func(c ToolCall) (ToolCall, bool, error) {
 						outTC, did, errE := h.executeToolCallAfterHook(opCtx, sessionID, sessionID, "Checkpoint before: "+cleanGoal, c, &turnCP)
 						didExecute = did
 						return outTC, did, errE

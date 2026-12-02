@@ -1149,8 +1149,16 @@ func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, d
 			tool.score = math.MaxFloat64
 		} else if lowerToolName != "" && strings.Contains(lowerQuery, lowerToolName) {
 			tool.score = 1000.0 + bm25ToolScore(queryTokens, tool.tokens, docFrequency, len(found), averageLength)
-		} else if gate != "" && termFrequency[gate] > 0 && coverage >= requiredCoverage {
-			tool.score = bm25ToolScore(queryTokens, tool.tokens, docFrequency, len(found), averageLength)
+		} else if coverage >= requiredCoverage {
+			// M4 D10 closure: rank by BM25 + coverage without single-token highest-IDF veto
+			// that previously returned 0 results when a multi-word query contained one rare term.
+			bm := bm25ToolScore(queryTokens, tool.tokens, docFrequency, len(found), averageLength)
+			if gate != "" && termFrequency[gate] > 0 {
+				bm *= 1.25
+			}
+			tool.score = bm
+		} else if coverage > 0 {
+			tool.score = 0.5 * bm25ToolScore(queryTokens, tool.tokens, docFrequency, len(found), averageLength)
 		}
 	}
 	found = filterAndRankToolMatches(found, limit)

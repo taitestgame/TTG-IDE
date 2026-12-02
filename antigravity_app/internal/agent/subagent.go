@@ -568,7 +568,7 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 		}
 		applyPendingSubagentSteer(subCtx, subHistory)
 
-		activeSubSchemas := subSchemas
+		activeSubSchemas := h.appendSessionDescribedTools(subSessionID, subSchemas)
 		if duplicateTurns >= 2 || turn == maxSubTurns {
 			activeSubSchemas = nil
 		}

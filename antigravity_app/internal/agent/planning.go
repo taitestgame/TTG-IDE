@@ -2283,9 +2283,18 @@ func isReceiptArtifactFresh(rec ExecutionReceipt, laterReceipts []ExecutionRecei
 		if json.Unmarshal([]byte(raw), &files) != nil || len(files) == 0 {
 			return false
 		}
-		delegRoot := strings.TrimSpace(rec.WorkspaceRoot)
-		if delegRoot == "" && rec.Metadata != nil {
+		// Prefer the authoritative project workspace recorded on the delegated receipt
+		// (or owner project root derived from assistant scratch workspace) so delegated
+		// project edits are verified against the actual project root, never .ttgide/assistant/workspace.
+		delegRoot := ""
+		if rec.Metadata != nil {
 			delegRoot = strings.TrimSpace(rec.Metadata["delegated_workspace"])
+		}
+		if delegRoot == "" {
+			delegRoot = strings.TrimSpace(ownerProjectRootForScope(rec.WorkspaceRoot))
+		}
+		if delegRoot == "" {
+			delegRoot = strings.TrimSpace(rec.WorkspaceRoot)
 		}
 		if delegRoot == "" {
 			return false

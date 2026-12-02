@@ -69,6 +69,27 @@ func UnregisterDynamicHarness20Tool(toolID string) {
 	dynamicHarness20ToolsMu.Unlock()
 }
 
+// IsRegisteredHarness20ToolIDWithManager checks the live Capability Registry first
+// (supporting dynamic, MCP, and plugin tools without a stale hardcoded allowlist — M4 D11),
+// falling back to IsRegisteredHarness20ToolID when manager is nil.
+func IsRegisteredHarness20ToolIDWithManager(toolID string, mgr *capabilities.Manager) (bool, []string) {
+	exact := strings.TrimSpace(toolID)
+	if exact == "" {
+		return false, nil
+	}
+	if mgr != nil {
+		if _, exists := mgr.GetDefinition(exact); exists {
+			return true, nil
+		}
+		if canon := mgr.CanonicalToolName(exact); canon != "" {
+			if _, exists := mgr.GetDefinition(canon); exists {
+				return true, nil
+			}
+		}
+	}
+	return IsRegisteredHarness20ToolID(exact)
+}
+
 // IsRegisteredHarness20ToolID kiểm tra xem ExactToolID có tồn tại trong Registry của Harness 2.0 / Capability Manager hay không.
 // Tuyệt đối không tự ý đổi tên Tool (ví dụ không tự đổi web_search thành search_web).
 func IsRegisteredHarness20ToolID(toolID string) (bool, []string) {
@@ -525,6 +546,17 @@ func ExecuteERTBDirectCallViaHarness20(
 	call ToolCall,
 	realExec func(ToolCall) (ToolCall, bool, error),
 ) (ToolCall, *hanesstool2.ResearchExecutionReport, error) {
+	return ExecuteERTBDirectCallViaHarness20WithManager(call, nil, realExec)
+}
+
+// ExecuteERTBDirectCallViaHarness20WithManager resolves tool registration and side-effect
+// metadata dynamically from mgr (*capabilities.Manager) first (D11 closure) so dynamically
+// registered and MCP tools execute natively through ResearchHarness20 without hardcoded IDs.
+func ExecuteERTBDirectCallViaHarness20WithManager(
+	call ToolCall,
+	mgr *capabilities.Manager,
+	realExec func(ToolCall) (ToolCall, bool, error),
+) (ToolCall, *hanesstool2.ResearchExecutionReport, error) {
 	h20 := hanesstool2.NewResearchHarness20(
 		false,
 		[]hanesstool2.ResearchCapability{
@@ -541,13 +573,14 @@ func ExecuteERTBDirectCallViaHarness20(
 	var didExec bool
 	var innerErr error
 
-	// Chỉ đăng ký ToolAdapter20 nếu ExactToolID thực sự tồn tại trong Registry của Harness 2.0;
+	// Chỉ đăng ký ToolAdapter20 nếu ExactToolID thực sự tồn tại trong Capability Registry hoặc Harness 2.0;
 	// nếu Tool ID chưa đăng ký, ResearchHarness20 sẽ Fail-Closed với lỗi TOOL_NOT_REGISTERED!
-	isRegistered, validIDs := IsRegisteredHarness20ToolID(call.Name)
+	isRegistered, validIDs := IsRegisteredHarness20ToolIDWithManager(call.Name, mgr)
 	if isRegistered {
 		sideEffectClass := hanesstool2.SideEffectPureReadOnly
 		reqCap := hanesstool2.CapReadWorkspace
-		for _, eff := range capabilities.ResolveToolCallEffects(nil, call.Name, call.Arguments) {
+		resolvedEffects := capabilities.ResolveToolCallEffects(mgr, call.Name, call.Arguments)
+		for _, eff := range resolvedEffects {
 			switch eff {
 			case EffectFileWrite:
 				sideEffectClass = hanesstool2.SideEffectHostMutating
@@ -560,7 +593,7 @@ func ExecuteERTBDirectCallViaHarness20(
 				reqCap = hanesstool2.CapMCPClient
 			}
 		}
-		if sideEffectClass == hanesstool2.SideEffectPureReadOnly && len(capabilities.ResolveToolCallEffects(nil, call.Name, call.Arguments)) == 0 {
+		if sideEffectClass == hanesstool2.SideEffectPureReadOnly && len(resolvedEffects) == 0 {
 			sideEffectClass = hanesstool2.SideEffectHostMutating // unknown effects: fail safe
 		}
 		h20.RegisterTool(hanesstool2.ToolAdapter20{
