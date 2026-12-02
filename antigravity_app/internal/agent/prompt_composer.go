@@ -86,6 +86,7 @@ type PromptComposeInput struct {
 	PlanExecutionRequest  bool
 	PlanningRequest       bool
 	AssistantPersonality  *AssistantPersonalityConfig
+	ActiveGoalLedger      *GoalLedger
 }
 
 func sortedScopeCapabilityNames(sc ActionScope) []string {

@@ -107,6 +107,7 @@ type Plan struct {
 	UnknownOutcome            bool                     `json:"unknownOutcome,omitempty"`
 	CompletionContract        *CompletionContract           `json:"completionContract,omitempty"`
 	CompletionVerdict         *CompletionVerdict            `json:"completionVerdict,omitempty"`
+	GoalLedger                *GoalLedger                   `json:"goalLedger,omitempty"`
 	AuthoritativeReport       *HostAuthoritativeReport      `json:"authoritativeReport,omitempty"`
 	StructuredEvidence        *HostStructuredEvidenceLedger `json:"structuredEvidence,omitempty"`
 	ReasoningTelemetry        map[string]any                `json:"reasoningTelemetry,omitempty"`

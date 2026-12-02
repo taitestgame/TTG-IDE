@@ -376,6 +376,7 @@ func clonePlan(plan *Plan) *Plan {
 	for i := range copy.Steps {
 		copy.Steps[i].Files = append([]string(nil), plan.Steps[i].Files...)
 	}
+	copy.GoalLedger = CloneGoalLedger(plan.GoalLedger)
 	return &copy
 }
 

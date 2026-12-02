@@ -528,6 +528,14 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 	executedKeys := make(map[string]string)
 	var workerCalls []ToolCall
 	workerContract := BuildCompletionContract(task, "", nil, "")
+	if parentContract, ok := InheritedCompletionContractFromContext(ctx); ok {
+		workerScope := ResolveTrustedActionScope(subCtx, h.GetPermissionMode(), false, nil, subagentConfig.WorkspaceRoot)
+		workerContract = MergeInheritedCompletionContract(workerContract, parentContract, workerScope)
+	}
+	if parentLedger, ok := ParentGoalLedgerFromContext(ctx); ok && parentLedger != nil {
+		subCtx = WithParentGoalLedger(subCtx, parentLedger)
+	}
+	subCtx = WithInheritedCompletionContract(subCtx, workerContract)
 	verifyWorkerResult := func(answer string) error {
 		receipts := BuildExecutionReceipts(workerCalls, workerCapManager)
 		if workerContract.RequiresAction || len(workerCalls) > 0 {

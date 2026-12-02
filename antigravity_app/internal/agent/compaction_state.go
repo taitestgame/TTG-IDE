@@ -216,6 +216,7 @@ type CompactionState struct {
 	RevokedMessageIDs           []string         `json:"revoked_message_ids,omitempty"`
 	RevokedFactKeys             []string         `json:"revoked_fact_keys,omitempty"`
 	OmittedTurnDigests          []string         `json:"omitted_turn_digests,omitempty"`
+	ActiveGoalLedger            *GoalLedger      `json:"active_goal_ledger,omitempty"`
 }
 
 func factIdentityHash(provenance, summary string) string {
@@ -245,6 +246,7 @@ func CloneCompactionState(src *CompactionState) *CompactionState {
 	cp.RevokedMessageIDs = append([]string(nil), src.RevokedMessageIDs...)
 	cp.RevokedFactKeys = append([]string(nil), src.RevokedFactKeys...)
 	cp.OmittedTurnDigests = append([]string(nil), src.OmittedTurnDigests...)
+	cp.ActiveGoalLedger = CloneGoalLedger(src.ActiveGoalLedger)
 	return &cp
 }
 
@@ -761,6 +763,28 @@ func (cs *CompactionState) SyncStructuredTaskState(todos []todoItem, plan *Plan)
 	cs.PendingWork = pending
 	cs.CompletedWork = completed
 	cs.CancelledOrFailedWork = cancelledOrFailed
+	if plan != nil && plan.GoalLedger != nil {
+		cs.SyncGoalLedger(plan.GoalLedger)
+	}
+}
+
+// SyncGoalLedger attaches a cloned snapshot of the session GoalLedger onto CompactionState
+// so adaptive context compaction preserves active goals, constraints, and verified evidence
+// across compactions and never promotes greetings into OriginalObjective.
+func (cs *CompactionState) SyncGoalLedger(ledger *GoalLedger) {
+	if cs == nil || ledger == nil {
+		return
+	}
+	cs.ActiveGoalLedger = CloneGoalLedger(ledger)
+	if ledger.ActiveGoal != nil && !ledger.ActiveGoal.IsConversational() && strings.TrimSpace(ledger.ActiveGoal.Objective) != "" {
+		obj := compactText(tfContext.RedactRecallText(ledger.ActiveGoal.Objective), 480)
+		if !cs.isRevokedText(obj) {
+			if cs.OriginalObjective == "" {
+				cs.OriginalObjective = obj
+			}
+			cs.ActiveObjective = compactText(obj, 320)
+		}
+	}
 }
 
 // RecordExecutionReceipt ingests host-verified tool receipts into structured error or test
@@ -826,9 +850,13 @@ func (cs *CompactionState) IngestCompactedMessages(firstUserGoal string, compact
 		cs.Version = compactionStateVersion
 	}
 	cs.Revision++
-	if cs.OriginalObjective == "" && strings.TrimSpace(firstUserGoal) != "" {
-		cs.OriginalObjective = compactText(tfContext.RedactRecallText(firstUserGoal), 480)
-		if cs.isRevokedText(cs.OriginalObjective) {
+	if cs.OriginalObjective == "" {
+		if cs.ActiveGoalLedger != nil && cs.ActiveGoalLedger.ActiveGoal != nil && !cs.ActiveGoalLedger.ActiveGoal.IsConversational() && strings.TrimSpace(cs.ActiveGoalLedger.ActiveGoal.Objective) != "" {
+			cs.OriginalObjective = compactText(tfContext.RedactRecallText(cs.ActiveGoalLedger.ActiveGoal.Objective), 480)
+		} else if strings.TrimSpace(firstUserGoal) != "" {
+			cs.OriginalObjective = compactText(tfContext.RedactRecallText(firstUserGoal), 480)
+		}
+		if cs.OriginalObjective != "" && cs.isRevokedText(cs.OriginalObjective) {
 			cs.OriginalObjectiveSuperseded = true
 		}
 	}
@@ -885,8 +913,10 @@ func (cs *CompactionState) IngestCompactedMessages(firstUserGoal string, compact
 			}, 12)
 		}
 
-		// Never re-activate a revoked/superseded fact as ActiveObjective during compaction!
-		if role == "user" && redacted != "" && !cs.isRevokedText(redacted) {
+		// Never re-activate a revoked/superseded fact as ActiveObjective during compaction,
+		// and NEVER promote a casual conversational greeting turn into ActiveObjective!
+		turnGoalCat, _ := msg["_turn_goal_category"].(string)
+		if role == "user" && redacted != "" && turnGoalCat != string(GoalCategoryConversational) && !cs.isRevokedText(redacted) {
 			cs.ActiveObjective = compactText(redacted, 320)
 		}
 
@@ -967,6 +997,11 @@ func (cs *CompactionState) RenderForContext(maxBytes int) string {
 	}
 	if cs.ActiveObjective != "" && cs.ActiveObjective != cs.OriginalObjective && !cs.isRevokedText(cs.ActiveObjective) {
 		sb.WriteString("- Active compacted user topic: " + cs.ActiveObjective + "\n")
+	}
+	if cs.ActiveGoalLedger != nil && cs.ActiveGoalLedger.HasActiveNonConversationalGoal() {
+		if block := cs.ActiveGoalLedger.RenderDynamicEnvelopeBlock(); block != "" {
+			sb.WriteString(block + "\n")
+		}
 	}
 	var activeConstraints []string
 	for _, c := range cs.UserConstraints {

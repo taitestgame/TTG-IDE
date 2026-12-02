@@ -60,6 +60,14 @@ type TurnExecutionProposal struct {
 	TargetFiles          []string              `json:"target_files,omitempty"`
 	ExpectedDeliverables []string              `json:"expected_deliverables,omitempty"`
 	RequiresToolEvidence bool                  `json:"requires_tool_evidence,omitempty"`
+	// M3 GoalLedger optional structured goal/constraint fields (model-driven, host-validated).
+	GoalCategory GoalCategory `json:"goal_category,omitempty"`
+	GoalAction   GoalAction   `json:"goal_action,omitempty"`
+	Objective    string       `json:"objective,omitempty"`
+	TargetCount  int          `json:"target_count,omitempty"`
+	TimeWindow   string       `json:"time_window,omitempty"`
+	Timezone     string       `json:"timezone,omitempty"`
+	ResourceType string       `json:"resource_type,omitempty"`
 }
 
 type (
@@ -747,6 +755,13 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 		ExpectedDeliverables []string `json:"expected_deliverables"`
 		Deliverables         []string `json:"deliverables"`
 		RequiresToolEvidence *bool    `json:"requires_tool_evidence"`
+		GoalCategory         string   `json:"goal_category"`
+		GoalAction           string   `json:"goal_action"`
+		Objective            string   `json:"objective"`
+		TargetCount          *int     `json:"target_count"`
+		TimeWindow           string   `json:"time_window"`
+		Timezone             string   `json:"timezone"`
+		ResourceType         string   `json:"resource_type"`
 	}
 	if strings.TrimSpace(rawJSON) == "" {
 		return TurnExecutionProposal{}, TurnContractMalformed, "empty <turn_contract> body"
@@ -772,6 +787,31 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 			return TurnExecutionProposal{}, TurnContractMalformed, fmt.Sprintf("unknown expectation %q in <turn_contract>", expRaw)
 		}
 	}
+	if catRaw := strings.ToLower(strings.TrimSpace(wire.GoalCategory)); catRaw != "" {
+		c := GoalCategory(catRaw)
+		if !isValidGoalCategory(c) {
+			return TurnExecutionProposal{}, TurnContractMalformed, fmt.Sprintf("unknown goal_category %q in <turn_contract>", catRaw)
+		}
+		out.GoalCategory = c
+	}
+	if actRaw := strings.ToLower(strings.TrimSpace(wire.GoalAction)); actRaw != "" {
+		a := GoalAction(actRaw)
+		if !isValidGoalAction(a) {
+			return TurnExecutionProposal{}, TurnContractMalformed, fmt.Sprintf("unknown goal_action %q in <turn_contract>", actRaw)
+		}
+		out.GoalAction = a
+	}
+	out.Objective = strings.TrimSpace(wire.Objective)
+	if wire.TargetCount != nil {
+		if *wire.TargetCount < 0 || *wire.TargetCount > 10000 {
+			return TurnExecutionProposal{}, TurnContractMalformed, fmt.Sprintf("invalid target_count %d in <turn_contract>", *wire.TargetCount)
+		}
+		out.TargetCount = *wire.TargetCount
+	}
+	out.TimeWindow = strings.TrimSpace(wire.TimeWindow)
+	out.Timezone = strings.TrimSpace(wire.Timezone)
+	out.ResourceType = strings.TrimSpace(wire.ResourceType)
+
 	seenCap := make(map[ActionCapability]bool)
 	for _, rawCap := range wire.Capabilities {
 		c := ActionCapability(strings.ToLower(strings.TrimSpace(rawCap)))
@@ -795,7 +835,7 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 	}
 	if wire.RequiresToolEvidence != nil {
 		out.RequiresToolEvidence = *wire.RequiresToolEvidence
-	} else if out.Expectation == ExpectationDeliverableArtifact || out.Expectation == ExpectationStateChange {
+	} else if out.Expectation == ExpectationDeliverableArtifact || out.Expectation == ExpectationStateChange || out.TargetCount > 0 {
 		out.RequiresToolEvidence = true
 	}
 	if status, reason := validateProposalSemantics(out); status != TurnContractValid {
@@ -805,6 +845,25 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 }
 
 func validateProposalSemantics(p TurnExecutionProposal) (TurnContractStatus, string) {
+	if p.GoalCategory != "" && !isValidGoalCategory(p.GoalCategory) {
+		return TurnContractMalformed, fmt.Sprintf("unknown goal_category %q", p.GoalCategory)
+	}
+	if p.GoalAction != "" && !isValidGoalAction(p.GoalAction) {
+		return TurnContractMalformed, fmt.Sprintf("unknown goal_action %q", p.GoalAction)
+	}
+	if p.TargetCount < 0 || p.TargetCount > 10000 {
+		return TurnContractMalformed, fmt.Sprintf("invalid target_count %d", p.TargetCount)
+	}
+	if p.GoalCategory == GoalCategoryConversational {
+		if p.Expectation == ExpectationStateChange || p.Expectation == ExpectationDeliverableArtifact {
+			return TurnContractConflicting, fmt.Sprintf("goal_category %q conflicts with expectation %q", p.GoalCategory, p.Expectation)
+		}
+		for _, c := range p.Capabilities {
+			if c != CapProjectRead {
+				return TurnContractConflicting, fmt.Sprintf("goal_category %q conflicts with mutating capability %q", p.GoalCategory, c)
+			}
+		}
+	}
 	switch p.Expectation {
 	case ExpectationDirectAnswer:
 		for _, c := range p.Capabilities {

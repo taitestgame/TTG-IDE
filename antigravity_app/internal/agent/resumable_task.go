@@ -212,6 +212,7 @@ type runtimeCheckpointSnapshot struct {
 	UnknownUsagePending  bool
 	Status               string
 	LastError            string
+	GoalLedger           *GoalLedger
 }
 
 func cloneBoundedConversationMessages(msgs []map[string]any) []map[string]any {
@@ -231,11 +232,11 @@ func cloneBoundedConversationMessages(msgs []map[string]any) []map[string]any {
 		}
 		cp := make(map[string]any, len(m))
 		for k, v := range m {
-			if k == "_transient_nudge" {
+			if k == "_transient_nudge" || k == ephemeralTurnEnvelopeMsgKey {
 				continue
 			}
 			if s, ok := v.(string); ok && len(s) > maxContentLen {
-				cp[k] = s[:maxContentLen] + "\n...[truncated]"
+				cp[k] = truncateUTF8BytesSafe(s, maxContentLen) + "\n...[truncated]"
 			} else {
 				cp[k] = v
 			}
@@ -491,6 +492,7 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 		ActiveMemoryIDs:      append([]string(nil), snap.ActiveMemoryIDs...),
 		ActiveSkillIDs:       append([]string(nil), snap.ActiveSkillIDs...),
 		ArtifactRefs:         append([]string(nil), snap.ArtifactRefs...),
+		GoalLedger:           CloneGoalLedger(snap.GoalLedger),
 		LastCompletedStepID:  lastStepID,
 		LastTurn:             snap.Turn,
 		MaxTurns:             snap.MaxTurns,
@@ -680,6 +682,7 @@ type TaskContextSnapshot struct {
 	ActiveMemoryIDs      []string         `json:"activeMemoryIds,omitempty"`
 	ActiveSkillIDs       []string         `json:"activeSkillIds,omitempty"`
 	ArtifactRefs         []string         `json:"artifactRefs,omitempty"`
+	GoalLedger           *GoalLedger      `json:"goalLedger,omitempty"`
 	LastCompletedStepID  string           `json:"lastCompletedStepId,omitempty"`
 	LastTurn             int              `json:"lastTurn,omitempty"`
 	MaxTurns             int              `json:"maxTurns,omitempty"`

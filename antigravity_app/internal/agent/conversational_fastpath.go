@@ -21,6 +21,7 @@ type ConversationalFastPathInput struct {
 	Answer               string
 	Contract             CompletionContract
 	TurnProposal         *TurnExecutionProposal
+	Ledger               *GoalLedger
 	PlanExecutionRequest bool
 	PlanningRequest      bool
 	ActionRequired       bool
@@ -102,6 +103,8 @@ func DetectUnfulfilledActionPromise(answer string, proposal *TurnExecutionPropos
 
 // EvaluateConversationalFastPath determines whether a zero-tool reply is a verified
 // conversational fast-path completion or an unfulfilled obligation.
+// Primary gate (M3): structured GoalLedger & CompletionContract obligations.
+// Secondary fallback: compact deferred-promise regex heuristic (never expanded endlessly).
 func EvaluateConversationalFastPath(in ConversationalFastPathInput) ConversationalFastPathDecision {
 	if in.ExecutedToolCount > 0 {
 		return ConversationalFastPathDecision{
@@ -117,6 +120,24 @@ func EvaluateConversationalFastPath(in ConversationalFastPathInput) Conversation
 			Reason:             "STRUCTURED_PLAN_FLOW_ACTIVE",
 		}
 	}
+	// Primary structured M3 gate: if GoalLedger carries an open execution obligation
+	// (external_research, diagnostic, coding, mutation, or unmet target_count) and the
+	// turn is NOT an explicitly conversational side-turn, a zero-tool reply cannot be
+	// marked COMPLETED regardless of prose phrasing (D13 structured closure).
+	turnCat := GoalCategory("")
+	if in.TurnProposal != nil {
+		turnCat = in.TurnProposal.GoalCategory
+	}
+	if in.Ledger != nil {
+		if openOb, obReason := in.Ledger.HasOpenExecutionObligation(turnCat, in.ExecutedToolCount); openOb {
+			return ConversationalFastPathDecision{
+				Eligible:           false,
+				UnfulfilledPromise: true,
+				Reason:             obReason,
+			}
+		}
+	}
+	// Secondary structured proposal & compact regex fallback:
 	if promised, reason := DetectUnfulfilledActionPromise(in.Answer, in.TurnProposal, in.ExecutedToolCount); promised {
 		return ConversationalFastPathDecision{
 			Eligible:           false,
@@ -124,7 +145,7 @@ func EvaluateConversationalFastPath(in ConversationalFastPathInput) Conversation
 			Reason:             reason,
 		}
 	}
-	if in.ActionRequired || in.Contract.RequiresAction || in.Contract.RequestedPatch != nil || in.Contract.requireIDEDelegation {
+	if in.ActionRequired || in.Contract.RequiresAction || in.Contract.RequiresStateMutation || in.Contract.RequiresDeliverableArtifact || in.Contract.RequestedPatch != nil || in.Contract.requireIDEDelegation {
 		return ConversationalFastPathDecision{
 			Eligible:           false,
 			UnfulfilledPromise: false,

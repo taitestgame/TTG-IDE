@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	turnEnvelopeStartMark        = "[TURN DYNAMIC CONTEXT]"
-	turnEnvelopeEndMark          = "[/TURN DYNAMIC CONTEXT]"
-	ephemeralTurnEnvelopeMsgKey  = "_ephemeral_turn_envelope"
+	turnEnvelopeStartMark       = "[TURN DYNAMIC CONTEXT]"
+	turnEnvelopeEndMark         = "[/TURN DYNAMIC CONTEXT]"
+	ephemeralTurnEnvelopeMsgKey = "_ephemeral_turn_envelope"
+	turnGoalCategoryMsgKey      = "_turn_goal_category"
 )
 
 // PromptProjection holds the cache-friendly split between the invariant system
@@ -109,6 +110,11 @@ func ProjectPrompt(in PromptComposeInput) PromptProjection {
 		sessionCtxSuffix = "## Session Workspace & Memory Context\n" + dyn
 	}
 	var envParts []string
+	if in.ActiveGoalLedger != nil {
+		if goalBlock := strings.TrimSpace(in.ActiveGoalLedger.RenderDynamicEnvelopeBlock()); goalBlock != "" {
+			envParts = append(envParts, goalBlock)
+		}
+	}
 	if extra := strings.TrimSpace(in.ExtraTurnContext); extra != "" {
 		envParts = append(envParts, extra)
 	}
@@ -213,10 +219,10 @@ func buildLeanStableSystemPrefix(in PromptComposeInput) string {
 	sec4.WriteString("## 4. Turn Contract & Transport\n")
 	if in.TransportERTB {
 		sec4.WriteString("- Transport: ERTB-Ultra Unified directives (`!call <tool> {...}` at column 0, or guarded `!patch`/`!delta`/`!graph`). Never mix prose and directives.\n")
-		sec4.WriteString("- On Turn 1, optionally prepend inline `<turn_contract>{\"expectation\":\"direct_answer|inspection_report|structured_plan|deliverable_artifact|state_change\",\"capabilities\":[...],\"target_files\":[],\"expected_deliverables\":[]}</turn_contract>` on its own line (stripped by host; never write as a file; omit on recovery retries). Declare capabilities needed for the full task; malformed blocks fail closed to `[\"project_read\"]`.")
+		sec4.WriteString("- On Turn 1, optionally prepend inline `<turn_contract>{\"expectation\":\"direct_answer|inspection_report|structured_plan|deliverable_artifact|state_change\",\"capabilities\":[...],\"target_files\":[],\"expected_deliverables\":[],\"goal_category\":\"conversational|external_research|diagnostic|coding|mutation\",\"goal_action\":\"new|continue|revise|switch|cancel\",\"target_count\":0,\"time_window\":\"\",\"timezone\":\"\",\"resource_type\":\"\"}</turn_contract>` (omit unused keys; stripped by host; never write as a file; omit on retries). Malformed blocks fail closed to `[\"project_read\"]`.")
 	} else {
 		sec4.WriteString("- Transport: Provider Native Tool Calling (invoke tools exclusively via structured function calls; never emit textual tool directives).\n")
-		sec4.WriteString("- On Turn 1, inline `<turn_contract>{\"expectation\":\"direct_answer|inspection_report|structured_plan|deliverable_artifact|state_change\",\"capabilities\":[...],\"target_files\":[],\"expected_deliverables\":[]}</turn_contract>` in assistant text narrows scope (`effective = trusted ∩ proposal`; never grants new permissions; never write as a file). Malformed blocks fail closed to `[\"project_read\"]`.")
+		sec4.WriteString("- On Turn 1, optional inline `<turn_contract>{\"expectation\":\"direct_answer|inspection_report|structured_plan|deliverable_artifact|state_change\",\"capabilities\":[...],\"target_files\":[],\"expected_deliverables\":[],\"goal_category\":\"conversational|external_research|diagnostic|coding|mutation\",\"goal_action\":\"new|continue|revise|switch|cancel\",\"target_count\":0,\"time_window\":\"\",\"timezone\":\"\",\"resource_type\":\"\"}</turn_contract>` narrows scope (`effective = trusted ∩ proposal`) and tracks goal constraints (omit unused keys; never grants permissions; never write as a file). Malformed blocks fail closed to `[\"project_read\"]`.")
 	}
 	sections = append(sections, sec4.String())
 
@@ -262,17 +268,21 @@ func ProjectMessagesForAPIRequest(messages []map[string]any) []map[string]any {
 	if len(messages) == 0 {
 		return messages
 	}
-	hasEphemeral := false
+	hasInternal := false
 	for _, m := range messages {
 		if m == nil {
 			continue
 		}
-		if env, _ := m[ephemeralTurnEnvelopeMsgKey].(string); strings.TrimSpace(env) != "" {
-			hasEphemeral = true
+		if _, ok := m[ephemeralTurnEnvelopeMsgKey]; ok {
+			hasInternal = true
+			break
+		}
+		if _, ok := m[turnGoalCategoryMsgKey]; ok {
+			hasInternal = true
 			break
 		}
 	}
-	if !hasEphemeral {
+	if !hasInternal {
 		return messages
 	}
 	out := make([]map[string]any, len(messages))
@@ -281,18 +291,19 @@ func ProjectMessagesForAPIRequest(messages []map[string]any) []map[string]any {
 			continue
 		}
 		env, hasEnv := m[ephemeralTurnEnvelopeMsgKey].(string)
-		if !hasEnv {
+		_, hasGoalCat := m[turnGoalCategoryMsgKey]
+		if !hasEnv && !hasGoalCat {
 			out[i] = m
 			continue
 		}
 		cloned := make(map[string]any, len(m))
 		for k, v := range m {
-			if k == ephemeralTurnEnvelopeMsgKey {
+			if k == ephemeralTurnEnvelopeMsgKey || k == turnGoalCategoryMsgKey {
 				continue
 			}
 			cloned[k] = v
 		}
-		if strings.TrimSpace(env) != "" {
+		if hasEnv && strings.TrimSpace(env) != "" {
 			cloned["content"] = WrapUserTurnWithEnvelope(m["content"], env)
 		}
 		out[i] = cloned

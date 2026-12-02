@@ -10054,6 +10054,41 @@ func (s *assistantService) launchCodeTurnWithContext(parentCtx context.Context, 
 	codeCtx, cancel := context.WithCancel(base)
 	if parentCtx != nil {
 		codeCtx = agent.WithActionScope(codeCtx, childCodeScope)
+		parentLedger, hasParentLedger := agent.ParentGoalLedgerFromContext(parentCtx)
+		if hasParentLedger && parentLedger != nil {
+			codeCtx = agent.WithParentGoalLedger(codeCtx, parentLedger)
+		}
+		parentContract, hasParentContract := agent.InheritedCompletionContractFromContext(parentCtx)
+		childContract := agent.CompletionContract{}
+		if hasParentContract {
+			childContract = agent.MergeInheritedCompletionContract(childContract, parentContract, childCodeScope)
+		}
+		if hasParentLedger && parentLedger != nil {
+			childContract = parentLedger.SyncToCompletionContract(childContract, childCodeScope)
+		}
+		parentIsReadOnlyDiagnostic := (hasParentContract && parentContract.Expectation == agent.ExpectationInspectionReport && !parentContract.RequiresStateMutation) ||
+			(hasParentLedger && parentLedger != nil && parentLedger.ActiveGoal != nil && parentLedger.ActiveGoal.Category == agent.GoalCategoryDiagnostic && !parentLedger.ActiveGoal.RequiresStateMutation)
+		if childCodeScope.HasCapability(agent.CapProjectWrite) && !parentIsReadOnlyDiagnostic {
+			if supervised || childContract.RequiresStateMutation || childContract.Expectation == agent.ExpectationStateChange ||
+				(hasParentLedger && parentLedger != nil && parentLedger.ActiveGoal != nil && (parentLedger.ActiveGoal.Category == agent.GoalCategoryCoding || parentLedger.ActiveGoal.Category == agent.GoalCategoryMutation)) {
+				childContract.Expectation = agent.ExpectationStateChange
+				childContract.RequiresAction = true
+				childContract.RequiresStateMutation = true
+				hasWriteCap := false
+				for _, c := range childContract.RequiredCapabilities {
+					if c == agent.CapProjectWrite {
+						hasWriteCap = true
+						break
+					}
+				}
+				if !hasWriteCap {
+					childContract.RequiredCapabilities = append(childContract.RequiredCapabilities, agent.CapProjectWrite)
+				}
+			}
+		}
+		if childContract.RequiresAction || childContract.Expectation != agent.ExpectationDefault || len(childContract.TargetFiles) > 0 || childContract.GateCommand != "" {
+			codeCtx = agent.WithInheritedCompletionContract(codeCtx, childContract)
+		}
 	}
 	if attr := agent.UsageAttributionFromContext(parentCtx); attr.RootTaskID != "" || attr.ParentSessionID != "" {
 		codeCtx = agent.WithUsageAttribution(codeCtx, attr.RootTaskID, attr.ParentSessionID, id, "coding_agent")

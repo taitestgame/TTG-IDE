@@ -487,6 +487,7 @@ type sessionService struct {
 	lastFiles         map[string][]string
 	plans             map[string]*Plan
 	todos             map[string]todoListState
+	goalLedgers       map[string]*GoalLedger
 	compactions       map[string]*CompactionState
 	compactionDBRev   map[string]int64
 	restoredValidated map[string]bool
@@ -524,6 +525,7 @@ func newSessionService() sessionService {
 		lastFiles:         make(map[string][]string),
 		plans:             make(map[string]*Plan),
 		todos:             make(map[string]todoListState),
+		goalLedgers:       make(map[string]*GoalLedger),
 		compactions:       make(map[string]*CompactionState),
 		compactionDBRev:   make(map[string]int64),
 		restoredValidated: make(map[string]bool),
@@ -585,6 +587,9 @@ func (s *sessionService) commitRestoredSession(
 	if s.todos == nil {
 		s.todos = make(map[string]todoListState)
 	}
+	if s.goalLedgers == nil {
+		s.goalLedgers = make(map[string]*GoalLedger)
+	}
 	if s.compactions == nil {
 		s.compactions = make(map[string]*CompactionState)
 	}
@@ -619,9 +624,15 @@ func (s *sessionService) commitRestoredSession(
 		cp.SessionID = sessionID
 		cp.BaseRevision = cp.Revision
 		s.compactions[sessionID] = cp
+		if cp.ActiveGoalLedger != nil {
+			s.goalLedgers[sessionID] = CloneGoalLedger(cp.ActiveGoalLedger)
+		}
 		if hasDBRev && dbRev >= 0 {
 			s.compactionDBRev[sessionID] = dbRev
 		}
+	}
+	if s.goalLedgers[sessionID] == nil && plan != nil && plan.GoalLedger != nil {
+		s.goalLedgers[sessionID] = CloneGoalLedger(plan.GoalLedger)
 	}
 	s.restoredValidated[sessionID] = true
 }
@@ -682,10 +693,43 @@ func (s *sessionService) clear(sessionID string) {
 	delete(s.lastFiles, sessionID)
 	delete(s.plans, sessionID)
 	delete(s.todos, sessionID)
+	delete(s.goalLedgers, sessionID)
 	delete(s.compactions, sessionID)
 	delete(s.compactionDBRev, sessionID)
 	delete(s.restoredValidated, sessionID)
 	s.historyMu.Unlock()
+}
+
+func (s *sessionService) goalLedger(sessionID string) *GoalLedger {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	return CloneGoalLedger(s.goalLedgers[sessionID])
+}
+
+func (s *sessionService) setGoalLedger(sessionID string, ledger *GoalLedger) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	s.historyMu.Lock()
+	if s.goalLedgers == nil {
+		s.goalLedgers = make(map[string]*GoalLedger)
+	}
+	if ledger == nil {
+		delete(s.goalLedgers, sessionID)
+	} else {
+		cp := CloneGoalLedger(ledger)
+		cp.SessionID = sessionID
+		s.goalLedgers[sessionID] = cp
+	}
+	s.historyMu.Unlock()
+}
+
+// GetSessionGoalLedger returns a detached copy of the session's active GoalLedger.
+func (h *AgentRuntime) GetSessionGoalLedger(sessionID string) *GoalLedger {
+	if h == nil {
+		return nil
+	}
+	return h.sessions.goalLedger(sessionID)
 }
 
 func (s *sessionService) compactionState(sessionID string) *CompactionState {
@@ -1662,8 +1706,17 @@ func (ch *ContextHistory) compactInternal(maxTokens int, threshold float64, forc
 		ch.compactionState = &CompactionState{Version: compactionStateVersion}
 	}
 	firstGoal := ""
-	if len(ch.messages) > 1 {
-		firstGoal = contentText(ch.messages[1]["content"])
+	for i := 1; i < len(ch.messages); i++ {
+		if r, _ := ch.messages[i]["role"].(string); r != "user" {
+			continue
+		}
+		if cat, _ := ch.messages[i]["_turn_goal_category"].(string); cat == string(GoalCategoryConversational) {
+			continue
+		}
+		if txt := strings.TrimSpace(contentText(ch.messages[i]["content"])); txt != "" {
+			firstGoal = txt
+			break
+		}
 	}
 	ch.compactionState.IngestCompactedMessages(firstGoal, ch.messages[2:midEnd])
 

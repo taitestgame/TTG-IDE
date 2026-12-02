@@ -1648,9 +1648,15 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	)
 	actionScope := cloneActionScope(taskAuth.TrustedTaskScope)
 	hasExplicitTaskAuth := taskAuth.HasExplicitTaskGrant
+	if inheritedContract, hasInherited := InheritedCompletionContractFromContext(ctx); hasInherited {
+		contract = MergeInheritedCompletionContract(contract, inheritedContract, actionScope)
+	}
+	var ctxPropPtr *TurnExecutionProposal
 	if ctxProp, hasCtxProp := TurnExecutionProposalFromContext(ctx); hasCtxProp {
 		if propStatus, _ := validateProposalSemantics(ctxProp); propStatus == TurnContractValid {
 			contract = RefineCompletionContractByProposal(contract, ctxProp, actionScope)
+			cp := cloneTurnProposal(ctxProp)
+			ctxPropPtr = &cp
 		}
 	}
 	scopeLocked := hasExplicitTaskAuth
@@ -1682,9 +1688,32 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		cmdSummary = cleanGoal
 	}
 	existing, sessionCompaction := h.sessions.takeHistoryAndCompactionSnapshot(sessionID)
+	goalLedger := h.sessions.goalLedger(sessionID)
+	if preResumed, _ := ctx.Value(resumedTaskContextKey{}).(*ResumableTask); goalLedger == nil && preResumed != nil && preResumed.ContextSnapshot != nil && preResumed.ContextSnapshot.GoalLedger != nil {
+		goalLedger = CloneGoalLedger(preResumed.ContextSnapshot.GoalLedger)
+	}
+	if goalLedger == nil && sessionCompaction != nil && sessionCompaction.ActiveGoalLedger != nil {
+		goalLedger = CloneGoalLedger(sessionCompaction.ActiveGoalLedger)
+	}
+	if goalLedger == nil {
+		goalLedger = NewGoalLedger(sessionID)
+	}
+	if ctxPropPtr != nil || contract.RequiresAction || contract.RequestedPatch != nil {
+		goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
+			SessionID:      sessionID,
+			TurnUserText:   activeUserGoal,
+			Proposal:       ctxPropPtr,
+			Contract:       contract,
+			EffectiveScope: actionScope,
+		})
+		contract = goalLedger.SyncToCompletionContract(contract, actionScope)
+	}
 	compactedContext := ""
 	if sessionCompaction != nil && (sessionCompaction.CompactionCount > 0 || sessionCompaction.Revision > 0) {
 		sessionCompaction.SyncStructuredTaskState(h.sessions.todoItems(sessionID), h.sessions.plan(sessionID))
+		if goalLedger.HasActiveNonConversationalGoal() {
+			sessionCompaction.SyncGoalLedger(goalLedger)
+		}
 		compactedBudget := defaultCompactionMaxByte
 		if isCompactProfile || useLeanProjection {
 			compactedBudget = 4096
@@ -1711,6 +1740,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		PlanExecutionRequest:  planExecutionRequest,
 		PlanningRequest:       planningRequest,
 		AssistantPersonality:  runConfig.AssistantPersonality,
+		ActiveGoalLedger:      goalLedger,
 	})
 	systemPrompt := promptProjection.SystemMessageContent()
 	activeUserMsg := map[string]any{
@@ -1905,7 +1935,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 	h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
 	taskProgress := newTaskProgressTrackerWithScope(userGoal, runConfig.MaxRepairs, actionScope)
-	loopCtx = WithActionScope(WithRequestID(loopCtx, requestID), actionScope)
+	loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
 	executedKeys, persistedOpResults := ReconcileAndLoadPersistedOps(ctx, h.capManager, workspaceRoot, runConfig.SessionDir, sessionID, requestID)
 	hasCallError := false
 	consecutiveEmptyTurns := 0
@@ -2104,6 +2134,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			UnknownUsagePending:  unknownUsage,
 			Status:               status,
 			LastError:            lastErr,
+			GoalLedger:           CloneGoalLedger(goalLedger),
 		}
 	}
 
@@ -2374,6 +2405,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			proposal, contractStatus, contractIssue := InspectTurnExecutionProposal(parsedOutput)
 			switch contractStatus {
 			case TurnContractValid:
+				if turn1Proposal == nil {
+					propCopy := cloneTurnProposal(proposal)
+					turn1Proposal = &propCopy
+				}
 				if !scopeLocked {
 					extraCaps := MissingProposedCapabilities(taskAuth.TrustedTaskScope, taskAuth.HostCeiling, proposal)
 					if len(extraCaps) > 0 && taskAuth.AllowInteractiveUpgrade && !taskAuthAsked {
@@ -2406,6 +2441,18 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						actionScope.RequestedPatch = contract.RequestedPatch
 					}
 					contract = RefineCompletionContractByProposal(contract, proposal, actionScope)
+					goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
+						SessionID:         sessionID,
+						TurnUserText:      activeUserGoal,
+						Proposal:          &proposal,
+						Contract:          contract,
+						EffectiveScope:    actionScope,
+						ExecutedToolCount: len(executedToolCalls),
+						IsResume:          resumedTask != nil,
+					})
+					if proposal.GoalCategory != GoalCategoryConversational {
+						contract = goalLedger.SyncToCompletionContract(contract, actionScope)
+					}
 					if contract.RequiresAction {
 						actionRequired = true
 					}
@@ -2417,8 +2464,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						contract.requireIDEDelegation = false
 					}
 					h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
-					loopCtx = WithActionScope(WithRequestID(loopCtx, requestID), actionScope)
+					loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
 					taskProgress.UpdateScope(actionScope)
+					if history.compactionState != nil && goalLedger.HasActiveNonConversationalGoal() {
+						history.compactionState.SyncGoalLedger(goalLedger)
+					}
 					scopeLocked = true
 				} else if turn == 1 && hasExplicitTaskAuth && contract.RequestedPatch == nil {
 					if _, hasCallerSc := ctx.Value(actionScopeContextKey{}).(ActionScope); !hasCallerSc {
@@ -2426,9 +2476,53 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						actionScope.SessionID = sessionID
 						actionScope.RequestID = requestID
 						contract = RefineCompletionContractByProposal(contract, proposal, actionScope)
+						goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
+							SessionID:         sessionID,
+							TurnUserText:      activeUserGoal,
+							Proposal:          &proposal,
+							Contract:          contract,
+							EffectiveScope:    actionScope,
+							ExecutedToolCount: len(executedToolCalls),
+							IsResume:          resumedTask != nil,
+						})
+						contract = goalLedger.SyncToCompletionContract(contract, actionScope)
 						h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
-						loopCtx = WithActionScope(WithRequestID(loopCtx, requestID), actionScope)
+						loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
 						taskProgress.UpdateScope(actionScope)
+					} else {
+						goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
+							SessionID:         sessionID,
+							TurnUserText:      activeUserGoal,
+							Proposal:          &proposal,
+							Contract:          contract,
+							EffectiveScope:    actionScope,
+							ExecutedToolCount: len(executedToolCalls),
+							IsResume:          resumedTask != nil,
+						})
+						contract = goalLedger.SyncToCompletionContract(contract, actionScope)
+						loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(loopCtx, contract), goalLedger)
+					}
+					if history.compactionState != nil && goalLedger.HasActiveNonConversationalGoal() {
+						history.compactionState.SyncGoalLedger(goalLedger)
+					}
+				} else {
+					// Even after scope is locked (e.g., follow-up turn or explicit revision/cancel),
+					// reconcile GoalLedger constraints without ever expanding execution authority.
+					goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
+						SessionID:         sessionID,
+						TurnUserText:      activeUserGoal,
+						Proposal:          &proposal,
+						Contract:          contract,
+						EffectiveScope:    actionScope,
+						ExecutedToolCount: len(executedToolCalls),
+						IsResume:          resumedTask != nil,
+					})
+					if proposal.GoalCategory != GoalCategoryConversational {
+						contract = goalLedger.SyncToCompletionContract(contract, actionScope)
+					}
+					loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(loopCtx, contract), goalLedger)
+					if history.compactionState != nil && goalLedger.HasActiveNonConversationalGoal() {
+						history.compactionState.SyncGoalLedger(goalLedger)
 					}
 				}
 			case TurnContractMalformed, TurnContractConflicting:
@@ -3077,6 +3171,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					Answer:               finalAnswer,
 					Contract:             contract,
 					TurnProposal:         turn1Proposal,
+					Ledger:               goalLedger,
 					PlanExecutionRequest: planExecutionRequest,
 					PlanningRequest:      planningRequest,
 					ActionRequired:       actionRequired,
@@ -4340,6 +4435,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		return plan, loopCtx.Err()
 	}
 
+	if conversationalFastPath {
+		// Tag internal turn category metadata only; activeUserMsg["content"] remains 100% immutable (M2 P0 + M3 greeting isolation).
+		activeUserMsg[turnGoalCategoryMsgKey] = string(GoalCategoryConversational)
+	}
 	persistedMsgs := make([]map[string]any, 0, len(history.messages))
 	for _, m := range history.messages {
 		if m["_transient_nudge"] == true {
@@ -4353,16 +4452,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 	h.sessions.saveHistory(sessionID, persistedMsgs)
 	turnReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
-	if cs := history.CompactionState(); cs != nil && (cs.CompactionCount > 0 || cs.Revision > 0) {
-		cs.SyncStructuredTaskState(h.sessions.todoItems(sessionID), h.sessions.plan(sessionID))
-		for _, rec := range turnReceipts {
-			cs.RecordExecutionReceipt(rec)
-		}
-		if persistErr := h.sessions.persistCompactionState(sessionID, cs); persistErr != nil {
-			logger.Log("WARN", "Agent", fmt.Sprintf("Failed to persist session compaction state for %q: %v", sessionID, persistErr))
-			h.emit("error", sessionID, fmt.Sprintf("SESSION_COMPACTION_PERSIST_FAILED: %v", persistErr))
-		}
-	}
 
 	hostReport := BuildHostAuthoritativeReport(turnReceipts, userGoal, finalAnswer)
 	if hostReport != nil {
@@ -4381,6 +4470,29 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 	finalVerdict := EvaluateCompletionVerdict(contract, actionScope, turnReceipts, finalAnswer)
+	if goalLedger != nil {
+		if len(turnReceipts) > 0 || structuredLedger != nil {
+			goalLedger.RecordTurnEvidence(turnReceipts, structuredLedger, workspaceRoot, finalVerdict.Accepted)
+		}
+		goalLedger.SyncFromTodos(h.sessions.todoItems(sessionID))
+		h.sessions.setGoalLedger(sessionID, goalLedger)
+		if goalLedger.ActiveGoal != nil || len(goalLedger.ArchivedGoals) > 0 || len(goalLedger.History) > 0 {
+			plan.GoalLedger = CloneGoalLedger(goalLedger)
+		}
+	}
+	if cs := history.CompactionState(); cs != nil && (cs.CompactionCount > 0 || cs.Revision > 0) {
+		cs.SyncStructuredTaskState(h.sessions.todoItems(sessionID), h.sessions.plan(sessionID))
+		if goalLedger != nil && (goalLedger.ActiveGoal != nil || len(goalLedger.ArchivedGoals) > 0) {
+			cs.SyncGoalLedger(goalLedger)
+		}
+		for _, rec := range turnReceipts {
+			cs.RecordExecutionReceipt(rec)
+		}
+		if persistErr := h.sessions.persistCompactionState(sessionID, cs); persistErr != nil {
+			logger.Log("WARN", "Agent", fmt.Sprintf("Failed to persist session compaction state for %q: %v", sessionID, persistErr))
+			h.emit("error", sessionID, fmt.Sprintf("SESSION_COMPACTION_PERSIST_FAILED: %v", persistErr))
+		}
+	}
 	contractCopy := contract
 	verdictCopy := finalVerdict
 	plan.CompletionContract = &contractCopy
