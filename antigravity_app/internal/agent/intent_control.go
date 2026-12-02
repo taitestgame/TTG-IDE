@@ -61,13 +61,14 @@ type TurnExecutionProposal struct {
 	ExpectedDeliverables []string              `json:"expected_deliverables,omitempty"`
 	RequiresToolEvidence bool                  `json:"requires_tool_evidence,omitempty"`
 	// M3 GoalLedger optional structured goal/constraint fields (model-driven, host-validated).
-	GoalCategory GoalCategory `json:"goal_category,omitempty"`
-	GoalAction   GoalAction   `json:"goal_action,omitempty"`
-	Objective    string       `json:"objective,omitempty"`
-	TargetCount  int          `json:"target_count,omitempty"`
-	TimeWindow   string       `json:"time_window,omitempty"`
-	Timezone     string       `json:"timezone,omitempty"`
-	ResourceType string       `json:"resource_type,omitempty"`
+	GoalCategory   GoalCategory `json:"goal_category,omitempty"`
+	GoalAction     GoalAction   `json:"goal_action,omitempty"`
+	Objective      string       `json:"objective,omitempty"`
+	TargetCount    int          `json:"target_count,omitempty"`
+	TimeWindow     string       `json:"time_window,omitempty"`
+	Timezone       string       `json:"timezone,omitempty"`
+	TimestampField string       `json:"timestamp_field,omitempty"`
+	ResourceType   string       `json:"resource_type,omitempty"`
 }
 
 type (
@@ -761,6 +762,7 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 		TargetCount          *int     `json:"target_count"`
 		TimeWindow           string   `json:"time_window"`
 		Timezone             string   `json:"timezone"`
+		TimestampField       string   `json:"timestamp_field"`
 		ResourceType         string   `json:"resource_type"`
 	}
 	if strings.TrimSpace(rawJSON) == "" {
@@ -810,6 +812,14 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 	}
 	out.TimeWindow = strings.TrimSpace(wire.TimeWindow)
 	out.Timezone = strings.TrimSpace(wire.Timezone)
+	if tsf := strings.ToLower(strings.TrimSpace(wire.TimestampField)); tsf != "" {
+		switch tsf {
+		case "created_at", "published_at", "updated_at":
+			out.TimestampField = tsf
+		default:
+			return TurnExecutionProposal{}, TurnContractMalformed, fmt.Sprintf("unknown timestamp_field %q in <turn_contract>", tsf)
+		}
+	}
 	out.ResourceType = strings.TrimSpace(wire.ResourceType)
 
 	seenCap := make(map[ActionCapability]bool)

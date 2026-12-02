@@ -1775,10 +1775,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		initMsgs = make([]map[string]any, 0, len(existing)+2)
 		initMsgs = append(initMsgs, map[string]any{"role": "system", "content": systemPrompt})
 		for _, m := range existing {
-			if m["_transient_nudge"] == true {
-				continue
-			}
-			if cStr, _ := m["content"].(string); strings.HasPrefix(strings.TrimSpace(cStr), "Action protocol (continuation ") || strings.HasPrefix(strings.TrimSpace(cStr), "[System: Your previous message was a confused") {
+			if isInternalRuntimeMessage(m) {
 				continue
 			}
 			if !planExecutionRequest {
@@ -3091,9 +3088,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						nudge = fmt.Sprintf("The user approved execution of the saved plan. Continuation %d/%d: continue the current plan step with the relevant workspace tool. Do not mark a step complete until its required work has succeeded; do not call attempt_completion while any step remains. If blocked, call ask_question and explain the blocker.", consecutiveNoToolTurns, maxNoToolRetries)
 					}
 					if strings.TrimSpace(parsedOutput.ContentText) != "" {
-						history.Add(map[string]any{"role": "assistant", "content": parsedOutput.ContentText, "_transient_nudge": true})
+						history.Add(map[string]any{"role": "assistant", "content": parsedOutput.ContentText, "_transient_nudge": true, "_provenance": "runtime_internal"})
 					}
-					history.Add(map[string]any{"role": "user", "content": nudge, "_transient_nudge": true})
+					history.Add(map[string]any{"role": "user", "content": nudge, "_transient_nudge": true, "_provenance": "runtime_internal"})
 					h.emit("status", sessionID, "Action required: asking the model to continue or report a verified result.")
 					continue
 				}
@@ -4441,13 +4438,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 	persistedMsgs := make([]map[string]any, 0, len(history.messages))
 	for _, m := range history.messages {
-		if m["_transient_nudge"] == true {
+		if isInternalRuntimeMessage(m) {
 			continue
 		}
-		if cStr, _ := m["content"].(string); strings.HasPrefix(strings.TrimSpace(cStr), "Action protocol (continuation ") || strings.HasPrefix(strings.TrimSpace(cStr), "[System: Your previous message was a confused") {
-			continue
-		}
-		// Omit transient metadata key only; user message content is NEVER mutated or string-stripped (M2 P0 closure).
+		// Omit transient metadata key only; user message content is NEVER mutated or string-stripped (M2/M3 P0 closure).
 		persistedMsgs = append(persistedMsgs, StripEphemeralMessageMetadata(m))
 	}
 	h.sessions.saveHistory(sessionID, persistedMsgs)
@@ -4470,6 +4464,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 	finalVerdict := EvaluateCompletionVerdict(contract, actionScope, turnReceipts, finalAnswer)
+	goalLedgerPartial := false
+	goalLedgerPartialReason := ""
 	if goalLedger != nil {
 		if len(turnReceipts) > 0 || structuredLedger != nil {
 			goalLedger.RecordTurnEvidence(turnReceipts, structuredLedger, workspaceRoot, finalVerdict.Accepted)
@@ -4478,6 +4474,26 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		h.sessions.setGoalLedger(sessionID, goalLedger)
 		if goalLedger.ActiveGoal != nil || len(goalLedger.ArchivedGoals) > 0 || len(goalLedger.History) > 0 {
 			plan.GoalLedger = CloneGoalLedger(goalLedger)
+		}
+		// M3 Closure: Completion State Consistency across GoalLedger, CompletionVerdict,
+		// Plan.TaskCompleted, Plan.TaskStatus, and resumable checkpoints.
+		if !conversationalFastPath && goalLedger.ActiveGoal != nil && !goalLedger.ActiveGoal.IsConversational() && goalLedger.ActiveGoal.Status == GoalStatusPartial {
+			goalLedgerPartial = true
+			if goalLedger.ActiveGoal.Constraints.TargetCount > 0 && goalLedger.ActiveGoal.VerifiedCount < goalLedger.ActiveGoal.Constraints.TargetCount {
+				goalLedgerPartialReason = fmt.Sprintf("GOAL_LEDGER_PARTIAL(%d/%d verified)", goalLedger.ActiveGoal.VerifiedCount, goalLedger.ActiveGoal.Constraints.TargetCount)
+			} else {
+				goalLedgerPartialReason = "GOAL_LEDGER_PARTIAL(open_obligations_remaining)"
+			}
+			if finalVerdict.Accepted {
+				finalVerdict.Accepted = false
+				finalVerdict.ConstraintSatisfaction = ConstraintSatisfactionPartialUnverified
+				finalVerdict.VerificationCoverage = VerificationCoveragePartialUnverifiedEvidence
+				if strings.TrimSpace(finalVerdict.Reason) != "" {
+					finalVerdict.Reason += " | " + goalLedgerPartialReason
+				} else {
+					finalVerdict.Reason = goalLedgerPartialReason
+				}
+			}
 		}
 	}
 	if cs := history.CompactionState(); cs != nil && (cs.CompactionCount > 0 || cs.Revision > 0) {
@@ -4521,6 +4537,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		plan.TaskStatus = "FAILED"
 		plan.TaskCompleted = false
 		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateFailed, "FAILED", 0, 0, false))
+	} else if goalLedgerPartial {
+		plan.TaskStatus = "PARTIAL"
+		plan.TaskCompleted = false
+		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStatePaused, goalLedgerPartialReason, 0, 0, false))
 	} else if !finalVerdict.Accepted {
 		plan.TaskStatus = "INCOMPLETE_UNVERIFIED"
 		plan.TaskCompleted = false
@@ -5011,19 +5031,23 @@ func extractActiveGoalForIntent(goal string) string {
 			}
 		}
 	}
-	lines := strings.Split(s, "\n")
-	var kept []string
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "Action protocol (continuation ") || strings.HasPrefix(trimmed, "[System: Your previous message was a confused") {
-			continue
-		}
-		kept = append(kept, line)
-	}
-	if cleaned := strings.TrimSpace(strings.Join(kept, "\n")); cleaned != "" {
-		return cleaned
-	}
 	return s
+}
+
+// isInternalRuntimeMessage reports whether a conversation message is an internal host/runtime
+// recovery or nudge message strictly by trusted metadata/provenance (never by string-matching
+// prefixes of user message content).
+func isInternalRuntimeMessage(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	if nudge, _ := m["_transient_nudge"].(bool); nudge {
+		return true
+	}
+	if prov, _ := m["_provenance"].(string); prov == "runtime_internal" || prov == "runtime_nudge" {
+		return true
+	}
+	return false
 }
 
 // [isAssistantRuntimeSession] Tác dụng: Kiểm tra điều kiện Trợ lý đa năng bộ thực thi AgentRuntime phiên hội thoại (Session) | Tệp: internal/agent/runtime.go.

@@ -281,6 +281,10 @@ func ProjectMessagesForAPIRequest(messages []map[string]any) []map[string]any {
 			hasInternal = true
 			break
 		}
+		if _, ok := m["_provenance"]; ok {
+			hasInternal = true
+			break
+		}
 	}
 	if !hasInternal {
 		return messages
@@ -292,13 +296,14 @@ func ProjectMessagesForAPIRequest(messages []map[string]any) []map[string]any {
 		}
 		env, hasEnv := m[ephemeralTurnEnvelopeMsgKey].(string)
 		_, hasGoalCat := m[turnGoalCategoryMsgKey]
-		if !hasEnv && !hasGoalCat {
+		_, hasProv := m["_provenance"]
+		if !hasEnv && !hasGoalCat && !hasProv {
 			out[i] = m
 			continue
 		}
 		cloned := make(map[string]any, len(m))
 		for k, v := range m {
-			if k == ephemeralTurnEnvelopeMsgKey || k == turnGoalCategoryMsgKey {
+			if k == ephemeralTurnEnvelopeMsgKey || k == turnGoalCategoryMsgKey || k == "_provenance" {
 				continue
 			}
 			cloned[k] = v

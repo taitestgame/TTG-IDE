@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"ttgide/internal/capabilities"
 	"ttgide/internal/storage/sqlite"
@@ -359,6 +360,10 @@ func TestM3_GoalLedger_ExactIncident_10ItemsToday_ToolDefault5_FollowUpContinuat
 	if g1.Status != GoalStatusPartial {
 		t.Fatalf("Turn 1 expected status=partial, got=%s", g1.Status)
 	}
+	// M3 Closure: Completion State Consistency — 3/10 MUST report PARTIAL and TaskCompleted=false!
+	if plan1.TaskStatus != "PARTIAL" || plan1.TaskCompleted {
+		t.Fatalf("Turn 1 completion state contradiction! expected TaskStatus=PARTIAL TaskCompleted=false, got status=%s completed=%v", plan1.TaskStatus, plan1.TaskCompleted)
+	}
 	if g1.Constraints.TimeWindow != "today" || g1.Constraints.Timezone != "+07:00" || g1.Constraints.ResourceType != "repository" {
 		t.Fatalf("Turn 1 constraints lost: %+v", g1.Constraints)
 	}
@@ -391,8 +396,8 @@ func TestM3_GoalLedger_ExactIncident_10ItemsToday_ToolDefault5_FollowUpContinuat
 	if g2.VerifiedCount != 10 || g2.RemainingCount() != 0 {
 		t.Fatalf("Turn 2 expected deduplicated cumulative verified=10 remaining=0, got verified=%d remaining=%d", g2.VerifiedCount, g2.RemainingCount())
 	}
-	if g2.Status != GoalStatusCompleted {
-		t.Fatalf("Turn 2 expected GoalStatusCompleted once 10/10 reached, got=%s", g2.Status)
+	if g2.Status != GoalStatusCompleted || !plan2.TaskCompleted || plan2.TaskStatus != "COMPLETED" {
+		t.Fatalf("Turn 2 expected GoalStatusCompleted + TaskCompleted=true once 10/10 reached, got goal=%s status=%s completed=%v", g2.Status, plan2.TaskStatus, plan2.TaskCompleted)
 	}
 }
 
@@ -449,17 +454,18 @@ func TestM3_GoalLedger_NonGitHubHoldouts_DomainAgnostic(t *testing.T) {
 			timeWindow:   "last_30_days",
 			timezone:     "America/New_York",
 			batch1: []HostStructuredEvidenceRecord{
-				{Identity: "NCT06000001", URL: "https://clinicaltrials.gov/study/NCT06000001"},
-				{Identity: "NCT06000002", URL: "https://clinicaltrials.gov/study/NCT06000002"},
+				{Identity: "NCT06000001", URL: "https://clinicaltrials.gov/study/NCT06000001", PublishedAt: "2026-11-25T10:00:00Z"},
+				{Identity: "NCT06000002", URL: "https://clinicaltrials.gov/study/NCT06000002", PublishedAt: "2026-11-26T10:00:00Z"},
 			},
 			batch2: []HostStructuredEvidenceRecord{
-				{Identity: "NCT06000003", URL: "https://clinicaltrials.gov/study/NCT06000003"},
-				{Identity: "NCT06000004", URL: "https://clinicaltrials.gov/study/NCT06000004"},
-				{Identity: "NCT06000005", URL: "https://clinicaltrials.gov/study/NCT06000005"},
+				{Identity: "NCT06000003", URL: "https://clinicaltrials.gov/study/NCT06000003", PublishedAt: "2026-11-27T10:00:00Z"},
+				{Identity: "NCT06000004", URL: "https://clinicaltrials.gov/study/NCT06000004", PublishedAt: "2026-11-28T10:00:00Z"},
+				{Identity: "NCT06000005", URL: "https://clinicaltrials.gov/study/NCT06000005", PublishedAt: "2026-11-29T10:00:00Z"},
 			},
 		},
 	}
 
+	refNow := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			prop := &TurnExecutionProposal{
@@ -479,6 +485,7 @@ func TestM3_GoalLedger_NonGitHubHoldouts_DomainAgnostic(t *testing.T) {
 				Proposal:       prop,
 				EffectiveScope: scope,
 			})
+			ledger.ReferenceTime = &refNow
 			ledger.RecordTurnEvidence(nil, &HostStructuredEvidenceLedger{
 				HostObserved:         true,
 				SearchRequestedCount: 2, // smaller tool default MUST NOT overwrite TargetCount
@@ -673,12 +680,14 @@ func TestM3_GoalLedger_RevisionSwitchCancelAndResume(t *testing.T) {
 		},
 		EffectiveScope: fullScope,
 	})
+	refNow := time.Date(2026, 12, 2, 12, 0, 0, 0, time.FixedZone("+07:00", 7*3600))
+	l.ReferenceTime = &refNow
 	l.RecordTurnEvidence(nil, &HostStructuredEvidenceLedger{
 		HostObserved: true,
 		Records: []HostStructuredEvidenceRecord{
-			{Identity: "arxiv:1", URL: "https://arxiv.org/abs/1"},
-			{Identity: "arxiv:2", URL: "https://arxiv.org/abs/2"},
-			{Identity: "arxiv:3", URL: "https://arxiv.org/abs/3"},
+			{Identity: "arxiv:1", URL: "https://arxiv.org/abs/1", PublishedAt: "2026-12-02T01:00:00Z"},
+			{Identity: "arxiv:2", URL: "https://arxiv.org/abs/2", PublishedAt: "2026-12-02T02:00:00Z"},
+			{Identity: "arxiv:3", URL: "https://arxiv.org/abs/3", PublishedAt: "2026-12-02T03:00:00Z"},
 		},
 	}, ws, true)
 

@@ -695,6 +695,7 @@ func composeHostGroundedAnswer(r *HostAuthoritativeReport) string {
 type HostStructuredEvidenceRecord struct {
 	Identity      string `json:"identity,omitempty"`
 	URL           string `json:"url,omitempty"`
+	ResourceType  string `json:"resource_type,omitempty"`
 	CreatedAt     string `json:"created_at,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
 	PublishedAt   string `json:"published_at,omitempty"`

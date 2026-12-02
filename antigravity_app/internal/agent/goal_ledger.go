@@ -98,27 +98,37 @@ const (
 	ResourceKindToolEvidence     GoalResourceKind = "tool_evidence"
 )
 
-// GoalResourceRef represents one classified, host-recorded reference or verified evidence item.
+// GoalResourceRef represents one classified, host-recorded reference or evidence item.
+// Observed evidence (Observed=true) is strictly distinguished from constraint-matched
+// verified evidence (ConstraintMatched=true, Verified=true).
 type GoalResourceRef struct {
-	Kind          GoalResourceKind `json:"kind"`
-	Value         string           `json:"value"`
-	Display       string           `json:"display,omitempty"`
-	Timestamp     string           `json:"timestamp,omitempty"`
-	SourceTool    string           `json:"source_tool,omitempty"`
-	ReceiptCallID string           `json:"receipt_call_id,omitempty"`
-	Verified      bool             `json:"verified"`
+	Kind              GoalResourceKind `json:"kind"`
+	Value             string           `json:"value"`
+	Display           string           `json:"display,omitempty"`
+	ResourceType      string           `json:"resource_type,omitempty"`
+	Timestamp         string           `json:"timestamp,omitempty"`
+	CreatedAt         string           `json:"created_at,omitempty"`
+	PublishedAt       string           `json:"published_at,omitempty"`
+	UpdatedAt         string           `json:"updated_at,omitempty"`
+	SourceTool        string           `json:"source_tool,omitempty"`
+	ReceiptCallID     string           `json:"receipt_call_id,omitempty"`
+	Observed          bool             `json:"observed,omitempty"`
+	ConstraintMatched bool             `json:"constraint_matched,omitempty"`
+	MismatchReason    string           `json:"mismatch_reason,omitempty"`
+	Verified          bool             `json:"verified"`
 }
 
 // GoalConstraints preserves structured user/task requirements across turns, follow-ups,
 // compactions, and checkpoints. Tool defaults NEVER mutate TargetCount.
 type GoalConstraints struct {
-	TargetCount   int      `json:"target_count,omitempty"`
-	TimeWindow    string   `json:"time_window,omitempty"`
-	Timezone      string   `json:"timezone,omitempty"`
-	ResourceType  string   `json:"resource_type,omitempty"`
-	TargetFiles   []string `json:"target_files,omitempty"`
-	Deliverables  []string `json:"deliverables,omitempty"`
-	VerifyCommand string   `json:"verify_command,omitempty"`
+	TargetCount    int      `json:"target_count,omitempty"`
+	TimeWindow     string   `json:"time_window,omitempty"`
+	Timezone       string   `json:"timezone,omitempty"`
+	TimestampField string   `json:"timestamp_field,omitempty"` // "created_at" | "published_at" | "updated_at"
+	ResourceType   string   `json:"resource_type,omitempty"`
+	TargetFiles    []string `json:"target_files,omitempty"`
+	Deliverables   []string `json:"deliverables,omitempty"`
+	VerifyCommand  string   `json:"verify_command,omitempty"`
 }
 
 // GoalObligation represents one structured execution obligation tied to the active goal.
@@ -154,8 +164,13 @@ type GoalRecord struct {
 	Expectation                 CompletionExpectation `json:"expectation,omitempty"`
 	Constraints                 GoalConstraints       `json:"constraints,omitempty"`
 	Obligations                 []GoalObligation      `json:"obligations,omitempty"`
+	ObservedResources           []GoalResourceRef     `json:"observed_resources,omitempty"`
+	ObservedCount               int                   `json:"observed_count,omitempty"`
 	VerifiedResources           []GoalResourceRef     `json:"verified_resources,omitempty"`
 	VerifiedCount               int                   `json:"verified_count,omitempty"`
+	VerifiedFileWrite           bool                  `json:"verified_file_write,omitempty"`
+	VerifiedDeliverable         bool                  `json:"verified_deliverable,omitempty"`
+	VerifiedGateCommand         bool                  `json:"verified_gate_command,omitempty"`
 	RequiresToolEvidence        bool                  `json:"requires_tool_evidence,omitempty"`
 	RequiresStateMutation       bool                  `json:"requires_state_mutation,omitempty"`
 	RequiresDeliverableArtifact bool                  `json:"requires_deliverable_artifact,omitempty"`
@@ -200,6 +215,7 @@ type GoalLedger struct {
 	ArchivedGoals []GoalRecord         `json:"archived_goals,omitempty"`
 	History       []GoalRevisionRecord `json:"history,omitempty"`
 	UpdatedAt     string               `json:"updated_at,omitempty"`
+	ReferenceTime *time.Time           `json:"-"` // Optional deterministic reference clock (defaults to time.Now())
 }
 
 // NewGoalLedger constructs an empty GoalLedger bound to sessionID.
@@ -227,6 +243,7 @@ func CloneGoalRecord(src *GoalRecord) *GoalRecord {
 	cp := *src
 	cp.Constraints = CloneGoalConstraints(src.Constraints)
 	cp.Obligations = append([]GoalObligation(nil), src.Obligations...)
+	cp.ObservedResources = append([]GoalResourceRef(nil), src.ObservedResources...)
 	cp.VerifiedResources = append([]GoalResourceRef(nil), src.VerifiedResources...)
 	return &cp
 }
@@ -512,6 +529,9 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 			if tz := strings.TrimSpace(prop.Timezone); tz != "" {
 				g.Constraints.Timezone = tz
 			}
+			if tsf := strings.ToLower(strings.TrimSpace(prop.TimestampField)); tsf != "" {
+				g.Constraints.TimestampField = tsf
+			}
 			if rt := strings.TrimSpace(prop.ResourceType); rt != "" {
 				g.Constraints.ResourceType = rt
 			}
@@ -529,6 +549,9 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 			}
 		}
 		applyContractConstraintsToGoal(g, in.Contract, canMutate, canDeliver)
+		// P0 M3 Closure: re-evaluate ALL previously observed evidence against the revised constraints!
+		// Never retain stale verified status that violates revised time_window, timezone, timestamp_field, or resource_type.
+		ReevaluateGoalEvidence(g, ledger.referenceNow())
 		recomputeGoalStatusAndObligations(g)
 		ledger.recordHistory(GoalActionRevise, g.ID, "structured_goal_revision", g.Objective, g.Constraints, now)
 		ledger.UpdatedAt = now
@@ -556,6 +579,10 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 			}
 			if g.Constraints.Timezone == "" && strings.TrimSpace(prop.Timezone) != "" {
 				g.Constraints.Timezone = strings.TrimSpace(prop.Timezone)
+				changed = true
+			}
+			if g.Constraints.TimestampField == "" && strings.TrimSpace(prop.TimestampField) != "" {
+				g.Constraints.TimestampField = strings.ToLower(strings.TrimSpace(prop.TimestampField))
 				changed = true
 			}
 			if g.Constraints.ResourceType == "" && strings.TrimSpace(prop.ResourceType) != "" {
@@ -636,6 +663,7 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 		g.Constraints.TargetCount = prop.TargetCount
 		g.Constraints.TimeWindow = strings.TrimSpace(prop.TimeWindow)
 		g.Constraints.Timezone = strings.TrimSpace(prop.Timezone)
+		g.Constraints.TimestampField = strings.ToLower(strings.TrimSpace(prop.TimestampField))
 		g.Constraints.ResourceType = strings.TrimSpace(prop.ResourceType)
 		if canMutate {
 			for _, tf := range prop.TargetFiles {
@@ -792,19 +820,71 @@ func applyContractConstraintsToGoal(g *GoalRecord, contract CompletionContract, 
 	return changed
 }
 
+func (l *GoalLedger) referenceNow() time.Time {
+	if l != nil && l.ReferenceTime != nil && !l.ReferenceTime.IsZero() {
+		return *l.ReferenceTime
+	}
+	return time.Now()
+}
+
+// allMandatoryObligationsSatisfied returns true ONLY when every mandatory non-count
+// obligation on g is satisfied (never letting count alone mark a multi-obligation goal completed).
+func allMandatoryObligationsSatisfied(g *GoalRecord) bool {
+	if g == nil {
+		return false
+	}
+	if g.RequiresStateMutation && !g.VerifiedFileWrite {
+		return false
+	}
+	if g.RequiresDeliverableArtifact && !g.VerifiedDeliverable {
+		return false
+	}
+	if strings.TrimSpace(g.Constraints.VerifyCommand) != "" && !g.VerifiedGateCommand {
+		return false
+	}
+	for _, ob := range g.Obligations {
+		if ob.ID == "ob_primary" {
+			continue
+		}
+		if ob.Status == "open" || ob.Status == "in_progress" || ob.Status == "blocked" {
+			return false
+		}
+	}
+	return true
+}
+
 func recomputeGoalStatusAndObligations(g *GoalRecord) {
 	if g == nil || g.IsConversational() {
 		return
 	}
+	if g.Status != GoalStatusCancelled && g.Status != GoalStatusSuperseded && g.Status != GoalStatusBlocked {
+		if g.Constraints.TargetCount > 0 {
+			if g.VerifiedCount >= g.Constraints.TargetCount && allMandatoryObligationsSatisfied(g) {
+				g.Status = GoalStatusCompleted
+			} else if g.VerifiedCount > 0 || g.ObservedCount > 0 {
+				g.Status = GoalStatusPartial
+			} else {
+				g.Status = GoalStatusActive
+			}
+		} else if g.Status == GoalStatusCompleted && !allMandatoryObligationsSatisfied(g) {
+			g.Status = GoalStatusPartial
+		}
+	}
+
 	status := "open"
-	if g.Status == GoalStatusCompleted {
+	switch g.Status {
+	case GoalStatusCompleted:
 		status = "satisfied"
-	} else if g.Status == GoalStatusCancelled {
+	case GoalStatusCancelled:
 		status = "cancelled"
-	} else if g.Status == GoalStatusBlocked {
+	case GoalStatusBlocked:
 		status = "blocked"
-	} else if g.VerifiedCount > 0 {
+	case GoalStatusPartial:
 		status = "in_progress"
+	default:
+		if g.VerifiedCount > 0 {
+			status = "in_progress"
+		}
 	}
 	primary := GoalObligation{
 		ID:                    "ob_primary",
@@ -822,54 +902,380 @@ func recomputeGoalStatusAndObligations(g *GoalRecord) {
 	} else {
 		g.Obligations[0] = primary
 	}
-	if g.Status != GoalStatusCancelled && g.Status != GoalStatusSuperseded && g.Status != GoalStatusBlocked {
-		if g.Constraints.TargetCount > 0 {
-			if g.VerifiedCount >= g.Constraints.TargetCount {
-				g.Status = GoalStatusCompleted
-				g.Obligations[0].Status = "satisfied"
-			} else if g.VerifiedCount > 0 {
-				g.Status = GoalStatusPartial
-				g.Obligations[0].Status = "in_progress"
-			} else {
-				g.Status = GoalStatusActive
-				g.Obligations[0].Status = "open"
+}
+
+// ValidateResourceAgainstConstraints deterministically validates one host-observed
+// resource against goal constraints: provenance, resource type, timestamp field semantics,
+// time window, and timezone. Never accepts unverified/missing timestamps or mismatched types.
+func ValidateResourceAgainstConstraints(ref GoalResourceRef, c GoalConstraints, refTime time.Time) (bool, string) {
+	// 1. Provenance check: must originate from a verified host tool observation.
+	if !ref.Observed {
+		return false, "unobserved_evidence"
+	}
+	if strings.TrimSpace(ref.ReceiptCallID) == "" && strings.TrimSpace(ref.SourceTool) == "" {
+		return false, "missing_provenance"
+	}
+
+	// 2. Resource type check (only countable external resources satisfy external resource_type).
+	wantRT := normalizeResourceType(c.ResourceType)
+	if wantRT != "" {
+		if ref.Kind == ResourceKindFilesystemPath || ref.Kind == ResourceKindToolEvidence {
+			return false, "resource_type_mismatch"
+		}
+		if gotRT := normalizeResourceType(ref.ResourceType); gotRT != "" {
+			if !resourceTypesCompatible(wantRT, gotRT) {
+				return false, "resource_type_mismatch"
+			}
+		} else if inferredRT := inferStructuralResourceType(ref); inferredRT != "" && !resourceTypesCompatible(wantRT, inferredRT) {
+			return false, "resource_type_mismatch"
+		}
+	}
+
+	// 3. Timestamp field semantics + time window + timezone validation.
+	tw := strings.TrimSpace(c.TimeWindow)
+	if tw != "" && !strings.EqualFold(tw, "any") {
+		rawTS, tsErrReason := selectTimestampForSemantics(ref, c.TimestampField)
+		if tsErrReason != "" {
+			return false, tsErrReason
+		}
+		parsedTS, ok := parseFlexibleEvidenceTimestamp(rawTS)
+		if !ok {
+			return false, "invalid_timestamp"
+		}
+		loc := parseGoalTimezone(c.Timezone)
+		start, end, okWin := resolveGoalTimeWindow(tw, refTime.In(loc), loc)
+		if !okWin {
+			return false, "invalid_time_window"
+		}
+		tsInLoc := parsedTS.In(loc)
+		if tsInLoc.Before(start) || tsInLoc.After(end) {
+			return false, "out_of_time_window"
+		}
+	}
+	return true, ""
+}
+
+func normalizeResourceType(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, "-", "_")
+	s = strings.ReplaceAll(s, " ", "_")
+	switch s {
+	case "repo", "repos", "repositories":
+		return "repository"
+	case "issues":
+		return "issue"
+	case "pr", "prs", "pull", "pull_requests":
+		return "pull_request"
+	case "papers", "arxiv_papers":
+		return "arxiv_paper"
+	case "packages", "npm_packages":
+		return "npm_package"
+	case "pypi_packages":
+		return "pypi_package"
+	case "trials", "clinical_trials":
+		return "clinical_trial"
+	case "articles", "posts", "blog_posts":
+		return "article"
+	}
+	return s
+}
+
+func resourceTypesCompatible(want, got string) bool {
+	if want == "" || got == "" {
+		return true
+	}
+	if want == got {
+		return true
+	}
+	// Allow generic "paper" to match "arxiv_paper", "package" to match "npm_package"/"pypi_package".
+	if strings.HasSuffix(got, "_"+want) {
+		return true
+	}
+	return false
+}
+
+// inferStructuralResourceType inspects strictly structural URL/identity shapes (never hardcoded site allowlists).
+func inferStructuralResourceType(ref GoalResourceRef) string {
+	lowerVal := strings.ToLower(strings.TrimSpace(ref.Value))
+	if strings.HasPrefix(lowerVal, "http://") || strings.HasPrefix(lowerVal, "https://") {
+		if u, err := url.Parse(lowerVal); err == nil {
+			p := strings.ToLower(strings.Trim(u.Path, "/"))
+			segs := strings.Split(p, "/")
+			for _, seg := range segs {
+				switch seg {
+				case "issues":
+					return "issue"
+				case "pull", "pulls", "merge_requests":
+					return "pull_request"
+				case "discussions":
+					return "discussion"
+				case "commits", "commit":
+					return "commit"
+				case "releases", "release":
+					return "release"
+				case "blog", "posts", "articles", "news":
+					return "article"
+				}
 			}
 		}
 	}
+	if strings.HasPrefix(lowerVal, "nct") && len(lowerVal) >= 8 {
+		return "clinical_trial"
+	}
+	if strings.HasPrefix(lowerVal, "arxiv:") {
+		return "arxiv_paper"
+	}
+	return ""
+}
+
+func selectTimestampForSemantics(ref GoalResourceRef, field string) (string, string) {
+	switch strings.ToLower(strings.TrimSpace(field)) {
+	case "created_at":
+		if strings.TrimSpace(ref.CreatedAt) != "" {
+			return strings.TrimSpace(ref.CreatedAt), ""
+		}
+		if strings.TrimSpace(ref.UpdatedAt) != "" || strings.TrimSpace(ref.PublishedAt) != "" {
+			return "", "timestamp_field_mismatch"
+		}
+		return "", "missing_timestamp"
+	case "published_at":
+		if strings.TrimSpace(ref.PublishedAt) != "" {
+			return strings.TrimSpace(ref.PublishedAt), ""
+		}
+		if strings.TrimSpace(ref.CreatedAt) != "" || strings.TrimSpace(ref.UpdatedAt) != "" {
+			return "", "timestamp_field_mismatch"
+		}
+		return "", "missing_timestamp"
+	case "updated_at":
+		if strings.TrimSpace(ref.UpdatedAt) != "" {
+			return strings.TrimSpace(ref.UpdatedAt), ""
+		}
+		if strings.TrimSpace(ref.CreatedAt) != "" || strings.TrimSpace(ref.PublishedAt) != "" {
+			return "", "timestamp_field_mismatch"
+		}
+		return "", "missing_timestamp"
+	default:
+		if strings.TrimSpace(ref.CreatedAt) != "" {
+			return strings.TrimSpace(ref.CreatedAt), ""
+		}
+		if strings.TrimSpace(ref.PublishedAt) != "" {
+			return strings.TrimSpace(ref.PublishedAt), ""
+		}
+		if strings.TrimSpace(ref.UpdatedAt) != "" {
+			return strings.TrimSpace(ref.UpdatedAt), ""
+		}
+		if strings.TrimSpace(ref.Timestamp) != "" {
+			return strings.TrimSpace(ref.Timestamp), ""
+		}
+		return "", "missing_timestamp"
+	}
+}
+
+func parseFlexibleEvidenceTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func parseGoalTimezone(tz string) *time.Location {
+	s := strings.TrimSpace(tz)
+	if s == "" || strings.EqualFold(s, "UTC") || strings.EqualFold(s, "Z") {
+		return time.UTC
+	}
+	// Fixed numeric offset: +07:00, -05:00, +0700, UTC+7, GMT+07:00
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.ToUpper(s), "UTC"), "GMT")
+	if len(trimmed) >= 2 && (trimmed[0] == '+' || trimmed[0] == '-') {
+		sign := 1
+		if trimmed[0] == '-' {
+			sign = -1
+		}
+		rest := strings.TrimSpace(trimmed[1:])
+		var hh, mm int
+		if strings.Contains(rest, ":") {
+			if _, err := fmt.Sscanf(rest, "%d:%d", &hh, &mm); err == nil && hh >= 0 && hh <= 14 && mm >= 0 && mm < 60 {
+				return time.FixedZone(s, sign*(hh*3600+mm*60))
+			}
+		} else if len(rest) == 4 {
+			if _, err := fmt.Sscanf(rest, "%02d%02d", &hh, &mm); err == nil && hh >= 0 && hh <= 14 && mm >= 0 && mm < 60 {
+				return time.FixedZone(s, sign*(hh*3600+mm*60))
+			}
+		} else {
+			if _, err := fmt.Sscanf(rest, "%d", &hh); err == nil && hh >= 0 && hh <= 14 {
+				return time.FixedZone(s, sign*hh*3600)
+			}
+		}
+	}
+	if loc, err := time.LoadLocation(s); err == nil {
+		return loc
+	}
+	return time.UTC
+}
+
+func resolveGoalTimeWindow(tw string, now time.Time, loc *time.Location) (time.Time, time.Time, bool) {
+	w := strings.ToLower(strings.TrimSpace(tw))
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	dayEnd := dayStart.Add(24*time.Hour - time.Nanosecond)
+	switch w {
+	case "today", "day", "d":
+		return dayStart, dayEnd, true
+	case "yesterday":
+		ys := dayStart.Add(-24 * time.Hour)
+		return ys, dayStart.Add(-time.Nanosecond), true
+	case "last_24h", "24h", "past_24h":
+		return now.Add(-24 * time.Hour), now.Add(5 * time.Minute), true
+	case "last_7_days", "7d", "week", "past_week", "last_week":
+		return dayStart.Add(-6 * 24 * time.Hour), dayEnd, true
+	case "last_30_days", "30d", "month", "past_month", "last_month":
+		return dayStart.Add(-29 * 24 * time.Hour), dayEnd, true
+	}
+	// Explicit date range: YYYY-MM-DD..YYYY-MM-DD
+	if parts := strings.Split(w, ".."); len(parts) == 2 {
+		s, err1 := time.ParseInLocation("2006-01-02", strings.TrimSpace(parts[0]), loc)
+		e, err2 := time.ParseInLocation("2006-01-02", strings.TrimSpace(parts[1]), loc)
+		if err1 == nil && err2 == nil && !e.Before(s) {
+			return s, e.Add(24*time.Hour - time.Nanosecond), true
+		}
+	}
+	// Exact single date: YYYY-MM-DD
+	if d, err := time.ParseInLocation("2006-01-02", w, loc); err == nil {
+		return d, d.Add(24*time.Hour - time.Nanosecond), true
+	}
+	return time.Time{}, time.Time{}, false
+}
+
+// ReevaluateGoalEvidence re-validates ALL previously observed resources on g against
+// g.Constraints (e.g., after GoalActionRevise) so stale matches are immediately demoted
+// and VerifiedCount / VerifiedResources reflect strict current constraints.
+func ReevaluateGoalEvidence(g *GoalRecord, refTime time.Time) {
+	if g == nil || g.IsConversational() {
+		return
+	}
+	verified := make([]GoalResourceRef, 0, len(g.ObservedResources))
+	observedCountable := 0
+	verifiedCountable := 0
+	seenCountable := make(map[string]bool)
+
+	for i := range g.ObservedResources {
+		ref := &g.ObservedResources[i]
+		isCountable := ref.Kind == ResourceKindURL || ref.Kind == ResourceKindResourceIdentity
+		if !isCountable {
+			// File writes & tool receipts retain their host-verified status as non-countable artifacts.
+			if ref.Observed && ref.Verified {
+				ref.ConstraintMatched = true
+				verified = append(verified, *ref)
+			}
+			continue
+		}
+		dedupKey := countableResourceIdentityKey(*ref)
+		if seenCountable[dedupKey] {
+			continue
+		}
+		seenCountable[dedupKey] = true
+		observedCountable++
+		matched, reason := ValidateResourceAgainstConstraints(*ref, g.Constraints, refTime)
+		ref.ConstraintMatched = matched
+		ref.MismatchReason = reason
+		ref.Verified = ref.Observed && matched
+		if ref.Verified {
+			verifiedCountable++
+			verified = append(verified, *ref)
+		}
+	}
+	g.ObservedCount = observedCountable
+	g.VerifiedResources = verified
+	g.VerifiedCount = verifiedCountable
+}
+
+func countableResourceIdentityKey(r GoalResourceRef) string {
+	val := strings.ToLower(strings.TrimSpace(r.Value))
+	if val != "" {
+		return val
+	}
+	return strings.ToLower(strings.TrimSpace(r.Display))
 }
 
 // RecordTurnEvidence ingests host-verified tool receipts and structured evidence records
-// into the active GoalRecord without ever overwriting Constraints.TargetCount with tool defaults.
+// into the active GoalRecord, strictly separating observed evidence from constraint-matched
+// verified evidence and never overwriting Constraints.TargetCount with tool defaults.
 func (l *GoalLedger) RecordTurnEvidence(receipts []ExecutionReceipt, evidenceLedger *HostStructuredEvidenceLedger, workspaceRoot string, verdictAccepted bool) {
 	if l == nil || l.ActiveGoal == nil || l.ActiveGoal.IsConversational() {
 		return
 	}
 	g := l.ActiveGoal
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	seenKey := make(map[string]bool, len(g.VerifiedResources))
+	refTime := l.referenceNow()
+	now := refTime.UTC().Format(time.RFC3339Nano)
+
+	// Migrate any legacy VerifiedResources into ObservedResources if not yet present.
+	seenObserved := make(map[string]int, len(g.ObservedResources)+len(g.VerifiedResources))
+	for i, ref := range g.ObservedResources {
+		seenObserved[resourceRefKey(ref)] = i
+	}
 	for _, ref := range g.VerifiedResources {
-		seenKey[resourceRefKey(ref)] = true
+		k := resourceRefKey(ref)
+		if _, ok := seenObserved[k]; !ok {
+			cp := ref
+			cp.Observed = true
+			seenObserved[k] = len(g.ObservedResources)
+			g.ObservedResources = append(g.ObservedResources, cp)
+		}
 	}
 
-	addedCountableItem := false
-	addResource := func(ref GoalResourceRef) bool {
+	upsertObserved := func(ref GoalResourceRef) bool {
 		if ref.Value == "" {
 			return false
 		}
 		k := resourceRefKey(ref)
-		if seenKey[k] {
+		if idx, exists := seenObserved[k]; exists {
+			// Enrich missing metadata fields on existing observed record without double-counting.
+			ex := &g.ObservedResources[idx]
+			if ex.CreatedAt == "" && ref.CreatedAt != "" {
+				ex.CreatedAt = ref.CreatedAt
+			}
+			if ex.PublishedAt == "" && ref.PublishedAt != "" {
+				ex.PublishedAt = ref.PublishedAt
+			}
+			if ex.UpdatedAt == "" && ref.UpdatedAt != "" {
+				ex.UpdatedAt = ref.UpdatedAt
+			}
+			if ex.Timestamp == "" && ref.Timestamp != "" {
+				ex.Timestamp = ref.Timestamp
+			}
+			if ex.ResourceType == "" && ref.ResourceType != "" {
+				ex.ResourceType = ref.ResourceType
+			}
+			if ex.ReceiptCallID == "" && ref.ReceiptCallID != "" {
+				ex.ReceiptCallID = ref.ReceiptCallID
+			}
+			if ex.SourceTool == "" && ref.SourceTool != "" {
+				ex.SourceTool = ref.SourceTool
+			}
 			return false
 		}
-		seenKey[k] = true
-		if len(g.VerifiedResources) < 128 {
-			g.VerifiedResources = append(g.VerifiedResources, ref)
+		if len(g.ObservedResources) < 256 {
+			seenObserved[k] = len(g.ObservedResources)
+			g.ObservedResources = append(g.ObservedResources, ref)
+			return true
 		}
-		return true
+		return false
 	}
 
-	// 1. Structured retrieval records (URLs & opaque resource identities from fetch/search receipts).
-	//    NEVER touch g.Constraints.TargetCount — only accumulate unique verified items!
-	if evidenceLedger != nil {
+	// 1. Structured retrieval records (URLs & opaque resource identities from verified host receipts).
+	//    NEVER touch g.Constraints.TargetCount — observe first, validate against constraints second!
+	if evidenceLedger != nil && evidenceLedger.HostObserved {
 		for _, item := range evidenceLedger.Records {
 			val := strings.TrimSpace(item.URL)
 			if val == "" {
@@ -880,25 +1286,30 @@ func (l *GoalLedger) RecordTurnEvidence(receipts []ExecutionReceipt, evidenceLed
 			}
 			ref := ClassifyGoalResourceRef(val, workspaceRoot)
 			ref.Display = strings.TrimSpace(item.Identity)
-			ts := strings.TrimSpace(item.CreatedAt)
+			ref.ResourceType = strings.TrimSpace(item.ResourceType)
+			ref.CreatedAt = strings.TrimSpace(item.CreatedAt)
+			ref.PublishedAt = strings.TrimSpace(item.PublishedAt)
+			ref.UpdatedAt = strings.TrimSpace(item.UpdatedAt)
+			ts := ref.CreatedAt
 			if ts == "" {
-				ts = strings.TrimSpace(item.PublishedAt)
+				ts = ref.PublishedAt
 			}
 			if ts == "" {
-				ts = strings.TrimSpace(item.UpdatedAt)
+				ts = ref.UpdatedAt
 			}
 			ref.Timestamp = ts
 			ref.SourceTool = strings.TrimSpace(item.CanonicalTool)
 			ref.ReceiptCallID = strings.TrimSpace(item.ReceiptCallID)
-			ref.Verified = true
-			if addResource(ref) {
-				addedCountableItem = true
+			if ref.SourceTool == "" && evidenceLedger.HostObserved {
+				ref.SourceTool = "host_structured_evidence"
 			}
+			ref.Observed = true
+			upsertObserved(ref)
 		}
 	}
 
-	// 2. Host-verified file writes and tool execution receipts.
-	hasVerifiedWrite := false
+	// 2. Host-verified file writes, deliverables, gate commands, and tool receipts.
+	//    Unrelated receipts (e.g. list_dir/read_file) NEVER inflate countable VerifiedCount!
 	hasVerifiedAnyTool := false
 	for _, rec := range receipts {
 		if !rec.Success || !rec.Verified {
@@ -906,53 +1317,61 @@ func (l *GoalLedger) RecordTurnEvidence(receipts []ExecutionReceipt, evidenceLed
 		}
 		hasVerifiedAnyTool = true
 		if receiptHasEffect(rec.Effects, EffectFileWrite) && strings.TrimSpace(rec.CanonicalTarget) != "" {
-			hasVerifiedWrite = true
+			g.VerifiedFileWrite = true
+			if g.RequiresDeliverableArtifact {
+				g.VerifiedDeliverable = true
+			}
 			ref := ClassifyGoalResourceRef(rec.CanonicalTarget, workspaceRoot)
 			ref.Kind = ResourceKindFilesystemPath
 			ref.SourceTool = rec.CanonicalID
 			ref.ReceiptCallID = rec.CallID
+			ref.Observed = true
+			ref.ConstraintMatched = true
 			ref.Verified = true
-			addResource(ref)
-		} else if strings.TrimSpace(rec.CallID) != "" {
-			ref := GoalResourceRef{
-				Kind:          ResourceKindToolEvidence,
-				Value:         "receipt:" + strings.TrimSpace(rec.CallID),
-				Display:       rec.CanonicalID,
-				SourceTool:    rec.CanonicalID,
-				ReceiptCallID: rec.CallID,
-				Verified:      true,
+			upsertObserved(ref)
+		} else {
+			if rec.CanonicalID == "ide_control" && rec.Metadata != nil && rec.Metadata["delegated_artifacts"] != "" {
+				g.VerifiedFileWrite = true
 			}
-			addResource(ref)
+			if rec.CanonicalID == "run_command" && strings.TrimSpace(g.Constraints.VerifyCommand) != "" {
+				for _, ev := range rec.Evidence {
+					if ev.Kind == "process_exit" && ev.ExitCode != nil && *ev.ExitCode == 0 {
+						g.VerifiedGateCommand = true
+						break
+					}
+				}
+			}
+			if strings.TrimSpace(rec.CallID) != "" {
+				ref := GoalResourceRef{
+					Kind:              ResourceKindToolEvidence,
+					Value:             "receipt:" + strings.TrimSpace(rec.CallID),
+					Display:           rec.CanonicalID,
+					SourceTool:        rec.CanonicalID,
+					ReceiptCallID:     rec.CallID,
+					Observed:          true,
+					ConstraintMatched: true,
+					Verified:          true,
+				}
+				upsertObserved(ref)
+			}
 		}
 	}
 
-	// Recompute cumulative unique countable verified items (URLs & resource identities for count-bounded research/collection goals).
-	countable := 0
-	for _, ref := range g.VerifiedResources {
-		if ref.Verified && (ref.Kind == ResourceKindURL || ref.Kind == ResourceKindResourceIdentity) {
-			countable++
-		}
-	}
-	if countable > g.VerifiedCount {
-		g.VerifiedCount = countable
-	}
-	// If search_web verified count exceeded structured extracted URLs in this turn (e.g. search_web without fetch),
-	// reflect it ONLY when no URL/identity records were parsed yet.
-	if countable == 0 && evidenceLedger != nil && evidenceLedger.SearchVerifiedMatchedCount > g.VerifiedCount {
-		g.VerifiedCount = evidenceLedger.SearchVerifiedMatchedCount
-	}
+	// 3. Re-evaluate ALL observed resources against current goal constraints.
+	ReevaluateGoalEvidence(g, refTime)
 
+	// 4. Transition GoalStatus truthfully:
+	//    - TargetCount > 0 requires BOTH VerifiedCount >= TargetCount AND allMandatoryObligationsSatisfied(g) AND verdictAccepted!
+	//    - TargetCount == 0 requires verdictAccepted && hasVerifiedAnyTool && allMandatoryObligationsSatisfied(g).
 	if g.Constraints.TargetCount > 0 {
-		if g.VerifiedCount >= g.Constraints.TargetCount {
+		if g.VerifiedCount >= g.Constraints.TargetCount && allMandatoryObligationsSatisfied(g) && verdictAccepted {
 			g.Status = GoalStatusCompleted
-		} else if g.VerifiedCount > 0 || hasVerifiedAnyTool {
+		} else if g.VerifiedCount > 0 || g.ObservedCount > 0 || hasVerifiedAnyTool {
 			g.Status = GoalStatusPartial
 		}
-	} else if verdictAccepted && hasVerifiedAnyTool {
-		if !g.RequiresStateMutation || hasVerifiedWrite {
-			g.Status = GoalStatusCompleted
-		}
-	} else if addedCountableItem {
+	} else if verdictAccepted && hasVerifiedAnyTool && allMandatoryObligationsSatisfied(g) {
+		g.Status = GoalStatusCompleted
+	} else if hasVerifiedAnyTool || g.ObservedCount > 0 {
 		g.Status = GoalStatusPartial
 	}
 
