@@ -132,10 +132,10 @@ func TestNativeFirstRuntimeGeminiSchemaRecovery(t *testing.T) {
 	}
 	if plan.GoalLedger == nil || plan.GoalLedger.ActiveGoal == nil || plan.GoalLedger.ActiveGoal.Constraints.TimeWindow != "today" ||
 		plan.GoalLedger.ActiveGoal.Constraints.TargetCount != 10 || plan.GoalLedger.ActiveGoal.VerifiedCount != 10 ||
-		plan.StructuredEvidence == nil || plan.StructuredEvidence.UniqueVerifiedRecords != 10 || !plan.TaskCompleted ||
+		plan.StructuredEvidence == nil || plan.StructuredEvidence.UniqueVerifiedRecords != 10 || plan.TaskCompleted || plan.StopReason != StopResearchRanking ||
 		!strings.Contains(plan.Answer, "10 / 10") || strings.Count(plan.Answer, "source=fetch_web_request") != 10 ||
 		!strings.Contains(plan.Answer, "team10/repo-10") || plan.ProviderFailure != nil {
-		t.Fatalf("final result not verified: answer=%q status=%s goal=%+v evidence=%+v", plan.Answer, plan.TaskStatus, plan.GoalLedger, plan.StructuredEvidence)
+		t.Fatalf("count validation or ranking gate failed: answer=%q status=%s goal=%+v evidence=%+v", plan.Answer, plan.TaskStatus, plan.GoalLedger, plan.StructuredEvidence)
 	}
 	t.Logf("verified answer: %s", plan.Answer)
 }

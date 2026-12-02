@@ -5396,6 +5396,11 @@ func (h *AgentRuntime) callModelWithRecoveryRoute(
 		}
 		callCtx := context.WithValue(ctx, modelStreamActivityKey{}, activity)
 		requestMessages := messagesWithRuntimeNotice(history.messages, runtimeNotice...)
+		if ctx.Value(researchContextGuardKey{}) == true {
+			if _, _, withinLimit := researchContextSize(requestMessages, tools, "", cfg); !withinLimit {
+				return nil, &researchContextLimitError{previousDispatch: seq > 1}
+			}
+		}
 		output, err := h.callModelOrFallbackWithConfig(callCtx, sessionID, cfg, requestMessages, tools, requireToolChoice)
 		if err != nil && activity.emitted.Load() {
 			cls := classifyModelError(err)
@@ -5475,6 +5480,10 @@ func (h *AgentRuntime) callModelWithRecoveryRoute(
 		}
 		if ctx.Err() != nil {
 			return nil, cfg, ctx.Err()
+		}
+		var contextLimit *researchContextLimitError
+		if errors.As(err, &contextLimit) {
+			return nil, cfg, err
 		}
 
 		errLower := strings.ToLower(err.Error())

@@ -53,6 +53,7 @@ type UnifiedCompletionInput struct {
 	IncompleteRecoveryReason string
 	HasCallError             bool
 	ProviderFailure          *ProviderFailureDetails
+	StopReason               ExecutionStopReason
 }
 
 // UnifiedCompletionResult is the single authoritative completion decision consumed by
@@ -66,6 +67,7 @@ type UnifiedCompletionResult struct {
 	ExecutionEvidenceVerified bool
 	CheckpointStatus          string
 	CheckpointReason          string
+	StopReason                ExecutionStopReason
 	OpenObligations           []string
 	EnforcedHostReport        bool
 }
@@ -107,7 +109,7 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 		// omitted target_count in <turn_contract>, ensuring multi-batch evidence reconciliation
 		// never silently skips count verification (Native-First M6 Live Incident Fix).
 		if !in.ConversationalFastPath && in.GoalLedger.ActiveGoal != nil && !in.GoalLedger.ActiveGoal.IsConversational() &&
-			in.GoalLedger.ActiveGoal.Constraints.TargetCount == 0 &&
+			in.GoalLedger.ActiveGoal.Constraints.TargetCount == 0 && in.GoalLedger.ActiveGoal.Constraints.SortOrder == "" &&
 			in.StructuredLedger != nil && in.StructuredLedger.SearchRequestedCount > 0 {
 			in.GoalLedger.ActiveGoal.Constraints.TargetCount = in.StructuredLedger.SearchRequestedCount
 		}
@@ -124,6 +126,10 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 			// NEVER allow COMPLETED when mandatory obligations remain open — whether GoalLedger
 			// status is PARTIAL, ACTIVE, BLOCKED, or even provisionally COMPLETED!
 			switch {
+			case g.Constraints.SortOrder != "" && g.Status != GoalStatusBlocked:
+				g.Status = GoalStatusPartial
+				goalUnsatisfiedStatus = "PARTIAL"
+				goalUnsatisfiedReason = string(StopResearchRanking)
 			case g.Status == GoalStatusBlocked:
 				goalUnsatisfiedStatus = "BLOCKED"
 				goalUnsatisfiedReason = fmt.Sprintf("GOAL_LEDGER_BLOCKED(%s)", strings.Join(openObligations, ","))
@@ -205,6 +211,22 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 		}
 	}
 
+	stop := in.StopReason
+	if stop == "" && goalUnsatisfiedReason == string(StopResearchRanking) && in.ProviderFailure == nil && !in.HasCallError {
+		stop = StopResearchRanking
+	}
+	if stop != "" && in.ProviderFailure == nil {
+		verdict.Accepted = false
+		verdict.Reason = string(stop)
+		reason := describeResearchStop(stop, in.UserGoal)
+		if stop == StopResearchRanking && strings.Contains(answer, hostGoalEvidenceOpenMarker) {
+			// The ranked report already discloses its coverage limitation.
+		} else if enforcedHostReport && answer != "" {
+			answer += "\n\n" + reason
+		} else {
+			answer = reason
+		}
+	}
 	unknownOutcome := in.HaltedUncertain || verdict.UnknownOutcome
 	execVerified := verdict.ExecutionEvidenceVerified && len(in.ExecutedToolCalls) > 0
 	if in.ProviderFailure != nil {
@@ -219,6 +241,7 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 		ExecutionEvidenceVerified: execVerified,
 		OpenObligations:           openObligations,
 		EnforcedHostReport:        enforcedHostReport,
+		StopReason:                stop,
 	}
 
 	// 4. Derive single consistent TaskStatus, TaskCompleted, and CheckpointStatus.
@@ -228,6 +251,21 @@ func EvaluateUnifiedCompletion(in UnifiedCompletionInput) UnifiedCompletionResul
 		res.TaskCompleted = false
 		res.CheckpointStatus = TaskStateUnknownOutcome
 		res.CheckpointReason = "HALTED_UNCERTAIN"
+	case stop == StopResearchBudget:
+		res.TaskStatus = "BUDGET_EXHAUSTED"
+		res.CheckpointStatus = TaskStateBudgetExhausted
+		res.CheckpointReason = string(stop)
+	case stop == StopResearchPermission:
+		res.TaskStatus = "BLOCKED"
+		res.CheckpointStatus = TaskStatePaused
+		res.CheckpointReason = string(stop)
+	case stop != "":
+		res.TaskStatus = "PARTIAL"
+		res.CheckpointStatus = TaskStatePaused
+		if stop == StopResearchDeadline {
+			res.CheckpointStatus = TaskStateInterrupted
+		}
+		res.CheckpointReason = string(stop)
 	case in.TurnBudgetExhausted:
 		res.TaskStatus = "BUDGET_EXHAUSTED"
 		res.TaskCompleted = false
@@ -369,17 +407,19 @@ func renderAuthoritativeGoalDeliverable(g *GoalRecord, ledger *HostStructuredEvi
 		}
 	}
 
-	if len(g.VerifiedResources) > 0 {
-		selected := selectAuthoritativeVerifiedResources(g.VerifiedResources, g.Constraints.TargetCount)
+	if g.Constraints.SortOrder != "" {
+		sb.WriteString("\n" + describeResearchStop(StopResearchRanking, userGoal) + "\n")
+	}
+	if selected := selectGoalCandidates(g.VerifiedResources, g.Constraints); len(selected) > 0 {
 		if isVI {
-			if g.Constraints.TargetCount > 0 && len(g.VerifiedResources) > g.Constraints.TargetCount {
-				sb.WriteString(fmt.Sprintf("- **Danh sách %d mục mới nhất đã được Host xác minh** (tổng hợp từ `%d` bản ghi duy nhất qua các lượt truy xuất):\n", len(selected), len(g.VerifiedResources)))
+			if g.Constraints.TargetCount > 0 && g.VerifiedCount > g.Constraints.TargetCount {
+				sb.WriteString(fmt.Sprintf("- **Danh sách %d ứng viên đã được Host xác minh** (tổng hợp từ `%d` bản ghi duy nhất qua các lượt truy xuất):\n", len(selected), g.VerifiedCount))
 			} else {
 				sb.WriteString("- **Danh sách mục đã được Host xác minh**:\n")
 			}
 		} else {
-			if g.Constraints.TargetCount > 0 && len(g.VerifiedResources) > g.Constraints.TargetCount {
-				sb.WriteString(fmt.Sprintf("- **Host-Verified Top %d Items** (selected across `%d` deduplicated verified records):\n", len(selected), len(g.VerifiedResources)))
+			if g.Constraints.TargetCount > 0 && g.VerifiedCount > g.Constraints.TargetCount {
+				sb.WriteString(fmt.Sprintf("- **Host-Verified %d Collected Candidates** (selected across `%d` deduplicated verified records):\n", len(selected), g.VerifiedCount))
 			} else {
 				sb.WriteString("- **Host-Verified Items**:\n")
 			}

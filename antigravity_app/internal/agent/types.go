@@ -86,26 +86,27 @@ const (
 // Plan đại diện cho kế hoạch thực thi tổng thể do Planner lập ra
 // [Plan] Cấu trúc dữ liệu (struct) biểu diễn kế hoạch thực thi (Plan) (internal/agent/types.go).
 type Plan struct {
-	ID                        string                   `json:"id"`
-	Goal                      string                   `json:"goal"`
-	Summary                   string                   `json:"summary,omitempty"`
-	Assumptions               []string                 `json:"assumptions,omitempty"`
-	AcceptanceCriteria        []string                 `json:"acceptanceCriteria,omitempty"`
-	Steps                     []PlanStep               `json:"steps"`
-	CurrentStep               int                      `json:"currentStep"`
-	ApprovalStatus            string                   `json:"approvalStatus,omitempty"`
-	ApprovedAt                time.Time                `json:"approvedAt,omitempty"`
-	CheckpointID              string                   `json:"checkpointId,omitempty"`
-	Answer                    string                   `json:"answer,omitempty"`
-	Thinking                  string                   `json:"thinking,omitempty"`
-	ToolCalls                 []ToolCall               `json:"toolCalls,omitempty"`
-	TaskStatus                string                   `json:"taskStatus,omitempty"`
-	TaskCompleted             bool                     `json:"taskCompleted"`
-	ProviderFailure           *ProviderFailureDetails  `json:"providerFailure,omitempty"`
-	ExecutionEvidenceVerified bool                     `json:"executionEvidenceVerified,omitempty"`
-	SemanticQuality           string                   `json:"semanticQuality,omitempty"`
-	VerificationCoverage      string                   `json:"verificationCoverage,omitempty"`
-	UnknownOutcome            bool                     `json:"unknownOutcome,omitempty"`
+	ID                        string                        `json:"id"`
+	Goal                      string                        `json:"goal"`
+	Summary                   string                        `json:"summary,omitempty"`
+	Assumptions               []string                      `json:"assumptions,omitempty"`
+	AcceptanceCriteria        []string                      `json:"acceptanceCriteria,omitempty"`
+	Steps                     []PlanStep                    `json:"steps"`
+	CurrentStep               int                           `json:"currentStep"`
+	ApprovalStatus            string                        `json:"approvalStatus,omitempty"`
+	ApprovedAt                time.Time                     `json:"approvedAt,omitempty"`
+	CheckpointID              string                        `json:"checkpointId,omitempty"`
+	Answer                    string                        `json:"answer,omitempty"`
+	Thinking                  string                        `json:"thinking,omitempty"`
+	ToolCalls                 []ToolCall                    `json:"toolCalls,omitempty"`
+	TaskStatus                string                        `json:"taskStatus,omitempty"`
+	StopReason                ExecutionStopReason           `json:"stopReason,omitempty"`
+	TaskCompleted             bool                          `json:"taskCompleted"`
+	ProviderFailure           *ProviderFailureDetails       `json:"providerFailure,omitempty"`
+	ExecutionEvidenceVerified bool                          `json:"executionEvidenceVerified,omitempty"`
+	SemanticQuality           string                        `json:"semanticQuality,omitempty"`
+	VerificationCoverage      string                        `json:"verificationCoverage,omitempty"`
+	UnknownOutcome            bool                          `json:"unknownOutcome,omitempty"`
 	CompletionContract        *CompletionContract           `json:"completionContract,omitempty"`
 	CompletionVerdict         *CompletionVerdict            `json:"completionVerdict,omitempty"`
 	GoalLedger                *GoalLedger                   `json:"goalLedger,omitempty"`
@@ -188,7 +189,7 @@ type ExecutionReceipt struct {
 // ToolCall đại diện cho một yêu cầu kích hoạt công cụ của AI Agent
 // [ToolCall] Cấu trúc dữ liệu (struct) biểu diễn công cụ (Tool Call) call (internal/agent/types.go).
 type ToolCall struct {
-	hostResult          *ResultHandle // Process-local result authority, excluded from JSON.
+	hostResult         *ResultHandle // Process-local result authority, excluded from JSON.
 	hostExecution      *capabilities.OperationExecutionMeta
 	hostHandlerSuccess bool
 	hostOutcome        capabilities.EffectOutcome
@@ -323,7 +324,7 @@ func DefaultOutputTokenLimit(baseURL string) int {
 // AgentRuntimeConfig contains model, safety, context and session runtime settings.
 // [AgentRuntimeConfig] Cấu trúc dữ liệu (struct) biểu diễn Agent tự hành bộ thực thi AgentRuntime cấu hình hệ thống (internal/agent/types.go).
 type AgentRuntimeConfig struct {
-	CompactFailureCapsules bool `json:"compactFailureCapsules,omitempty"` // research opt-in; no authority or parser change
+	CompactFailureCapsules   bool                 `json:"compactFailureCapsules,omitempty"` // research opt-in; no authority or parser change
 	LocalOnly                bool                 `json:"localOnly,omitempty"`
 	AllowedRedirectHosts     []string             `json:"allowedRedirectHosts,omitempty"`
 	QuotaGroup               string               `json:"quotaGroup,omitempty"`

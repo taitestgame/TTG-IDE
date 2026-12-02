@@ -23,8 +23,8 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"regexp"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -122,6 +122,9 @@ type GoalResourceRef struct {
 // GoalConstraints preserves structured user/task requirements across turns, follow-ups,
 // compactions, and checkpoints. Tool defaults NEVER mutate TargetCount.
 type GoalConstraints struct {
+	SortOrder      string   `json:"sort_order,omitempty"`
+	WindowStart    string   `json:"window_start,omitempty"`
+	WindowEnd      string   `json:"window_end,omitempty"`
 	TargetCount    int      `json:"target_count,omitempty"`
 	TimeWindow     string   `json:"time_window,omitempty"`
 	Timezone       string   `json:"timezone,omitempty"`
@@ -447,11 +450,42 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	prop := in.Proposal
-	hasProp := prop != nil
 	calendarWindow := explicitUserCalendarWindow(in.TurnUserText)
-	if calendarWindow != "" && hasProp {
+	order := explicitGoalOrder(in.TurnUserText)
+	count := 0
+	if calendarWindow != "" && (order != "" || (prop != nil &&
+		(prop.GoalCategory == GoalCategoryExternalResearch || (prop.ResourceType != "" && prop.TimestampField != "")))) {
+		count = explicitRankedGoalCount(in.TurnUserText)
+	}
+	// A dated, ranked list can recover missing constraints without granting
+	// capabilities. Resource type and timestamp semantics remain model-proposed.
+	if count > 0 && !in.Contract.RequiresStateMutation && !in.Contract.RequiresDeliverableArtifact &&
+		(prop == nil || ((prop.Expectation == ExpectationDefault || prop.Expectation == ExpectationInspectionReport) &&
+			(prop.GoalCategory == "" || prop.GoalCategory == GoalCategoryDiagnostic || prop.GoalCategory == GoalCategoryExternalResearch))) {
+		copy := TurnExecutionProposal{Expectation: ExpectationInspectionReport, RequiresToolEvidence: true}
+		if prop != nil {
+			copy = *prop
+		}
+		copy.GoalCategory, copy.TargetCount, copy.RequiresToolEvidence = GoalCategoryExternalResearch, count, true
+		prop = &copy
+	}
+	hasProp := prop != nil
+	if hasProp && (calendarWindow != "" || order != "") {
 		copy := *prop
-		copy.TimeWindow = calendarWindow
+		if calendarWindow != "" {
+			copy.TimeWindow = calendarWindow
+		}
+		if copy.GoalCategory == GoalCategoryExternalResearch {
+			if order != "" {
+				copy.SortOrder = order
+			}
+			if timestamp := explicitGoalTimestampField(in.TurnUserText); timestamp != "" {
+				copy.TimestampField = timestamp
+			}
+			if zone := explicitGoalTimezone(in.TurnUserText); zone != "" {
+				copy.Timezone = zone
+			}
+		}
 		prop = &copy
 	}
 
@@ -539,6 +573,9 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 			if tsf := strings.ToLower(strings.TrimSpace(prop.TimestampField)); tsf != "" {
 				g.Constraints.TimestampField = tsf
 			}
+			if prop.SortOrder != "" {
+				g.Constraints.SortOrder = prop.SortOrder
+			}
 			if rt := strings.TrimSpace(prop.ResourceType); rt != "" {
 				g.Constraints.ResourceType = rt
 			}
@@ -559,6 +596,10 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 		if calendarWindow != "" {
 			g.Constraints.TimeWindow = calendarWindow
 		}
+		g.Constraints.WindowStart, g.Constraints.WindowEnd = "", ""
+		if strings.TrimSpace(in.TurnUserText) != "" || ledger.ReferenceTime != nil {
+			bindGoalWindow(&g.Constraints, ledger.referenceNow(), calendarWindow != "")
+		}
 		// P0 M3 Closure: re-evaluate ALL previously observed evidence against the revised constraints!
 		// Never retain stale verified status that violates revised time_window, timezone, timestamp_field, or resource_type.
 		ReevaluateGoalEvidence(g, ledger.referenceNow())
@@ -573,8 +614,13 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 	if (act == GoalActionContinue || (act == "" && ledger.ActiveGoal != nil && ledger.ActiveGoal.IsOpen())) && ledger.ActiveGoal != nil && ledger.ActiveGoal.IsOpen() {
 		g := ledger.ActiveGoal
 		changed := false
+		previousWindow, previousZone := g.Constraints.TimeWindow, g.Constraints.Timezone
 		if hasProp {
-			if g.Category == "" && cat != "" && cat != GoalCategoryConversational {
+			if g.Constraints.SortOrder == "" && prop.SortOrder != "" {
+				g.Constraints.SortOrder = prop.SortOrder
+				changed = true
+			}
+			if (g.Category == "" || (g.Category == GoalCategoryDiagnostic && cat == GoalCategoryExternalResearch)) && cat != "" && cat != GoalCategoryConversational {
 				g.Category = cat
 				changed = true
 			}
@@ -623,10 +669,17 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 		}
 		if calendarWindow != "" && g.Constraints.TimeWindow != calendarWindow {
 			g.Constraints.TimeWindow = calendarWindow
-			ReevaluateGoalEvidence(g, ledger.referenceNow())
 			changed = true
 		}
+		if g.Constraints.TimeWindow != previousWindow || g.Constraints.Timezone != previousZone ||
+			(g.Constraints.TimeWindow != "" && g.Constraints.WindowStart == "") {
+			g.Constraints.WindowStart, g.Constraints.WindowEnd = "", ""
+			if strings.TrimSpace(in.TurnUserText) != "" || ledger.ReferenceTime != nil {
+				bindGoalWindow(&g.Constraints, ledger.referenceNow(), calendarWindow != "")
+			}
+		}
 		if changed || act == GoalActionContinue {
+			ReevaluateGoalEvidence(g, ledger.referenceNow())
 			ledger.Revision++
 			g.Revision = ledger.Revision
 			g.UpdatedAt = now
@@ -681,6 +734,7 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 		g.Constraints.Timezone = strings.TrimSpace(prop.Timezone)
 		g.Constraints.TimestampField = strings.ToLower(strings.TrimSpace(prop.TimestampField))
 		g.Constraints.ResourceType = strings.TrimSpace(prop.ResourceType)
+		g.Constraints.SortOrder = prop.SortOrder
 		if canMutate {
 			for _, tf := range prop.TargetFiles {
 				g.Constraints.TargetFiles = appendUniqueString(g.Constraints.TargetFiles, tf)
@@ -706,6 +760,9 @@ func ReconcileGoalLedgerTurn(ledger *GoalLedger, in GoalReconcileInput) *GoalLed
 		}
 	}
 	applyContractConstraintsToGoal(g, in.Contract, canMutate, canDeliver)
+	if strings.TrimSpace(in.TurnUserText) != "" || ledger.ReferenceTime != nil {
+		bindGoalWindow(&g.Constraints, ledger.referenceNow(), calendarWindow != "")
+	}
 	if g.Constraints.TargetCount > 0 {
 		g.RequiresToolEvidence = true
 	}
@@ -875,7 +932,7 @@ func recomputeGoalStatusAndObligations(g *GoalRecord) {
 	}
 	if g.Status != GoalStatusCancelled && g.Status != GoalStatusSuperseded && g.Status != GoalStatusBlocked {
 		if g.Constraints.TargetCount > 0 {
-			if g.VerifiedCount >= g.Constraints.TargetCount && allMandatoryObligationsSatisfied(g) {
+			if g.Constraints.SortOrder == "" && g.VerifiedCount >= g.Constraints.TargetCount && allMandatoryObligationsSatisfied(g) {
 				g.Status = GoalStatusCompleted
 			} else if g.VerifiedCount > 0 || g.ObservedCount > 0 {
 				g.Status = GoalStatusPartial
@@ -974,6 +1031,14 @@ func ValidateResourceAgainstConstraints(ref GoalResourceRef, c GoalConstraints, 
 		start, end, okWin := resolveGoalTimeWindow(tw, nowInLoc, loc)
 		if !okWin {
 			return false, "invalid_time_window"
+		}
+		if c.WindowStart != "" || c.WindowEnd != "" {
+			pinnedStart, e1 := time.Parse(time.RFC3339Nano, c.WindowStart)
+			pinnedEnd, e2 := time.Parse(time.RFC3339Nano, c.WindowEnd)
+			if e1 != nil || e2 != nil || pinnedEnd.Before(pinnedStart) {
+				return false, "invalid_bound_window"
+			}
+			start, end = pinnedStart, pinnedEnd
 		}
 		if tsInLoc.Before(start) || tsInLoc.After(end) {
 			return false, "out_of_time_window"
@@ -1206,8 +1271,7 @@ func ReevaluateGoalEvidence(g *GoalRecord, refTime time.Time) {
 
 	for i := range g.ObservedResources {
 		ref := &g.ObservedResources[i]
-		isCountable := ref.Kind == ResourceKindURL || ref.Kind == ResourceKindResourceIdentity
-		if !isCountable {
+		if !isCountableGoalResource(*ref) {
 			// File writes & tool receipts retain their host-verified status as non-countable artifacts.
 			if ref.Observed && ref.Verified {
 				ref.ConstraintMatched = true
@@ -1527,6 +1591,9 @@ func (l *GoalLedger) RenderDynamicEnvelopeBlock() string {
 	var cParts []string
 	if g.Constraints.TargetCount > 0 {
 		cParts = append(cParts, fmt.Sprintf("target_count=%d (verified=%d, remaining=%d)", g.Constraints.TargetCount, g.VerifiedCount, g.RemainingCount()))
+	}
+	if g.Constraints.SortOrder != "" {
+		cParts = append(cParts, "sort_order="+g.Constraints.SortOrder)
 	}
 	if g.Constraints.TimeWindow != "" {
 		cParts = append(cParts, "time_window="+g.Constraints.TimeWindow)

@@ -485,7 +485,7 @@ func (o *OrchestratorV2) VerifyAndAdapt(
 		return DiagnosticPivotDecision{Classification: FailureNone, Pivot: PivotNone, ShouldContinue: false}
 	}
 	dec := o.PivotEngine.Evaluate(h, in)
-	if dec.ShouldContinue {
+	if dec.ShouldContinue || dec.Pivot == PivotSynthesize {
 		o.Transition(in.Turn, PhaseAdapt, fmt.Sprintf("pivot=%s class=%s", dec.Pivot, dec.Classification))
 	}
 	return dec

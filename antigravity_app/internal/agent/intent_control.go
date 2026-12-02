@@ -69,6 +69,7 @@ type TurnExecutionProposal struct {
 	Timezone       string       `json:"timezone,omitempty"`
 	TimestampField string       `json:"timestamp_field,omitempty"`
 	ResourceType   string       `json:"resource_type,omitempty"`
+	SortOrder      string       `json:"sort_order,omitempty"`
 }
 
 type (
@@ -764,6 +765,7 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 		Timezone             string   `json:"timezone"`
 		TimestampField       string   `json:"timestamp_field"`
 		ResourceType         string   `json:"resource_type"`
+		SortOrder            string   `json:"sort_order"`
 	}
 	if strings.TrimSpace(rawJSON) == "" {
 		return TurnExecutionProposal{}, TurnContractMalformed, "empty <turn_contract> body"
@@ -821,6 +823,7 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 		}
 	}
 	out.ResourceType = strings.TrimSpace(wire.ResourceType)
+	out.SortOrder = strings.ToLower(strings.TrimSpace(wire.SortOrder))
 
 	seenCap := make(map[ActionCapability]bool)
 	for _, rawCap := range wire.Capabilities {
@@ -855,6 +858,9 @@ func decodeAndValidateTurnProposalJSON(rawJSON string) (TurnExecutionProposal, T
 }
 
 func validateProposalSemantics(p TurnExecutionProposal) (TurnContractStatus, string) {
+	if p.SortOrder != "" && p.SortOrder != "timestamp_desc" && p.SortOrder != "timestamp_asc" {
+		return TurnContractMalformed, fmt.Sprintf("unknown sort_order %q", p.SortOrder)
+	}
 	if p.GoalCategory != "" && !isValidGoalCategory(p.GoalCategory) {
 		return TurnContractMalformed, fmt.Sprintf("unknown goal_category %q", p.GoalCategory)
 	}

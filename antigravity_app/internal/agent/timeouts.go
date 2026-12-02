@@ -15,13 +15,15 @@ import (
 
 // Seconds are explicit in the persisted configuration; zero selects defaults.
 type RuntimeTimeoutPolicy struct {
-	HeaderSeconds       int `json:"headerSeconds,omitempty"`
-	FirstDataSeconds    int `json:"firstDataSeconds,omitempty"`
-	RequestSeconds      int `json:"requestSeconds,omitempty"`
-	TaskSeconds         int `json:"taskSeconds,omitempty"`
-	ReadToolSeconds     int `json:"readToolSeconds,omitempty"`
-	WriteToolSeconds    int `json:"writeToolSeconds,omitempty"`
-	ExternalToolSeconds int `json:"externalToolSeconds,omitempty"`
+	ResearchNoProgressBatches int `json:"researchNoProgressBatches,omitempty"`
+	SynthesisReserveSeconds   int `json:"synthesisReserveSeconds,omitempty"`
+	HeaderSeconds             int `json:"headerSeconds,omitempty"`
+	FirstDataSeconds          int `json:"firstDataSeconds,omitempty"`
+	RequestSeconds            int `json:"requestSeconds,omitempty"`
+	TaskSeconds               int `json:"taskSeconds,omitempty"`
+	ReadToolSeconds           int `json:"readToolSeconds,omitempty"`
+	WriteToolSeconds          int `json:"writeToolSeconds,omitempty"`
+	ExternalToolSeconds       int `json:"externalToolSeconds,omitempty"`
 }
 
 func timeoutSeconds(value, fallback int) time.Duration {

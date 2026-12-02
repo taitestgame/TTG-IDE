@@ -28,6 +28,7 @@ type FailureClassification string
 
 const (
 	FailureNone                     FailureClassification = "none"
+	FailureUncertainRead            FailureClassification = "uncertain_read"
 	FailureDeterministicRecoverable FailureClassification = "deterministic_recoverable"
 	FailurePermissionOrScopeBlocked FailureClassification = "permission_or_scope_blocked"
 	FailureUncertainSideEffects     FailureClassification = "uncertain_side_effects"
@@ -38,6 +39,7 @@ type PivotKind string
 
 const (
 	PivotNone                    PivotKind = "none"
+	PivotSynthesize              PivotKind = "synthesize_verified"
 	PivotContinuePagination      PivotKind = "continue_pagination"
 	PivotSwitchDataSource        PivotKind = "switch_data_source"
 	PivotSelfRepairDeterministic PivotKind = "self_repair_deterministic"
@@ -48,17 +50,21 @@ const (
 
 // DiagnosticPivotInput supplies host-observed runtime evidence to DiagnosticPivotEngine.
 type DiagnosticPivotInput struct {
-	SessionID         string
-	Turn              int
-	MaxTurns          int
-	PermissionMode    string
-	ActiveScope       ActionScope
-	HostCeiling       ActionScope
-	GoalLedger        *GoalLedger
-	Receipts          []ExecutionReceipt
-	ExecutedToolCalls []ToolCall
-	StructuredLedger  *HostStructuredEvidenceLedger
-	HaltedUncertain   bool
+	SessionID          string
+	Turn               int
+	MaxTurns           int
+	PermissionMode     string
+	ActiveScope        ActionScope
+	HostCeiling        ActionScope
+	GoalLedger         *GoalLedger
+	Receipts           []ExecutionReceipt
+	ExecutedToolCalls  []ToolCall
+	StructuredLedger   *HostStructuredEvidenceLedger
+	HaltedUncertain    bool
+	AfterResearchBatch bool
+	MatchedProgress    int
+	NoProgressBatches  int
+	NoProgressLimit    int
 }
 
 // DiagnosticPivotDecision captures the deterministic pivot choice and grounded continuation guidance.
@@ -95,10 +101,19 @@ func newDiagnosticPivotEngine(maxPivots int) *DiagnosticPivotEngine {
 // and deterministic recoverable tool failures purely from host ExecutionReceipts.
 func ClassifyReceipts(receipts []ExecutionReceipt, haltedUncertain bool) (FailureClassification, string) {
 	if haltedUncertain || hasUnknownOutcomeReceipt(receipts) {
+		readUnknown := false
 		for _, r := range receipts {
-			if r.Outcome == capabilities.OutcomeUnknown {
-				return FailureUncertainSideEffects, fmt.Sprintf("tool=%s outcome=UNKNOWN_OUTCOME reason=%s", r.CanonicalID, r.Metadata["unverified_reason"])
+			if r.Outcome != capabilities.OutcomeUnknown {
+				continue
 			}
+			if len(r.Effects) == 1 && r.Effects[0] == EffectRead {
+				readUnknown = true
+				continue
+			}
+			return FailureUncertainSideEffects, fmt.Sprintf("tool=%s outcome=UNKNOWN_OUTCOME reason=%s", r.CanonicalID, r.Metadata["unverified_reason"])
+		}
+		if readUnknown && !haltedUncertain {
+			return FailureUncertainRead, "verified_read_effect_with_unknown_result"
 		}
 		return FailureUncertainSideEffects, "halted_uncertain_outcome"
 	}
@@ -125,9 +140,9 @@ func (e *DiagnosticPivotEngine) Evaluate(h *AgentRuntime, in DiagnosticPivotInpu
 	class, summary := ClassifyReceipts(in.Receipts, in.HaltedUncertain)
 
 	// 1. ABSOLUTE SAFETY INVARIANT: NEVER retry or continue after UNKNOWN_OUTCOME!
-	if class == FailureUncertainSideEffects {
+	if class == FailureUncertainSideEffects || class == FailureUncertainRead {
 		return DiagnosticPivotDecision{
-			Classification:    FailureUncertainSideEffects,
+			Classification:    class,
 			Pivot:             PivotHaltUncertain,
 			ShouldContinue:    false,
 			DiagnosticSummary: summary,
@@ -143,7 +158,25 @@ func (e *DiagnosticPivotEngine) Evaluate(h *AgentRuntime, in DiagnosticPivotInpu
 			DiagnosticSummary: summary,
 		}
 	}
-	if e == nil || e.pivotCount >= e.maxPivots || (in.MaxTurns > 0 && in.Turn >= in.MaxTurns) {
+	if in.AfterResearchBatch {
+		if g := structuredResearchGoal(in.GoalLedger); g != nil {
+			countReached := g.VerifiedCount >= g.Constraints.TargetCount
+			if countReached && g.Constraints.SortOrder == "" && allMandatoryObligationsSatisfied(g) && class == FailureNone {
+				return DiagnosticPivotDecision{Pivot: PivotSynthesize, DiagnosticSummary: "verified_goal_evidence", ProgressCount: g.VerifiedCount}
+			}
+			if in.NoProgressLimit > 0 && in.NoProgressBatches >= in.NoProgressLimit {
+				return DiagnosticPivotDecision{Pivot: PivotReportHonestBlocker, DiagnosticSummary: string(StopResearchNoProgress), ProgressCount: g.VerifiedCount}
+			}
+			if in.MatchedProgress == 0 && in.NoProgressBatches == 1 &&
+				(in.StructuredLedger == nil || !in.StructuredLedger.AnyTruncatedShortfall) &&
+				(in.StructuredLedger == nil || in.StructuredLedger.SearchRequestedCount <= in.StructuredLedger.SearchVerifiedMatchedCount || in.StructuredLedger.FetchCalls > 0) {
+				return DiagnosticPivotDecision{Pivot: PivotSwitchDataSource, ShouldContinue: true, ProgressCount: g.VerifiedCount,
+					NudgeMessage: "[HOST EVIDENCE] The last retrieval added no items matching the active goal. Continue only with a distinct authorized source, a new page, or a query that corrects the unmatched constraint."}
+			}
+		}
+	}
+	if e == nil || e.pivotCount >= e.maxPivots || (in.MaxTurns > 0 && in.Turn >= in.MaxTurns) ||
+		(in.AfterResearchBatch && in.NoProgressBatches > 1 && in.MatchedProgress == 0) {
 		return DiagnosticPivotDecision{
 			Classification:    class,
 			Pivot:             PivotNone,
@@ -194,12 +227,15 @@ func (e *DiagnosticPivotEngine) Evaluate(h *AgentRuntime, in DiagnosticPivotInpu
 		in.StructuredLedger != nil && in.StructuredLedger.AnyTruncatedShortfall {
 		madeProgress := e.lastProgressCount < 0 || curVerified > e.lastProgressCount
 		if madeProgress {
-			e.lastProgressCount = curVerified
-			e.pivotCount++
-			e.usedPivots[PivotContinuePagination]++
+			attempt := e.pivotCount + 1
+			if !in.AfterResearchBatch {
+				e.lastProgressCount = curVerified
+				e.pivotCount++
+				e.usedPivots[PivotContinuePagination]++
+			}
 			msg := fmt.Sprintf(
 				"[AUTONOMOUS EVIDENCE CONTINUATION %d/%d] Host receipt shows truncated structured payload (unique_verified_records=%d, items_delivered=%d/%d, next_offset=%d, url=%s). Do NOT fabricate missing items or timestamps. Continue by fetching remaining items using `fetch_web_request` (with `offset=%d` or `max_items`/`json_fields`) or an authorized alternative tool; if no more verified items can be retrieved within permissions/budget, explicitly report PARTIAL or BLOCKED with exact verified count and real cause.",
-				e.pivotCount, e.maxPivots, curVerified,
+				attempt, e.maxPivots, curVerified,
 				in.StructuredLedger.FetchItemsDeliveredTotal, in.StructuredLedger.FetchItemsReceivedTotal,
 				in.StructuredLedger.NextOffsetHint, in.StructuredLedger.LastTruncatedFetchURL,
 				in.StructuredLedger.NextOffsetHint,
@@ -232,9 +268,12 @@ func (e *DiagnosticPivotEngine) Evaluate(h *AgentRuntime, in DiagnosticPivotInpu
 		(canAutoFetch || len(mcpAlternatives) > 0) {
 		madeProgress := e.lastProgressCount < 0 || curVerified > e.lastProgressCount
 		if madeProgress {
-			e.lastProgressCount = curVerified
-			e.pivotCount++
-			e.usedPivots[PivotSwitchDataSource]++
+			attempt := e.pivotCount + 1
+			if !in.AfterResearchBatch {
+				e.lastProgressCount = curVerified
+				e.pivotCount++
+				e.usedPivots[PivotSwitchDataSource]++
+			}
 			var suggested []string
 			if canAutoFetch {
 				suggested = append(suggested, "fetch_web_request")
@@ -242,7 +281,7 @@ func (e *DiagnosticPivotEngine) Evaluate(h *AgentRuntime, in DiagnosticPivotInpu
 			suggested = append(suggested, mcpAlternatives...)
 			msg := fmt.Sprintf(
 				"[AUTONOMOUS EVIDENCE CONTINUATION %d/%d] Host receipt shows search_web verified only %d of %d requested items (unverified_timestamps=%d). Do NOT pad or fabricate items/timestamps. Pivot to authorized structured sources (%s) or refined queries to collect verified evidence; if the requested count/time window cannot be satisfied, report PARTIAL or BLOCKED honestly with exact verified count and cause.",
-				e.pivotCount, e.maxPivots,
+				attempt, e.maxPivots,
 				in.StructuredLedger.SearchVerifiedMatchedCount, in.StructuredLedger.SearchRequestedCount,
 				in.StructuredLedger.SearchUnverifiedCount,
 				strings.Join(suggested, ", "),

@@ -1287,7 +1287,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	h.emit("run_started", sessionID, map[string]any{"model": runConfig.Model, "prompt": currentPromptText(userGoal)})
 	defer func() {
 		payload := ExecutionOutcome(result, runErr)
-		payload["success"], payload["duration_ms"], payload["model"] = runErr == nil, time.Since(startedAt).Milliseconds(), runConfig.Model
+		payload["success"], payload["duration_ms"], payload["model"] = runErr == nil && (result == nil || result.StopReason == ""), time.Since(startedAt).Milliseconds(), runConfig.Model
 		h.emit("run_finished", sessionID, payload)
 	}()
 	var history *ContextHistory
@@ -1328,7 +1328,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	h.sessions.lifecycle.setActiveSession(sessionID)
 
 	defer func() {
-		if loopCtx.Err() != nil {
+		if loopCtx.Err() != nil && !(errors.Is(loopCtx.Err(), context.DeadlineExceeded) && result != nil && result.StopReason == StopResearchDeadline && runErr == nil) {
 			runErr = loopCtx.Err()
 			result = nil
 			h.sessions.saveInterruptedHistory(sessionID, history, cleanGoal)
@@ -1709,7 +1709,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if goalLedger == nil {
 		goalLedger = NewGoalLedger(sessionID)
 	}
-	if ctxPropPtr != nil || contract.RequiresAction || contract.RequestedPatch != nil {
+	initialGoalContract := ctxPropPtr != nil || contract.RequiresAction || contract.RequestedPatch != nil
+	if initialGoalContract || explicitUserCalendarWindow(activeUserGoal) != "" {
 		goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
 			SessionID:      sessionID,
 			TurnUserText:   activeUserGoal,
@@ -1717,7 +1718,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			Contract:       contract,
 			EffectiveScope: actionScope,
 		})
-		contract = goalLedger.SyncToCompletionContract(contract, actionScope)
+		if initialGoalContract {
+			contract = goalLedger.SyncToCompletionContract(contract, actionScope)
+		}
 	}
 	compactedContext := ""
 	if sessionCompaction != nil && (sessionCompaction.CompactionCount > 0 || sessionCompaction.Revision > 0) {
@@ -2152,6 +2155,23 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 
+	var researchStop ExecutionStopReason
+	researchUnknownUsage, researchHeldRequests := false, 0
+	researchSynthesis, observedStructuredResearch := false, false
+	stalledResearchBatches := 0
+	matchedResearchResources := make(map[string]struct{})
+	progressGoal := ""
+	researchLimit := runConfig.Timeouts.ResearchNoProgressBatches
+	if researchLimit <= 0 {
+		researchLimit = 3
+	}
+	researchPolicy := func() bool {
+		_, managed := loopCtx.Value(domainAttemptContextKey{}).(*DomainAttempt)
+		return !managed && !orch.LegacyMode && !orch.ShadowReplay && !usesERTBTextTransport(runConfig) &&
+			!planningRequest && !planExecutionRequest && verifyCmd == "" && !contract.RequiresStateMutation &&
+			!contract.RequiresDeliverableArtifact && structuredResearchGoal(goalLedger) != nil &&
+			researchReceiptsReadOnly(executedToolCalls)
+	}
 	// 6. VÒNG LẶP REACT CHÍNH (ReAct Execution Loop)
 	for {
 		turn, allowed := iterationBudget.Consume()
@@ -2164,10 +2184,24 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 		select {
 		case <-loopCtx.Done():
+			if researchPolicy() && observedStructuredResearch && errors.Is(loopCtx.Err(), context.DeadlineExceeded) {
+				researchStop = StopResearchDeadline
+				break
+			}
 			_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateInterrupted, loopCtx.Err().Error(), 0, 0, false))
 			h.emit("status", sessionID, StatusFailed)
 			return plan, loopCtx.Err()
 		default:
+		}
+
+		if researchStop != "" {
+			break
+		}
+		if researchPolicy() && observedStructuredResearch && !researchSynthesis {
+			if deadline, ok := loopCtx.Deadline(); ok && time.Until(deadline) <= researchSynthesisReserve(runConfig.Timeouts) {
+				researchStop = StopResearchDeadline
+				break
+			}
 		}
 
 		h.emit("turn_start", sessionID, map[string]any{"turn": turn})
@@ -2196,17 +2230,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		if (runBudgetMaxTokens > 0 && runUsedTokens >= runBudgetMaxTokens) ||
 			(runBudgetMaxRequests > 0 && runUsedRequests >= runBudgetMaxRequests) ||
 			(runBudgetMaxCostUSD > 0 && runUsedCostUSD >= runBudgetMaxCostUSD) {
+			if researchPolicy() {
+				researchStop = StopResearchBudget
+				break
+			}
 			_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateBudgetExhausted, "BUDGET_EXHAUSTED", 0, 0, false))
 			return nil, fmt.Errorf("BUDGET_EXHAUSTED: cumulative runtime budget exhausted (tokens=%d/%d reqs=%d/%d)", runUsedTokens, runBudgetMaxTokens, runUsedRequests, runBudgetMaxRequests)
-		}
-		preCallReservedReq := 0
-		if runBudgetMaxRequests > 0 {
-			preCallReservedReq = 1
-		}
-		if preCallReservedReq > 0 {
-			if resErr := h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateResuming, "", 0, preCallReservedReq, false)); resErr != nil {
-				return nil, resErr
-			}
 		}
 		currentTurnReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 		hasTurnEvidence := HasCompletionEvidence(currentTurnReceipts)
@@ -2235,8 +2264,48 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				runtimeNotice += "\n[HOST_AUTHORITATIVE_REPORT_NOTICE] The host will render the official authoritative findings and metrics directly from verified execution receipts above your commentary. Provide concise interpretation clearly distinguishing proposed status from host-verified status and observed differences from statistically verified improvements."
 			}
 		}
+		if calendarWindow := explicitUserCalendarWindow(activeUserGoal); calendarWindow != "" && goalLedger.HasActiveNonConversationalGoal() && !usesERTBTextTransport(runConfig) && contract.RequestedPatch == nil {
+			now := goalLedger.referenceNow()
+			bounds := GoalConstraints{TimeWindow: calendarWindow}
+			if g := structuredResearchGoal(goalLedger); g != nil && g.Constraints.TimeWindow == calendarWindow {
+				bounds = g.Constraints
+			}
+			if bounds.WindowStart == "" {
+				bindGoalWindow(&bounds, now, true)
+			}
+			if bounds.WindowStart != "" {
+				runtimeNotice += fmt.Sprintf("\nHost calendar interval [%s, %s], timezone %s. Use this for the relative-date constraint, without running a clock command.", bounds.WindowStart, bounds.WindowEnd, bounds.Timezone)
+			}
+		}
 		if contract.RequestedPatch != nil && hasTurnEvidence && len(activeTurnTools) == 0 {
 			runtimeNotice += "\nThe exact requested patch is already committed and verified. This is the final answer phase. Do not emit or repeat tool directives; summarize only the verified result."
+		}
+		modelHistory := history
+		currentResearch := researchPolicy()
+		if currentResearch {
+			modelHistory = projectResearchHistory(history, currentTurnReceipts, activeUserMsg)
+			runtimeNotice += "\n" + goalLedger.RenderDynamicEnvelopeBlock()
+			if researchSynthesis {
+				runtimeNotice += "\nVerified research evidence is sufficient. Give a final answer from the records. Tool execution is closed."
+			}
+			size, estimatedInput, withinLimit := researchContextSize(modelHistory.messages, activeTurnTools, runtimeNotice, runConfig)
+			h.emit("research_context_size", sessionID, map[string]any{"turn": turn, "projected_bytes": size})
+			if !withinLimit {
+				researchStop = StopResearchContext
+				break
+			}
+			if runBudgetMaxTokens > 0 && estimatedInput+researchOutputAllowance(runConfig) > runBudgetMaxTokens-runUsedTokens {
+				researchStop = StopResearchBudget
+				break
+			}
+			turnCtx = context.WithValue(turnCtx, researchContextGuardKey{}, true)
+		}
+		preCallReservedReq := 0
+		if runBudgetMaxRequests > 0 {
+			preCallReservedReq = 1
+			if resErr := h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateResuming, "", 0, preCallReservedReq, false)); resErr != nil {
+				return nil, resErr
+			}
 		}
 		var parsedOutput *ParsedModelOutput
 		recoveredConfig := runConfig
@@ -2248,7 +2317,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			phase = "validated_user_wire"
 			h.emit("execution_source", sessionID, "validated_user_wire")
 		} else {
-			modelHistory := history
 			requireNativeCall := shouldRequireNativeToolChoice(
 				runConfig.ERTBToolTransport,
 				reqOutputMode,
@@ -2258,10 +2326,17 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				evidenceReady,
 				allowProseAfterDuplicate,
 			)
-			if len(activeTurnTools) == 0 {
+			if len(activeTurnTools) == 0 || (currentResearch && researchSynthesis) {
 				requireNativeCall = false
 			}
+			cancelTurn := func() {}
+			if currentResearch && observedStructuredResearch && !researchSynthesis {
+				if deadline, ok := loopCtx.Deadline(); ok {
+					turnCtx, cancelTurn = context.WithDeadline(turnCtx, deadline.Add(-researchSynthesisReserve(runConfig.Timeouts)))
+				}
+			}
 			parsedOutput, recoveredConfig, callErr = orch.ExecuteModelTurn(turnCtx, h, turn, sessionID, modelHistory, activeTurnTools, requireNativeCall, runConfig, runtimeNotice)
+			cancelTurn()
 		}
 		runConfig = recoveredConfig
 		if callErr == nil && loopCtx.Err() != nil {
@@ -2291,6 +2366,16 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			"model":       runConfig.Model,
 		})
 		if callErr != nil {
+			var contextLimit *researchContextLimitError
+			if errors.As(callErr, &contextLimit) {
+				researchStop = StopResearchContext
+				// A provider recovery attempt may have run before this preflight.
+				researchUnknownUsage = contextLimit.previousDispatch
+				if researchUnknownUsage {
+					researchHeldRequests = preCallReservedReq
+				}
+				break
+			}
 			isUserCancelled := errors.Is(ctx.Err(), context.Canceled) ||
 				errors.Is(loopCtx.Err(), context.Canceled) ||
 				errors.Is(callErr, context.Canceled) ||
@@ -2298,6 +2383,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			isDeadlineExceeded := !isUserCancelled && (errors.Is(ctx.Err(), context.DeadlineExceeded) ||
 				errors.Is(loopCtx.Err(), context.DeadlineExceeded) ||
 				errors.Is(callErr, context.DeadlineExceeded))
+			if isDeadlineExceeded && currentResearch && observedStructuredResearch {
+				researchStop = StopResearchDeadline
+				researchUnknownUsage = parsedOutput == nil
+				if researchUnknownUsage {
+					researchHeldRequests = preCallReservedReq
+				}
+				break
+			}
 			if isUserCancelled || isDeadlineExceeded {
 				reason := "cancelled_by_user"
 				if isDeadlineExceeded {
@@ -2423,6 +2516,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			h.emit("status", sessionID, StatusFailed)
 			finalAnswer = errStr
 			hasCallError = true
+			break
+		}
+		if currentResearch && researchSynthesis && parsedOutput != nil {
+			finalAnswer = renderAuthoritativeGoalDeliverable(structuredResearchGoal(goalLedger), BuildHostStructuredEvidenceLedger(currentTurnReceipts), activeUserGoal, "")
+			naturalCompletion = true
 			break
 		}
 		// Enforce 4-Tier Authorization:
@@ -4137,7 +4235,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			}
 			runAfterTurnHook(runTurnOffset+turn, hookTaskID)
 		}
-		if loopCtx.Err() != nil {
+		if loopCtx.Err() != nil && !(researchPolicy() && errors.Is(loopCtx.Err(), context.DeadlineExceeded)) {
 			_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateInterrupted, loopCtx.Err().Error(), 0, 0, false))
 			h.emit("status", sessionID, StatusFailed)
 			return plan, loopCtx.Err()
@@ -4169,6 +4267,70 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 
 		postBatchReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 		orch.RecordObservedBatch(turn, len(executedBatchNames), postBatchReceipts)
+		if researchPolicy() && !terminalToolFailure && !completionPending {
+			ledger := BuildHostStructuredEvidenceLedger(postBatchReceipts)
+			observedStructuredResearch = ledger != nil
+			if observedStructuredResearch {
+				goalLedger.RecordTurnEvidence(postBatchReceipts, ledger, workspaceRoot, false)
+				g := structuredResearchGoal(goalLedger)
+				if g.ID != progressGoal {
+					progressGoal = g.ID
+					clear(matchedResearchResources)
+					stalledResearchBatches = 0
+				}
+				newMatches := 0
+				for _, ref := range g.VerifiedResources {
+					if !isCountableGoalResource(ref) {
+						continue
+					}
+					key := countableResourceIdentityKey(ref)
+					if _, known := matchedResearchResources[key]; !known {
+						matchedResearchResources[key] = struct{}{}
+						newMatches++
+					}
+				}
+				switch {
+				case newMatches > 0:
+					stalledResearchBatches = 0
+				case len(executedBatchNames) > 0 || len(skippedBatchNames) > 0:
+					stalledResearchBatches++
+				}
+				decision := orch.VerifyAndAdapt(h, DiagnosticPivotInput{
+					SessionID: sessionID, Turn: turn, MaxTurns: runConfig.MaxTurns, PermissionMode: h.GetPermissionMode(),
+					ActiveScope: actionScope, HostCeiling: taskAuth.HostCeiling, GoalLedger: goalLedger,
+					Receipts: postBatchReceipts, ExecutedToolCalls: executedToolCalls, StructuredLedger: ledger,
+					HaltedUncertain: haltedUncertain, AfterResearchBatch: true, MatchedProgress: newMatches,
+					NoProgressBatches: stalledResearchBatches, NoProgressLimit: researchLimit,
+				})
+				switch {
+				case decision.Pivot == PivotHaltUncertain:
+					haltedUncertain = true
+					if decision.Classification == FailureUncertainRead {
+						researchStop = StopUnknownRead
+					}
+				case errors.Is(loopCtx.Err(), context.DeadlineExceeded):
+					researchStop = StopResearchDeadline
+				case decision.Classification == FailurePermissionOrScopeBlocked:
+					researchStop = StopResearchPermission
+				case decision.DiagnosticSummary == string(StopResearchNoProgress):
+					researchStop = StopResearchNoProgress
+				case decision.Pivot == PivotSynthesize:
+					researchSynthesis = true
+					if turn >= runConfig.MaxTurns {
+						// The host can render verified records inside the last available turn.
+						finalAnswer = renderAuthoritativeGoalDeliverable(g, ledger, activeUserGoal, "")
+						naturalCompletion = true
+						break
+					}
+				case decision.ShouldContinue && decision.NudgeMessage != "":
+					history.Add(map[string]any{"role": "user", "content": decision.NudgeMessage,
+						"_transient_nudge": true, "_provenance": "runtime_internal"})
+				}
+				if researchStop != "" || haltedUncertain || naturalCompletion {
+					break
+				}
+			}
+		}
 		if !orch.LegacyMode && !terminalToolFailure && !completionPending && turn < runConfig.MaxTurns {
 			ledger := BuildHostStructuredEvidenceLedger(postBatchReceipts)
 			if ledger != nil && ledger.SearchRequestedCount > ledger.SearchVerifiedMatchedCount && ledger.FetchCalls == 0 &&
@@ -4252,7 +4414,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			h.emit("status", sessionID, failure)
 			break
 		}
-		if !completionPending && !isTaskCompleted && progressTracker.stalled(executedToolCalls[turnToolStart:]) {
+		if !(observedStructuredResearch && researchPolicy()) && !completionPending && !isTaskCompleted && progressTracker.stalled(executedToolCalls[turnToolStart:]) {
 			hasCallError = true
 			finalAnswer = "Tác vụ chưa hoàn tất: công cụ lặp lại cùng kết quả qua 4 lượt mà không có tiến độ mới. Đã dừng vòng lặp; hãy kiểm tra trạng thái ứng dụng hoặc điều chỉnh yêu cầu."
 			h.emit("status", sessionID, finalAnswer)
@@ -4270,9 +4432,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 
 		consecutiveNoToolTurns = 0
 		h.injectTodoContext(history, sessionID)
-		history.CompactForRequest(runConfig.TokenLimit, runConfig.MaxOutputTokens, runConfig.CompactionThreshold, toolSchemas)
+		if !observedStructuredResearch {
+			history.CompactForRequest(runConfig.TokenLimit, runConfig.MaxOutputTokens, runConfig.CompactionThreshold, toolSchemas)
+		}
 	}
-	if actionRequired && !isTaskCompleted && !completionPending && !naturalCompletion && !haltedUncertain && !(planningRequest && hasSuccessfulInspection && planSubmitted && len(plan.Steps) > 0) && !hasCallError {
+	if researchStop == "" && actionRequired && !isTaskCompleted && !completionPending && !naturalCompletion && !haltedUncertain && !(planningRequest && hasSuccessfulInspection && planSubmitted && len(plan.Steps) > 0) && !hasCallError {
 		hasCallError = true
 		if lastTurn >= runConfig.MaxTurns {
 			turnBudgetExhausted = true
@@ -4295,14 +4459,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			break
 		}
 	}
-	if !hasCallError && !(planningRequest && planSubmitted && len(plan.Steps) > 0) && !(!actionRequired && allBlockedByScope && strings.TrimSpace(finalAnswer) != "") && len(executedToolCalls) > 0 && !HasCompletionEvidence(BuildExecutionReceipts(executedToolCalls, h.capManager)) && !haltedUncertain {
+	if researchStop == "" && !hasCallError && !(planningRequest && planSubmitted && len(plan.Steps) > 0) && !(!actionRequired && allBlockedByScope && strings.TrimSpace(finalAnswer) != "") && len(executedToolCalls) > 0 && !HasCompletionEvidence(BuildExecutionReceipts(executedToolCalls, h.capManager)) && !haltedUncertain {
 		hasCallError = true
 		finalAnswer = incompleteRunFailure(executedToolCalls)
 	}
 	// 7. KIỂM THỬ & TỰ ĐỘNG SỬA LỖI (Verification & Self-Healing Loop)
 	// The normal UI does not provide verifyCmd. Infer a safe project check after
 	// successful file mutations so an agent cannot report an unbuilt change.
-	if !orch.ShadowReplay && verifyCmd == "" && !hasCallError && !assistantSession && (!actionScope.Enforced || (actionScope.HasCapability(CapCommandExec) && !actionScope.DisallowCommandExec)) {
+	if researchStop == "" && !orch.ShadowReplay && verifyCmd == "" && !hasCallError && !assistantSession && (!actionScope.Enforced || (actionScope.HasCapability(CapCommandExec) && !actionScope.DisallowCommandExec)) {
 		if inferred := inferVerificationCommand(workspaceRoot, executedToolCalls); inferred != "" {
 			verifyCmd = inferred
 			if strings.TrimSpace(contract.GateCommand) == "" && isVerificationCommand(verifyCmd) {
@@ -4472,7 +4636,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		finalAnswer = strings.TrimSpace(finalAnswer) + "\n\nVerification unavailable: no deterministic build or test command was found for this project."
 	}
 
-	if strings.TrimSpace(finalAnswer) == "" && !hasCallError {
+	if researchStop == "" && !haltedUncertain && strings.TrimSpace(finalAnswer) == "" && !hasCallError {
 		logger.Log("INFO", "ReAct", "Kích hoạt lượt tổng hợp câu trả lời cuối cùng...")
 		h.emit("status", sessionID, "Preparing the final response from verified tool results...")
 
@@ -4585,7 +4749,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 
-	if loopCtx.Err() != nil {
+	if loopCtx.Err() != nil && !(researchStop == StopResearchDeadline && errors.Is(loopCtx.Err(), context.DeadlineExceeded)) {
 		orch.PersistVerifiedTurnHistory(h, sessionID, history, finalAnswer, hasCallError, conversationalFastPath, activeUserMsg)
 		return plan, loopCtx.Err()
 	}
@@ -4630,6 +4794,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		IncompleteRecoveryReason: incompleteRecoveryReason,
 		HasCallError:             hasCallError,
 		ProviderFailure:          providerFailure,
+		StopReason:               researchStop,
 	})
 	finalAnswer = unifiedCompletion.FinalAnswer
 	finalVerdict := unifiedCompletion.Verdict
@@ -4638,9 +4803,16 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"task_completed": unifiedCompletion.TaskCompleted, "stop_reason": unifiedCompletion.CheckpointReason,
 		"provider_failure": providerFailure,
 	})
+	if unifiedCompletion.StopReason != "" {
+		snap := buildCheckpointSnap(unifiedCompletion.CheckpointStatus, unifiedCompletion.CheckpointReason, 0, researchHeldRequests, researchUnknownUsage)
+		snap.ConversationMessages = append(snap.ConversationMessages, map[string]any{"role": "assistant", "content": finalAnswer})
+		if err := h.saveResumableCheckpointWithSnapshot(snap); err != nil {
+			return nil, err
+		}
+	}
 	// Persist session history strictly AFTER UnifiedCompletionEvaluator so follow-up
 	// turns receive ONLY the host-verified answer (never fabricated claims/items).
-	orch.PersistVerifiedTurnHistory(h, sessionID, history, finalAnswer, hasCallError, conversationalFastPath, activeUserMsg)
+	orch.PersistVerifiedTurnHistory(h, sessionID, history, finalAnswer, hasCallError && unifiedCompletion.StopReason == "", conversationalFastPath, activeUserMsg)
 	if goalLedger != nil {
 		h.sessions.setGoalLedger(sessionID, goalLedger)
 		if goalLedger.ActiveGoal != nil || len(goalLedger.ArchivedGoals) > 0 || len(goalLedger.History) > 0 {
@@ -4675,8 +4847,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	plan.TaskStatus = unifiedCompletion.TaskStatus
 	plan.TaskCompleted = unifiedCompletion.TaskCompleted
 	plan.ProviderFailure = providerFailure
-	if cpErr := h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(unifiedCompletion.CheckpointStatus, unifiedCompletion.CheckpointReason, 0, 0, false)); cpErr != nil && unifiedCompletion.TaskCompleted {
-		return plan, cpErr
+	plan.StopReason = unifiedCompletion.StopReason
+	if plan.StopReason == "" {
+		if cpErr := h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(unifiedCompletion.CheckpointStatus, unifiedCompletion.CheckpointReason, 0, 0, false)); cpErr != nil && unifiedCompletion.TaskCompleted {
+			return plan, cpErr
+		}
 	}
 
 	pureComputeCalls := 0
@@ -4754,6 +4929,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"toolCalls":                 executedToolCalls,
 		"completed":                 plan.TaskCompleted,
 		"taskStatus":                plan.TaskStatus,
+		"stopReason":                plan.StopReason,
 		"fastPath":                  conversationalFastPath,
 		"executionEvidenceVerified": plan.ExecutionEvidenceVerified,
 		"semanticQuality":           plan.SemanticQuality,
@@ -4765,7 +4941,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"partialText":               partialText,
 	})
 
-	if hasCallError {
+	if hasCallError && plan.StopReason == "" {
 		h.emit("status", sessionID, StatusFailed)
 		if tl != nil {
 			tl.Log("session_failed", map[string]any{"status": StatusFailed, "error": finalAnswer, "providerFailure": providerFailure})
