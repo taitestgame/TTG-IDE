@@ -348,6 +348,12 @@ type AgentRuntimeConfig struct {
 	// the main model cannot see them. Nil keeps the main route.
 	VisionModel               *MultiAIConfig `json:"visionModel,omitempty"`
 	SubagentWorktreeIsolation bool           `json:"subagentWorktreeIsolation,omitempty"`
+	// UseLegacyOrchestrator is the M5 migration kill-switch reverting orchestration
+	// control flow to legacy inline loop while sharing the same single execution engine.
+	UseLegacyOrchestrator bool `json:"useLegacyOrchestrator,omitempty"`
+	// ShadowReplayMode executes OrchestratorV2 decision traces without dispatching
+	// mutating tools or live external API calls a second time.
+	ShadowReplayMode bool `json:"shadowReplayMode,omitempty"`
 	// ERTBShadowEnabled controls Phase 1 passive ERTB Hybrid Shadow Mode observation (default false).
 	ERTBShadowEnabled bool `json:"ertbShadowEnabled,omitempty"`
 	// ERTBCanaryEnabled controls Phase 2 Canary execution of ERTB-Ultra Unified via hanesstool Legacy Adapter (default false).

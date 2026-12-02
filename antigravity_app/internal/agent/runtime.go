@@ -1666,7 +1666,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 	_, hasCallerPinnedScope := ctx.Value(actionScopeContextKey{}).(ActionScope)
 	scopeLocked := hasExplicitTaskAuth
-	permNegotiator := newPermissionNegotiator()
+	orch := NewOrchestratorV2(sessionID, requestID, runConfig)
+	permNegotiator := orch.Negotiator
+	orch.Transition(0, PhaseUnderstand, fmt.Sprintf("mode=%s assistant=%t", h.GetPermissionMode(), assistantSession))
 	if hasCallerPinnedScope || planningRequest || strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan") {
 		taskAuth.AllowInteractiveUpgrade = false
 	}
@@ -1752,6 +1754,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		ActiveGoalLedger:      goalLedger,
 	})
 	systemPrompt := promptProjection.SystemMessageContent()
+	orch.Transition(0, PhasePlan, fmt.Sprintf("projection=%s hasActiveGoal=%t", promptProjection.ProjectionMode, goalLedger.HasActiveNonConversationalGoal()))
 	activeUserMsg := map[string]any{
 		"role":    "user",
 		"content": userContent,
@@ -2177,22 +2180,17 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		// Planning may legitimately end with a plain-text clarification, so keep
 		// tool selection automatic while still requiring submit_plan for a card.
 		requirePlanTool := planningRequest && (consecutiveNoToolTurns > 0 || planSubmissionFailures > 0)
-		activeTurnTools := h.appendSessionDescribedTools(sessionID, toolSchemas)
-		if scopeLocked && !planningRequest {
-			allowNegotiableHydration := taskAuth.AllowInteractiveUpgrade && !hasCallerPinnedScope && !permNegotiator.IsRevoked() && h.taskAuthorizationHandlerSnapshot() != nil
-			activeTurnTools = h.filterToolSchemasForActiveTurn(sessionID, activeTurnTools, actionScope, taskAuth.HostCeiling, allowNegotiableHydration)
-		}
-		if resumedPermScope != nil {
-			filtered := make([]map[string]any, 0, len(activeTurnTools))
-			for _, ts := range activeTurnTools {
-				if fn, ok := ts["function"].(map[string]any); ok {
-					if nm, ok := fn["name"].(string); ok && resumedPermScope.AllowsTool(nm) {
-						filtered = append(filtered, ts)
-					}
-				}
-			}
-			activeTurnTools = filtered
-		}
+		activeTurnTools := orch.DiscoverTurnTools(
+			h,
+			turn,
+			toolSchemas,
+			scopeLocked,
+			planningRequest,
+			hasCallerPinnedScope,
+			taskAuth,
+			actionScope,
+			resumedPermScope,
+		)
 		// Pre-dispatch cumulative budget reservation (P11-03): NEVER reset across restarts!
 		if (runBudgetMaxTokens > 0 && runUsedTokens >= runBudgetMaxTokens) ||
 			(runBudgetMaxRequests > 0 && runUsedRequests >= runBudgetMaxRequests) ||
@@ -2838,39 +2836,16 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		// Bước ValidatingToolBatch (Registry + Schema Validator + ActionScope Authorization):
 		// Xác thực toàn bộ batch công cụ với Capability Registry, JSON Schema và ActionScope trước khi thực thi bất kỳ công cụ nào.
 		if len(parsedOutput.ToolCalls) > 0 {
-			// Turn 2+ Tool-Driven Permission Negotiation (D05/D09 closure):
-			// When a tool call requires a HostCeiling capability not yet granted in active actionScope
-			// (e.g., discovered via tool_search/tool_describe after reading files on Turn 1), negotiate
-			// task-specific authorization via the existing host TaskAuthorizationHandler before failing.
-			if taskAuth.AllowInteractiveUpgrade && !planningRequest && !hasCallerPinnedScope && !permNegotiator.IsRevoked() {
-				missingCaps, batchTargets := h.MissingCapabilitiesForToolBatch(sessionID, parsedOutput.ToolCalls, actionScope, taskAuth.HostCeiling)
-				if len(missingCaps) > 0 {
-					proposedExp := ExpectationInspectionReport
-					for _, mc := range missingCaps {
-						if mc != CapProjectRead && mc != CapCommandExec {
-							proposedExp = ExpectationStateChange
-							break
-						}
-					}
-					approved, newlyGranted, authErr := permNegotiator.NegotiateCapabilities(loopCtx, h, &taskAuth, TaskAuthorizationRequest{
-						SessionID:             sessionID,
-						RequestID:             requestID,
-						PermissionMode:        h.GetPermissionMode(),
-						WorkspaceRoot:         workspaceRoot,
-						ProposedExpectation:   proposedExp,
-						RequestedCapabilities: missingCaps,
-						RequestedTargets:      batchTargets,
-					})
-					if authErr == nil && approved && len(newlyGranted) > 0 {
-						actionScope = applyNegotiatedCapabilitiesToScope(actionScope, taskAuth.TrustedTaskScope, taskAuth.HostCeiling, newlyGranted)
-						actionScope.SessionID = sessionID
-						actionScope.RequestID = requestID
-						hasExplicitTaskAuth = true
-						h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
-						loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
-						taskProgress.UpdateScope(actionScope)
-					}
-				}
+			// Phase: Authorize — Turn 2+ Tool-Driven Permission Negotiation via OrchestratorV2
+			// (strictly inside HostCeiling, preserving all grant restrictions).
+			if updatedScope, negotiated, _ := orch.AuthorizeBatchForExecution(
+				loopCtx, h, turn, workspaceRoot, parsedOutput.ToolCalls, &taskAuth, actionScope, planningRequest, hasCallerPinnedScope,
+			); negotiated {
+				actionScope = updatedScope
+				hasExplicitTaskAuth = true
+				h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
+				loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
+				taskProgress.UpdateScope(actionScope)
 			}
 			if batchPE := h.validateToolBatchBeforeExecution(sessionID, actionScope, parsedOutput.ToolCalls); batchPE != nil {
 				isScopeRejection := strings.Contains(batchPE.FormattedMessage, "ACTION_OUT_OF_SCOPE") || strings.Contains(batchPE.FormattedMessage, "TARGET_OUT_OF_SCOPE") || strings.Contains(batchPE.FormattedMessage, "ACTION_SCOPE_EXPIRED")
@@ -3030,13 +3005,48 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				break
 			}
 
-			// Autonomous evidence continuation when host tool receipts prove recoverable
-			// truncation shortfall (fetch_web_request truncated with more items available) or
-			// unverified search_web constraints before any structured follow-up has been attempted.
-			// Placed before actionRequired early-exit so action turns with truncated payloads
-			// autonomously paginate/recover rather than stopping prematurely.
-			// Strictly bounded (max 2 nudges, zero impact on casual/tool-free turns, halts on no progress).
-			if len(executedToolCalls) > 0 && !executedToolCalls[len(executedToolCalls)-1].IsError && autonomousEvidenceNudges < 2 && turn < runConfig.MaxTurns {
+			// Phases: Observe -> Verify -> Adapt via OrchestratorV2 + DiagnosticPivotEngine
+			// (falls back to bounded legacy continuation when LegacyMode kill-switch is enabled).
+			// Strictly bounded, progress-gated, zero impact on casual chat, NEVER retries UNKNOWN_OUTCOME.
+			if !orch.LegacyMode && turn < runConfig.MaxTurns {
+				curReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
+				curLedger := BuildHostStructuredEvidenceLedger(curReceipts)
+				pivotDec := orch.VerifyAndAdapt(h, DiagnosticPivotInput{
+					SessionID:         sessionID,
+					Turn:              turn,
+					MaxTurns:          runConfig.MaxTurns,
+					PermissionMode:    h.GetPermissionMode(),
+					ActiveScope:       actionScope,
+					HostCeiling:       taskAuth.HostCeiling,
+					GoalLedger:        goalLedger,
+					Receipts:          curReceipts,
+					ExecutedToolCalls: executedToolCalls,
+					StructuredLedger:  curLedger,
+					HaltedUncertain:   haltedUncertain,
+				})
+				if pivotDec.ShouldContinue && strings.TrimSpace(pivotDec.NudgeMessage) != "" {
+					autonomousEvidenceNudges++
+					latestAssistantText = ""
+					truncatedResponseParts = nil
+					h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "orchestrator_v2_diagnostic_pivot", "pivot": string(pivotDec.Pivot)})
+					h.emit("status", sessionID, "OrchestratorV2 adapting strategy based on host evidence...")
+					if strings.TrimSpace(parsedOutput.ContentText) != "" {
+						history.Add(map[string]any{
+							"role":             "assistant",
+							"content":          parsedOutput.ContentText,
+							"_transient_nudge": true,
+							"_provenance":      "runtime_internal",
+						})
+					}
+					history.Add(map[string]any{
+						"role":             "user",
+						"content":          pivotDec.NudgeMessage,
+						"_transient_nudge": true,
+						"_provenance":      "runtime_internal",
+					})
+					continue
+				}
+			} else if orch.LegacyMode && len(executedToolCalls) > 0 && !executedToolCalls[len(executedToolCalls)-1].IsError && autonomousEvidenceNudges < 2 && turn < runConfig.MaxTurns {
 				curReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 				if hasUnknownOutcomeReceipt(curReceipts) {
 					// Strictly NEVER continue or retry automatically after an UNKNOWN_OUTCOME mutation.
@@ -3085,12 +3095,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 								"role":             "assistant",
 								"content":          parsedOutput.ContentText,
 								"_transient_nudge": true,
+								"_provenance":      "runtime_internal",
 							})
 						}
 						history.Add(map[string]any{
 							"role":             "user",
 							"content":          nudgeMsg,
 							"_transient_nudge": true,
+							"_provenance":      "runtime_internal",
 						})
 						continue
 					}
@@ -3104,10 +3116,22 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				if planExecutionRequest {
 					hasEvidence = plan.CurrentStep >= len(plan.Steps) && hasEvidence
 				}
-				if responseText != "" && hasEvidence {
+				inspectionUncertainHalt := !contract.RequiresDeliverableArtifact &&
+					!contract.RequiresStateMutation &&
+					(IsHaltedUncertainReason(evidenceReason) ||
+						strings.Contains(evidenceReason, "HALTED_UNCERTAIN") ||
+						(strings.Contains(evidenceReason, "REJECTED_EXECUTION_BOUNDARY_UNVERIFIED") &&
+							strings.Contains(evidenceReason, "ExecutionEvidenceVerified=true")))
+				if responseText != "" && (hasEvidence || inspectionUncertainHalt) {
 					verdictLog := fmt.Sprintf("ACCEPTED (actionRequired=true, %s)", evidenceReason)
-					if IsHaltedUncertainReason(evidenceReason) {
+					if IsHaltedUncertainReason(evidenceReason) || strings.Contains(evidenceReason, "HALTED_UNCERTAIN") {
 						haltedUncertain = true
+						verdictLog = evidenceReason
+					} else if inspectionUncertainHalt {
+						// Do NOT enter a futile model retry loop when read/inspection contract evidence passed
+						// (ExecutionEvidenceVerified=true) and only the host execution boundary is unverified;
+						// halt cleanly with preserved answer and honest Accepted=false verdict.
+						incompleteRecoveryReason = evidenceReason
 						verdictLog = evidenceReason
 					} else {
 						naturalCompletion = true
@@ -3461,7 +3485,18 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 
 		// Thực thi Tool Calls theo phân đoạn song song / tuần tự an toàn (TTG OmniCore)
 		h.observeERTBShadowTurn(sessionID, turn, runConfig, workspaceRoot, parsedOutput)
-		toolSegments := PlanToolBatchSegments(parsedOutput.ToolCalls, workspaceRoot)
+		executableCalls, shadowSuppressed := orch.SuppressShadowReplayMutations(h, turn, parsedOutput.ToolCalls)
+		for _, sup := range shadowSuppressed {
+			supRec := BuildExecutionReceipt(sup, h.capManager)
+			sup.Receipt = &supRec
+			executedToolCalls = append(executedToolCalls, sup)
+			history.Add(map[string]any{
+				"role":         "tool",
+				"tool_call_id": sup.ID,
+				"content":      sup.Result,
+			})
+		}
+		toolSegments := PlanToolBatchSegments(executableCalls, workspaceRoot)
 		var executedBatchNames []string
 		var skippedBatchNames []string
 		var haltedUnknownBatchNames []string
@@ -4095,6 +4130,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 
 		postBatchReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
+		orch.Transition(turn, PhaseObserve, fmt.Sprintf("executed=%d receipts=%d", len(executedBatchNames), len(postBatchReceipts)))
 		var validatedToolNames []string
 		for _, tc := range parsedOutput.ToolCalls {
 			validatedToolNames = append(validatedToolNames, tc.Name)
@@ -4523,50 +4559,39 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	hostReport := BuildHostAuthoritativeReport(turnReceipts, userGoal, finalAnswer)
 	if hostReport != nil {
 		plan.AuthoritativeReport = hostReport
-		finalAnswer = hostReport.ComposedFinalAnswer
 	}
 	structuredLedger := BuildHostStructuredEvidenceLedger(turnReceipts)
 	if structuredLedger != nil {
 		plan.StructuredEvidence = structuredLedger
-		// Keep evidence structured for the Inspector; only append anti-fabrication notice
-		// when host receipts detect an actual truncation/count shortfall (never on casual chat).
-		if !conversationalFastPath && hostReport == nil && structuredLedger.NeedsHostEvidenceDisclosure() {
-			if disclosure := RenderHostStructuredEvidenceDisclosure(structuredLedger, userGoal, finalAnswer); disclosure != "" {
-				finalAnswer = strings.TrimRight(finalAnswer, "\n") + disclosure
-			}
-		}
 	}
-	finalVerdict := EvaluateCompletionVerdict(contract, actionScope, turnReceipts, finalAnswer)
-	goalLedgerPartial := false
-	goalLedgerPartialReason := ""
+
+	// Phase: Complete — Single Unified CompletionEvaluator reconciling GoalLedger,
+	// CompletionContract, CompletionVerdict, Host-Rendered Report, Plan, and Checkpoint.
+	unifiedCompletion := orch.FinalizeCompletion(lastTurn, UnifiedCompletionInput{
+		SessionID:                sessionID,
+		UserGoal:                 userGoal,
+		FinalAnswer:              finalAnswer,
+		WorkspaceRoot:            workspaceRoot,
+		ConversationalFastPath:   conversationalFastPath,
+		Contract:                 contract,
+		Scope:                    actionScope,
+		Receipts:                 turnReceipts,
+		ExecutedToolCalls:        executedToolCalls,
+		GoalLedger:               goalLedger,
+		Todos:                    h.sessions.todoItems(sessionID),
+		StructuredLedger:         structuredLedger,
+		HostReport:               hostReport,
+		HaltedUncertain:          haltedUncertain,
+		TurnBudgetExhausted:      turnBudgetExhausted,
+		IncompleteRecoveryReason: incompleteRecoveryReason,
+		HasCallError:             hasCallError,
+	})
+	finalAnswer = unifiedCompletion.FinalAnswer
+	finalVerdict := unifiedCompletion.Verdict
 	if goalLedger != nil {
-		if len(turnReceipts) > 0 || structuredLedger != nil {
-			goalLedger.RecordTurnEvidence(turnReceipts, structuredLedger, workspaceRoot, finalVerdict.Accepted)
-		}
-		goalLedger.SyncFromTodos(h.sessions.todoItems(sessionID))
 		h.sessions.setGoalLedger(sessionID, goalLedger)
 		if goalLedger.ActiveGoal != nil || len(goalLedger.ArchivedGoals) > 0 || len(goalLedger.History) > 0 {
 			plan.GoalLedger = CloneGoalLedger(goalLedger)
-		}
-		// M3 Closure: Completion State Consistency across GoalLedger, CompletionVerdict,
-		// Plan.TaskCompleted, Plan.TaskStatus, and resumable checkpoints.
-		if !conversationalFastPath && goalLedger.ActiveGoal != nil && !goalLedger.ActiveGoal.IsConversational() && goalLedger.ActiveGoal.Status == GoalStatusPartial {
-			goalLedgerPartial = true
-			if goalLedger.ActiveGoal.Constraints.TargetCount > 0 && goalLedger.ActiveGoal.VerifiedCount < goalLedger.ActiveGoal.Constraints.TargetCount {
-				goalLedgerPartialReason = fmt.Sprintf("GOAL_LEDGER_PARTIAL(%d/%d verified)", goalLedger.ActiveGoal.VerifiedCount, goalLedger.ActiveGoal.Constraints.TargetCount)
-			} else {
-				goalLedgerPartialReason = "GOAL_LEDGER_PARTIAL(open_obligations_remaining)"
-			}
-			if finalVerdict.Accepted {
-				finalVerdict.Accepted = false
-				finalVerdict.ConstraintSatisfaction = ConstraintSatisfactionPartialUnverified
-				finalVerdict.VerificationCoverage = VerificationCoveragePartialUnverifiedEvidence
-				if strings.TrimSpace(finalVerdict.Reason) != "" {
-					finalVerdict.Reason += " | " + goalLedgerPartialReason
-				} else {
-					finalVerdict.Reason = goalLedgerPartialReason
-				}
-			}
 		}
 	}
 	if cs := history.CompactionState(); cs != nil && (cs.CompactionCount > 0 || cs.Revision > 0) {
@@ -4590,40 +4615,14 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	plan.Thinking = finalThinking
 	plan.ToolCalls = executedToolCalls
 	plan.Artifacts = runArtifactOrder
-	plan.ExecutionEvidenceVerified = finalVerdict.ExecutionEvidenceVerified && len(executedToolCalls) > 0
+	plan.ExecutionEvidenceVerified = unifiedCompletion.ExecutionEvidenceVerified
 	plan.SemanticQuality = finalVerdict.SemanticQuality
 	plan.VerificationCoverage = finalVerdict.VerificationCoverage
-	plan.UnknownOutcome = haltedUncertain || finalVerdict.UnknownOutcome
-	if plan.UnknownOutcome {
-		plan.TaskStatus = "HALTED_UNCERTAIN"
-		plan.TaskCompleted = false
-		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateUnknownOutcome, "HALTED_UNCERTAIN", 0, 0, false))
-	} else if turnBudgetExhausted {
-		plan.TaskStatus = "BUDGET_EXHAUSTED"
-		plan.TaskCompleted = false
-		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateBudgetExhausted, "TURN_BUDGET_EXHAUSTED", 0, 0, false))
-	} else if incompleteRecoveryReason != "" {
-		plan.TaskStatus = "INCOMPLETE"
-		plan.TaskCompleted = false
-		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateInterrupted, "INCOMPLETE:"+incompleteRecoveryReason, 0, 0, false))
-	} else if hasCallError {
-		plan.TaskStatus = "FAILED"
-		plan.TaskCompleted = false
-		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateFailed, "FAILED", 0, 0, false))
-	} else if goalLedgerPartial {
-		plan.TaskStatus = "PARTIAL"
-		plan.TaskCompleted = false
-		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStatePaused, goalLedgerPartialReason, 0, 0, false))
-	} else if !finalVerdict.Accepted {
-		plan.TaskStatus = "INCOMPLETE_UNVERIFIED"
-		plan.TaskCompleted = false
-		_ = h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateInterrupted, "INCOMPLETE_UNVERIFIED", 0, 0, false))
-	} else {
-		plan.TaskStatus = "COMPLETED"
-		plan.TaskCompleted = true
-		if cpErr := h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(TaskStateCompleted, "", 0, 0, false)); cpErr != nil {
-			return plan, cpErr
-		}
+	plan.UnknownOutcome = unifiedCompletion.UnknownOutcome
+	plan.TaskStatus = unifiedCompletion.TaskStatus
+	plan.TaskCompleted = unifiedCompletion.TaskCompleted
+	if cpErr := h.saveResumableCheckpointWithSnapshot(buildCheckpointSnap(unifiedCompletion.CheckpointStatus, unifiedCompletion.CheckpointReason, 0, 0, false)); cpErr != nil && unifiedCompletion.TaskCompleted {
+		return plan, cpErr
 	}
 
 	pureComputeCalls := 0
@@ -4672,6 +4671,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		"prompt_projection_mode":     promptProjection.ProjectionMode,
 		"prompt_cache_prefix_sha256": promptProjection.CachePrefixSHA256,
 		"prompt_prefix_tokens":       promptProjection.EstimatedPrefixTokens,
+		"orchestrator_version":       orch.VersionLabel(),
+		"orchestrator_phases":        orch.PhaseSequence(),
+		"orchestrator_trace_count":   len(orch.Trace),
+		"shadow_replay":              orch.ShadowReplay,
 	}
 	plan.ReasoningTelemetry = reasoningTel
 	h.emit("assistant_reasoning_telemetry", sessionID, reasoningTel)

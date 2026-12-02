@@ -15,6 +15,79 @@ import (
 // Reconstruct only proven child artifacts from the existing persisted Plan.
 // Missing historic receipts stay unknown. The delegation ledger remains owner.
 func (s *assistantService) recordDelegationEvidence(ctx context.Context, rec sqlite.IDEDelegation) {
+	// Async handoff (wait=false): record explicit running state so receiptEffectOutcome
+	// knows the child was cleanly launched (verified stays false until awaited via task_status!).
+	if rec.State == "RUNNING" && strings.TrimSpace(rec.Child) != "" {
+		capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+			TaskID:        rec.Child,
+			TaskState:     "running",
+			AttemptID:     rec.Child,
+			WorkspaceRoot: rec.Workspace,
+		})
+		return
+	}
+	// Deterministic zero-mutation child failure (FAILED/UNVERIFIED with 0 mutating tool calls
+	// and UnknownOutcome==false): record failed_no_effect so repair workflows can recover cleanly
+	// without masking uncertain side effects (INTERRUPTED_UNKNOWN or mutated failures stay unknown).
+	if (rec.State == "FAILED" || rec.State == "UNVERIFIED") && strings.TrimSpace(rec.Child) != "" {
+		db, release, err := s.app.database()
+		if err != nil {
+			return
+		}
+		messages, mErr := db.GetMessages(rec.Child)
+		release()
+		if mErr != nil {
+			return
+		}
+		// Inspect all persisted child messages: if ANY persisted plan had UnknownOutcome or
+		// executed a non-read tool call, fail closed and leave outcome unknown.
+		sawPersistedPlan := false
+		for i := len(messages) - 1; i >= 0; i-- {
+			m := messages[i]
+			if strings.TrimSpace(m.ToolCallsJSON) == "" {
+				continue
+			}
+			var failedPlan agent.Plan
+			if json.Unmarshal([]byte(m.ToolCallsJSON), &failedPlan) != nil {
+				continue
+			}
+			sawPersistedPlan = true
+			if failedPlan.UnknownOutcome {
+				return
+			}
+			for _, tc := range failedPlan.ToolCalls {
+				effs := capabilities.ResolveToolCallEffects(s.app.capManager, tc.Name, tc.Arguments)
+				for _, ef := range effs {
+					if ef != capabilities.EffectRead {
+						return // Child attempted mutation -> keep fail-closed unknown!
+					}
+				}
+			}
+		}
+		// When child failed cleanly without any persisted mutating tool calls (e.g. returned text
+		// with 0 edits), confirm stored supervision envelope also reports 0 artifacts/files changed
+		// and no UNKNOWN_OUTCOME before recording failed_no_effect.
+		zeroMutationConfirmed := sawPersistedPlan
+		if !zeroMutationConfirmed && strings.HasPrefix(strings.TrimSpace(rec.Result), "{") {
+			var env struct {
+				Evidence *childCompletionEvidence `json:"evidence"`
+			}
+			if json.Unmarshal([]byte(rec.Result), &env) == nil && env.Evidence != nil &&
+				!env.Evidence.ArtifactsVerified && len(env.Evidence.FilesChanged) == 0 &&
+				!strings.Contains(strings.ToUpper(env.Evidence.FailureReason), "UNKNOWN_OUTCOME") {
+				zeroMutationConfirmed = true
+			}
+		}
+		if zeroMutationConfirmed {
+			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+				TaskID:        rec.Child,
+				TaskState:     "failed_no_effect",
+				AttemptID:     rec.Child,
+				WorkspaceRoot: rec.Workspace,
+			})
+		}
+		return
+	}
 	if rec.State != "SUCCEEDED" {
 		return
 	}

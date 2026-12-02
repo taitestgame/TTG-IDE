@@ -843,10 +843,13 @@ func (h *AgentRuntime) authorizeToolExecutionWithManager(ctx context.Context, se
 
 	activeScope, hasActiveScope := ctx.Value(actionScopeContextKey{}).(ActionScope)
 	explicitApprovalGate := len(hostRequiresAuth) > 0 && hostRequiresAuth[0]
-	if hasActiveScope && activeScope.Enforced && activeScope.TaskGrantApproved && !explicitApprovalGate {
+	if hasActiveScope && activeScope.Enforced && activeScope.TaskGrantApproved {
 		// M4 P0 Grant Integrity: TaskGrantApproved NEVER globally overrides RequireApprovalFor
 		// or capabilities that were not explicitly approved by a host task grant!
 		effects := capabilities.ResolveToolCallEffects(manager, toolName, args)
+		if explicitApprovalGate && len(effects) == 0 && (toolName == "edit_file" || toolName == "write_file") {
+			effects = []EffectKind{EffectFileWrite}
+		}
 		blockedByApprovalGate := false
 		for _, eff := range effects {
 			if activeScope.RequireApprovalFor[eff] {

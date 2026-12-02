@@ -1588,7 +1588,15 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			}
 
 			if roBoundary, active := capabilities.ReadOnlyProjectBoundaryFromContext(ctx); active {
-				inPipe, waitFn, cFn, isoErr := startReadOnlyProjectProcess(taskCtx, cmd, outputCapture, roBoundary.ProjectRoot, roBoundary.AllowedScratchDir, roBoundary.AllowedOutputFile)
+				// Pure-Go verified hermeticGoTest needs zero scratch write access; drop AllowedScratchDir
+				// so Assistant and Vibe share identical hermetic isolation (tighter security, closes FI_01/FI_14).
+				effectiveScratch := roBoundary.AllowedScratchDir
+				effectiveOutFile := roBoundary.AllowedOutputFile
+				if hermeticGoTest {
+					effectiveScratch = ""
+					effectiveOutFile = ""
+				}
+				inPipe, waitFn, cFn, isoErr := startReadOnlyProjectProcess(taskCtx, cmd, outputCapture, roBoundary.ProjectRoot, effectiveScratch, effectiveOutFile)
 				if isoErr != nil {
 					cancel()
 					releaseTaskSlot()
@@ -1602,8 +1610,8 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				lowMICWait = waitFn
 				lowMICCleanup = cFn
 				enforcedLowMIC = true
-				hermeticNoScratch := hermeticGoTest && strings.TrimSpace(roBoundary.AllowedScratchDir) == ""
-				expHermetic := candidateExperimentHermetic && strings.TrimSpace(roBoundary.AllowedScratchDir) == ""
+				hermeticNoScratch := hermeticGoTest && strings.TrimSpace(effectiveScratch) == ""
+				expHermetic := candidateExperimentHermetic && strings.TrimSpace(effectiveScratch) == ""
 				kind := "windows_low_integrity_readonly_project"
 				if expHermetic {
 					kind = "windows_low_integrity_hermetic_go_experiment"

@@ -2787,6 +2787,10 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 		verified = false
 		meta["unverified_reason"] = "BACKGROUND_SUBAGENT_NOT_COMPLETED"
 	}
+	if verified && call.hostEvidence != nil && strings.EqualFold(strings.TrimSpace(call.hostEvidence.TaskState), "failed_no_effect") {
+		verified = false
+		meta["unverified_reason"] = "DELEGATED_CHILD_FAILED_NO_EFFECT"
+	}
 
 	// Fail-closed for file-mutation receipts: require concrete canonical target, postimage hash, and session/task lineage.
 	if verified && receiptRequiresFileArtifactProofByTool(canonical, effects) {
@@ -3107,6 +3111,24 @@ func HasCompletionEvidence(receipts []ExecutionReceipt) bool {
 		resolved := false
 		_, _, _, _, recHasTarget := canonicalReceiptIdentity(rec)
 		recIsFileWrite := receiptRequiresFileArtifactProof(rec)
+		if rec.CanonicalID == "ide_control" && rec.Metadata != nil && rec.Metadata["unverified_reason"] == "BACKGROUND_SUBAGENT_NOT_COMPLETED" {
+			wantChild := strings.TrimSpace(rec.Metadata["delegated_task_id"])
+			for offset, later := range receipts[i+1:] {
+				if !later.Success || !later.Verified || later.CanonicalID != "ide_control" || !receiptSameTaskLineage(rec, later) {
+					continue
+				}
+				if wantChild != "" && strings.TrimSpace(later.Metadata["delegated_task_id"]) == wantChild &&
+					strings.EqualFold(strings.TrimSpace(later.Metadata["delegated_task_state"]), "completed") &&
+					isReceiptArtifactFresh(later, receipts[i+1+offset+1:]) {
+					resolved = true
+					break
+				}
+			}
+			if !resolved {
+				return false
+			}
+			continue
+		}
 		for offset, later := range receipts[i+1:] {
 			if !later.Success || !later.Verified || !receiptSameTaskLineage(rec, later) {
 				continue
@@ -3764,7 +3786,9 @@ func verifyCompletionContract(contract CompletionContract, scope ActionScope, re
 		for _, rec := range receipts {
 			action, _ := rec.Arguments["action"].(string)
 			goal, _ := rec.Arguments["goal"].(string)
-			if rec.Success && rec.Verified && rec.CanonicalID == "ide_control" && action == "run_task" && strings.TrimSpace(goal) != "" {
+			if rec.Success && rec.Verified && rec.CanonicalID == "ide_control" &&
+				((action == "run_task" && strings.TrimSpace(goal) != "") ||
+					(action == "task_status" && rec.Metadata != nil && strings.TrimSpace(rec.Metadata["delegated_task_id"]) != "")) {
 				matched = true
 				break
 			}
@@ -4015,11 +4039,14 @@ func hasVerifiedObjectiveStateChange(contract CompletionContract, scope ActionSc
 		}
 		if lowerID == "ide_control" {
 			action, _ := rec.Arguments["action"].(string)
-			if strings.EqualFold(action, "run_task") {
-				sawDelegation = true
+			if strings.EqualFold(action, "run_task") || strings.EqualFold(action, "task_status") {
+				if strings.EqualFold(action, "run_task") {
+					sawDelegation = true
+				}
 				if raw := rec.Metadata["delegated_artifacts"]; raw != "" {
 					var files map[string]string
 					if json.Unmarshal([]byte(raw), &files) == nil && len(files) > 0 && isReceiptArtifactFresh(rec, receipts[i+1:]) {
+						sawDelegation = true
 						for relPath := range files {
 							recordProjectTarget(relPath)
 						}

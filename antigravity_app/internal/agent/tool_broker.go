@@ -365,8 +365,10 @@ func mergeGrantedScopePreservingRestrictions(
 		merged.ApprovedCapabilities[CapAgentDelegation] = true
 	}
 
-	// Preserve RequireApprovalFor: union any approval requirements from granted/hostCeiling
-	// and NEVER clear RequireApprovalFor for effects outside newlyGranted!
+	// Preserve RequireApprovalFor: union approval requirements from hostCeiling/base/granted,
+	// clearing ONLY effects covered by newlyGranted capabilities when granted.TaskGrantApproved
+	// is true AND granted itself did not keep RequireApprovalFor on that effect.
+	// Any ungranted capability sharing an effect remains independently blocked by ApprovedCapabilities in tools.go.
 	if len(base.RequireApprovalFor) > 0 || len(granted.RequireApprovalFor) > 0 || len(hostCeiling.RequireApprovalFor) > 0 {
 		reqApp := make(map[EffectKind]bool)
 		for eff, req := range hostCeiling.RequireApprovalFor {
@@ -379,6 +381,23 @@ func mergeGrantedScopePreservingRestrictions(
 				reqApp[eff] = true
 			}
 		}
+		if granted.TaskGrantApproved {
+			for _, c := range newlyGranted {
+				if !merged.ApprovedCapabilities[c] {
+					continue
+				}
+				switch c {
+				case CapProjectWrite, CapScratchWrite:
+					delete(reqApp, EffectFileWrite)
+				case CapCommandExec, CapDesktopControl:
+					delete(reqApp, EffectSystem)
+				case CapExternalMutation:
+					delete(reqApp, EffectExternal)
+				case CapScheduleWrite:
+					delete(reqApp, EffectSchedule)
+				}
+			}
+		}
 		for eff, req := range granted.RequireApprovalFor {
 			if req {
 				reqApp[eff] = true
@@ -386,6 +405,8 @@ func mergeGrantedScopePreservingRestrictions(
 		}
 		if len(reqApp) > 0 {
 			merged.RequireApprovalFor = reqApp
+		} else {
+			merged.RequireApprovalFor = nil
 		}
 	}
 

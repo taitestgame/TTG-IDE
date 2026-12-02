@@ -1380,19 +1380,22 @@ func (l *GoalLedger) RecordTurnEvidence(receipts []ExecutionReceipt, evidenceLed
 	// 3. Re-evaluate ALL observed resources against current goal constraints.
 	ReevaluateGoalEvidence(g, refTime)
 
-	// 4. Transition GoalStatus truthfully:
+	// 4. Transition GoalStatus truthfully without overwriting BLOCKED/CANCELLED/SUPERSEDED
+	//    on unrelated read-only receipts:
 	//    - TargetCount > 0 requires BOTH VerifiedCount >= TargetCount AND allMandatoryObligationsSatisfied(g) AND verdictAccepted!
 	//    - TargetCount == 0 requires verdictAccepted && hasVerifiedAnyTool && allMandatoryObligationsSatisfied(g).
-	if g.Constraints.TargetCount > 0 {
-		if g.VerifiedCount >= g.Constraints.TargetCount && allMandatoryObligationsSatisfied(g) && verdictAccepted {
+	if g.Status != GoalStatusBlocked && g.Status != GoalStatusCancelled && g.Status != GoalStatusSuperseded {
+		if g.Constraints.TargetCount > 0 {
+			if g.VerifiedCount >= g.Constraints.TargetCount && allMandatoryObligationsSatisfied(g) && verdictAccepted {
+				g.Status = GoalStatusCompleted
+			} else if g.VerifiedCount > 0 || g.ObservedCount > 0 || hasVerifiedAnyTool {
+				g.Status = GoalStatusPartial
+			}
+		} else if verdictAccepted && hasVerifiedAnyTool && allMandatoryObligationsSatisfied(g) {
 			g.Status = GoalStatusCompleted
-		} else if g.VerifiedCount > 0 || g.ObservedCount > 0 || hasVerifiedAnyTool {
+		} else if hasVerifiedAnyTool || g.ObservedCount > 0 {
 			g.Status = GoalStatusPartial
 		}
-	} else if verdictAccepted && hasVerifiedAnyTool && allMandatoryObligationsSatisfied(g) {
-		g.Status = GoalStatusCompleted
-	} else if hasVerifiedAnyTool || g.ObservedCount > 0 {
-		g.Status = GoalStatusPartial
 	}
 
 	recomputeGoalStatusAndObligations(g)

@@ -243,12 +243,43 @@ func receiptHasFileWriteEffect(effects []agent.EffectKind) bool {
 	return false
 }
 
+// nilContractGoalRequiresEdit is used ONLY when a legacy direct caller invokes
+// evaluateChildCompletion with plan.CompletionContract == nil. Runtime executions
+// ALWAYS propagate a structured CompletionContract (see contractRequiresProjectEdit).
+func nilContractGoalRequiresEdit(goal string) bool {
+	low := strings.ToLower(strings.TrimSpace(goal))
+	if low == "" {
+		return false
+	}
+	for _, ro := range []string{"only analyze", "analyze only", "read-only", "read only", "explain only", "inspect only", "just explain"} {
+		if strings.Contains(low, ro) {
+			return false
+		}
+	}
+	if strings.HasPrefix(low, "analyze ") || strings.HasPrefix(low, "explain ") || strings.HasPrefix(low, "inspect ") || strings.HasPrefix(low, "review ") {
+		return false
+	}
+	for _, mut := range []string{"fix ", "edit ", "modify ", "update ", "patch ", "implement ", "refactor ", "repair ", "sửa ", "chỉnh sửa "} {
+		if strings.Contains(low, mut) {
+			return true
+		}
+	}
+	return false
+}
+
 func evaluateChildCompletion(goal string, plan *agent.Plan, runErr error, text string) (string, childCompletionEvidence) {
 	var contract *agent.CompletionContract
 	if plan != nil {
 		contract = plan.CompletionContract
 	}
 	requiresEdit := contractRequiresProjectEdit(contract)
+	if contract == nil {
+		effGoal := strings.TrimSpace(goal)
+		if effGoal == "" && plan != nil {
+			effGoal = strings.TrimSpace(plan.Goal)
+		}
+		requiresEdit = nilContractGoalRequiresEdit(effGoal)
+	}
 	gateCmd := ""
 	if contract != nil {
 		gateCmd = strings.TrimSpace(contract.GateCommand)

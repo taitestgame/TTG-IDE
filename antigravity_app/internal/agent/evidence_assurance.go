@@ -71,8 +71,19 @@ func receiptEffectOutcome(call ToolCall, effects []EffectKind, evidence []capabi
 		if call.hostEvidence.MemoryCandidate != nil {
 			return capabilities.OutcomeNoEffect
 		}
-		if call.hostEvidence.TaskID != "" && call.hostEvidence.TaskState != "running" && call.hostEvidence.TaskState != "failed" {
-			return capabilities.OutcomeNoEffect
+		if call.hostEvidence.TaskID != "" {
+			if call.hostEvidence.TaskState == "failed_no_effect" {
+				return capabilities.OutcomeFailed
+			}
+			if call.hostEvidence.TaskState == "running" {
+				// Async handoff launch itself is non-mutating until awaited; BuildExecutionReceipt
+				// sets verified=false (BACKGROUND_SUBAGENT_NOT_COMPLETED) so completion STILL
+				// strictly requires a subsequent verified task_status receipt for the same TaskID!
+				return capabilities.OutcomeNoEffect
+			}
+			if call.hostEvidence.TaskState != "failed" {
+				return capabilities.OutcomeNoEffect
+			}
 		}
 	}
 	return capabilities.OutcomeUnknown
