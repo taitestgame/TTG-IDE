@@ -171,3 +171,38 @@ func TestFinalTask4_FinalResponseSummaryRecoveryWithoutReplay(t *testing.T) {
 		t.Fatalf("expected write_file executed and succeeded exactly once (no replay), got %d", writeCount)
 	}
 }
+
+func TestNativeProviderDeadlineKeepsVerifiedProgress(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "report.txt"), []byte("known result\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			writeSSENativeToolCall(w, "read1", "read_file", map[string]any{"path": "report.txt"})
+			return
+		}
+		select {
+		case <-r.Context().Done():
+		case <-stop:
+		}
+	}))
+	defer srv.Close()
+	defer close(stop)
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	cfg := app.agentRuntime.GetConfig()
+	cfg.Timeouts.RequestSeconds = 1
+	plan, err := app.assistant().executeConfigured(context.Background(), "asst_timeout_progress", "Read report.txt and tell me what you find.", nil, &cfg)
+	if err != nil || plan == nil {
+		t.Fatalf("expected partial result, got %v", err)
+	}
+	if plan.TaskCompleted || plan.TaskStatus != "PARTIAL" || plan.ProviderFailure == nil || !strings.Contains(plan.Answer, "read_file") {
+		t.Fatalf("provider deadline did not preserve verified progress: status=%q answer=%q", plan.TaskStatus, plan.Answer)
+	}
+	if len(plan.ToolCalls) != 1 || plan.ToolCalls[0].Receipt == nil || !plan.ToolCalls[0].Receipt.Verified {
+		t.Fatalf("missing verified read receipt after provider deadline: %#v", plan.ToolCalls)
+	}
+}

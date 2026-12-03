@@ -54,6 +54,11 @@ func (t sessionTools) Definitions() []nh.Message {
 
 type nativeStoreKey struct{}
 
+type nativeProviderFailure struct{ cause error }
+
+func (e *nativeProviderFailure) Error() string { return e.cause.Error() }
+func (e *nativeProviderFailure) Unwrap() error { return e.cause }
+
 type nativeSessionModel struct {
 	host            *AgentRuntime
 	cfg             AgentRuntimeConfig
@@ -156,7 +161,7 @@ func (m nativeSessionModel) completeRoute(ctx context.Context, history, tools []
 		return nil, "", errors.Join(err, nh.ErrSynthesisOnly)
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, "", &nativeProviderFailure{cause: err}
 	}
 	if out == nil {
 		return nil, "", errors.New("empty provider response")
@@ -496,20 +501,52 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if resumed != nil {
 		cfg.FallbackModels = nil
 	}
-	answer, err := core.Turn(ctx, id, input, &nativeSessionModel{h, cfg, id, system}, tools, cfg.MaxTurns)
+	model := &nativeSessionModel{h, cfg, id, system}
+	answer, err := core.Turn(ctx, id, input, model, tools, cfg.MaxTurns)
 	var limited *providerRateLimitError
-	if errors.Is(err, nh.ErrBudget) || errors.As(err, &limited) && len(plan.ToolCalls) > 0 {
+	var provider *nativeProviderFailure
+	taskDeadline := errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
+	providerFailed := errors.As(err, &provider) && !errors.Is(err, context.Canceled) && !errors.Is(err, nh.ErrSynthesisOnly)
+	if plan.UnknownOutcome {
+		plan.StopReason = "UNKNOWN_OUTCOME"
+		plan.TaskStatus = "HALTED_UNCERTAIN"
+	}
+	if providerFailed {
+		plan.ProviderFailure = &ProviderFailureDetails{
+			Provider: model.cfg.ProviderID, Reason: classifyModelError(err).label,
+			Message: "The model request did not complete.", StopReason: "PROVIDER_FAILURE",
+		}
+		var status *ProviderError
+		if errors.As(err, &status) {
+			plan.ProviderFailure.HTTPStatus = status.HTTPStatus
+		}
+	}
+	exhausted := errors.Is(err, nh.ErrBudget)
+	if !plan.UnknownOutcome && (exhausted || (taskDeadline || providerFailed) && len(plan.ToolCalls) > 0) {
 		var evidence []string
+		seen := map[string]bool{}
 		for _, call := range plan.ToolCalls {
 			if r := call.Receipt; r != nil && r.Verified && r.Success {
-				evidence = append(evidence, fmt.Sprintf("%s %s (%s)", r.CanonicalID, r.CanonicalTarget, r.Outcome))
+				line := fmt.Sprintf("%s %s (%s)", r.CanonicalID, r.CanonicalTarget, r.Outcome)
+				if !seen[line] {
+					evidence = append(evidence, line)
+					seen[line] = true
+				}
 			}
 		}
-		answer = "Task incomplete: the model request budget was reached."
-		plan.StopReason = StopResearchBudget
-		if limited != nil {
-			answer = "Task incomplete: " + limited.Error()
+		switch {
+		case exhausted:
+			answer = "Task incomplete: the model request budget was reached."
+			plan.StopReason = StopResearchBudget
+		case taskDeadline:
+			answer = "The task deadline passed before the final answer."
+			plan.StopReason = "TASK_DEADLINE"
+		case errors.As(err, &limited):
+			answer = "The provider rate limit blocked the final answer."
 			plan.StopReason = "PROVIDER_RATE_LIMITED"
+		default:
+			answer = "The model request ended before a final answer was available."
+			plan.StopReason = "PROVIDER_FAILURE"
 		}
 		if len(evidence) > 0 {
 			answer += "\nVerified operations:\n" + strings.Join(evidence, "\n")
