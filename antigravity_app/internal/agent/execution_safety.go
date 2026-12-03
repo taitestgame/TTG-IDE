@@ -2,12 +2,15 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"ttgide/internal/capabilities"
 )
+
+var errOperationReconciliation = errors.New("UNKNOWN_OUTCOME: unresolved mutation blocks execution")
 
 type workerDepthKey struct{}
 
@@ -103,7 +106,7 @@ func (h *AgentRuntime) beginToolIntent(ctx context.Context, session string, tc T
 	keys, results := ReconcileAndLoadPersistedOps(ctx, manager, root, cfg.SessionDir, session, request)
 	for _, result := range results {
 		if strings.Contains(result, "[RECOVERY_HALT:UNKNOWN_OUTCOME]") {
-			return ctx, nil, "", fmt.Errorf("UNKNOWN_OUTCOME: unresolved mutation blocks execution: %s", result)
+			return ctx, nil, "", fmt.Errorf("%w: %s", errOperationReconciliation, result)
 		}
 	}
 	if keys[operation] {

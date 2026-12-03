@@ -70,9 +70,9 @@ func TestAssistantCanContinueWithUnresolvedMCPReceipt(t *testing.T) {
 	if err != nil || read == nil || len(read.ToolCalls) != 1 || read.ToolCalls[0].IsError || !strings.Contains(read.ToolCalls[0].Result, "flaky_query") {
 		t.Fatalf("read-only tool was unable to run, plan=%+v err=%v", read, err)
 	}
-	_, _ = app.assistant().execute(agent.WithRequestID(ctx, "retry"), session, "Run the query again", nil)
-	if modelRequests.Load() < 5 || dispatches.Load() != 1 {
-		t.Fatalf("unreconciled mutation escaped the WAL fence, requests=%d dispatches=%d", modelRequests.Load(), dispatches.Load())
+	retry, err := app.assistant().execute(agent.WithRequestID(ctx, "retry"), session, "Run the query again", nil)
+	if err == nil || retry == nil || !retry.UnknownOutcome || modelRequests.Load() < 5 || dispatches.Load() != 1 {
+		t.Fatalf("unreconciled mutation was not reported as blocked, requests=%d dispatches=%d err=%v", modelRequests.Load(), dispatches.Load(), err)
 	}
 }
 

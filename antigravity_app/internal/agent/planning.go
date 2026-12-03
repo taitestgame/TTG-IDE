@@ -1886,7 +1886,7 @@ func recordPreExecutionIntentContext(ctx context.Context, workspaceRoot, session
 	// have skipped a live owner or failed to persist its result.
 	for _, rec := range ledger.Records {
 		if rec.Status == OpStatusExecuting || rec.Status == OpStatusUnknownOutcome || rec.Status == "PENDING_EXECUTION" {
-			return "", fmt.Errorf("unresolved mutation blocks execution: operation %s is %s", rec.OperationID, rec.Status)
+			return "", fmt.Errorf("%w: operation %s is %s", errOperationReconciliation, rec.OperationID, rec.Status)
 		}
 	}
 	if existing, ok := ledger.Records[opKey]; ok && existing.Status != OpStatusFailed {

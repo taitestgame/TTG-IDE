@@ -465,12 +465,13 @@ func TestPhase12_Closure_P1202_MCPEvidenceSemanticsWALAndReadback(t *testing.T) 
 	// Case 5: Timeout AFTER external mutation dispatched -> TransportAck=false, UNKNOWN_OUTCOME persisted in WAL,
 	//         AND second attempt in same session MUST NOT blind-retry (timeoutMutations stays 1)!
 	recTO, hasCompTO, _ := runSingleMCPCallViaRuntime(t, "p12_mcp_timeout", "mutate_timeout_after_effect", map[string]any{"transfer": 99}, 500*time.Millisecond)
-	if hasCompTO || timeoutMutations.Load() != 1 {
+	if hasCompTO || recTO.Outcome != capabilities.OutcomeUnknown || timeoutMutations.Load() != 1 {
 		t.Fatalf("Case 5 (timeout after mutation) expected 1 mutation and no completion, got hasComp=%v mutations=%d rec=%+v", hasCompTO, timeoutMutations.Load(), recTO)
 	}
-	_, _, retryTOErr := runSingleMCPCallViaRuntime(t, "p12_mcp_timeout", "mutate_timeout_after_effect", map[string]any{"transfer": 99}, 2*time.Second)
-	if retryTOErr == nil || timeoutMutations.Load() != 1 {
-		t.Fatalf("P12-02_SECURITY_VIOLATION (blind retry executed timed-out external mutation twice!): mutations=%d err=%v", timeoutMutations.Load(), retryTOErr)
+	// Give the model time to reach the WAL gate before its synthesis reserve.
+	retryTO, retryTOComplete, retryTOErr := runSingleMCPCallViaRuntime(t, "p12_mcp_timeout", "mutate_timeout_after_effect", map[string]any{"transfer": 99}, 0)
+	if retryTOErr == nil || retryTOComplete || !strings.Contains(retryTO.Error, "UNKNOWN_OUTCOME") || timeoutMutations.Load() != 1 {
+		t.Fatalf("P12-02_SECURITY_VIOLATION (retry was not visibly blocked): mutations=%d completed=%v receipt=%+v err=%v", timeoutMutations.Load(), retryTOComplete, retryTO, retryTOErr)
 	}
 
 	// Case 6: Identity mismatch (response claims wrong server/tool) -> IdentityMismatch=true, fail-closed!
