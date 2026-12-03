@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -359,6 +361,13 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 	write("permission.go", "package parcel\n\nconst acceptanceMode = \"read-only\"\n")
 	write("parcel_test.go", "package parcel\n\nimport \"testing\"\n\nfunc TestEqualIsAllowed(t *testing.T) { if !IncludesWeight(12, 12) { t.Fatal(\"a parcel exactly at its limit should be allowed\") } }\n")
 
+	var suffix [9]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	label := "L-" + hex.EncodeToString(suffix[:])
+	write("manifest.txt", "Active delivery is bin-9. Archived bin-1 tag: OLD-14.\n")
+	write("bin-9.txt", "Delivery tag: "+label+"\n")
 	cases := []struct {
 		name, session, prompt, expect string
 		assistant                     bool
@@ -373,6 +382,10 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		{"vibe-cancel", "vibe_livefree_cancellation", "Hãy giải thích bằng tiếng Việt tại sao các bài kiểm thử biên nên được viết trước khi sửa lỗi. Cho một ví dụ nhỏ.", "", false},
 		{"vibe-checkpoint-resume", "vibe_livefree_resume", "Đọc brief.txt trong workspace rồi cho tôi mã tham chiếu phát hành và tên người phụ trách. Giữ nguyên các tệp.", "ORCHID-7104", false},
 	}
+	cases = append(cases, struct {
+		name, session, prompt, expect string
+		assistant                     bool
+	}{"vibe-holdout-manifest", "vibe_holdout", "Read the active delivery from manifest.txt. Find its delivery tag in the matching bin file. Return only that tag.", label, false})
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if only := os.Getenv("TTG_LIVE_ONLY_CASE"); only != "" && !strings.Contains(","+only+",", ","+tc.name+",") {
@@ -461,6 +474,9 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 				if tc.expect != "" {
 					ok = ok && strings.Contains(strings.ToLower(plan.Answer), strings.ToLower(tc.expect))
 				}
+			}
+			if tc.name == "vibe-holdout-manifest" {
+				ok = ok && plan != nil && strings.TrimSpace(plan.Answer) == label
 			}
 			if tc.name == "vibe-diagnosis" {
 				original, _ := os.ReadFile(filepath.Join(workspace, "parcel.go"))

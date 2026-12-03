@@ -92,6 +92,8 @@ func (a *App) controlledExperimentsForGeneration(expectedGen uint64, expectedWor
 		if a.ctx != nil {
 			runtime.EventsEmit(a.ctx, "experiment:task", event)
 		}
+	}, func(ctx context.Context, rt *agent.AgentRuntime, id, system, goal string, cfg agent.AgentRuntimeConfig) (*agent.Plan, error) {
+		return a.nativeSession(ctx, expectedGen, activeWS, rt, id, system, goal, "", nil, cfg)
 	})
 	if err != nil {
 		return nil, err

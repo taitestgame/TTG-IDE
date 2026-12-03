@@ -616,6 +616,10 @@ func formatOpenAIMessages(messages []map[string]any, useNativeTools bool, screen
 				"content": contentStr,
 			}
 
+			if reasoning, ok := msg["reasoning_content"].(string); ok && useNativeTools {
+				cleanMsg["reasoning_content"] = reasoning
+			}
+
 			// Kiểm tra tool_calls
 			if tcs, ok := msg["tool_calls"].([]ToolCall); ok && len(tcs) > 0 {
 				if useNativeTools {
@@ -1050,7 +1054,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 	if outputLimit <= 0 {
 		outputLimit = DefaultOutputTokenLimit(cfg.BaseURL)
 	}
-	normalizedMessages := formatOpenAIMessages(messages, useNativeTools, cfg.WorkspaceRoot)
+	normalizedMessages := formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
 	if len(tools) > 0 && !useNativeTools {
 		normalizedMessages = addERTBUltraToolProtocol(normalizedMessages, tools)
 	}

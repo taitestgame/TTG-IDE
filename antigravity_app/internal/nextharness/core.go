@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var ErrBudget = errors.New("model request budget exhausted")
+
 type Message = json.RawMessage
 type Model interface {
 	// Complete returns the provider's assistant message and native finish reason.
@@ -100,7 +102,14 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		if err = ctx.Err(); err != nil {
 			return "", err
 		}
-		p, reason, err := model.Complete(ctx, history, host.Definitions())
+		defs := host.Definitions()
+		outgoing := history
+		synthesis := attempt == maxRequests-1
+		if synthesis {
+			defs = nil
+			outgoing = append([]Message{wire(map[string]string{"role": "system", "content": "This is the final response. Summarize the available evidence, identify unfinished work, and do not request tools."})}, history...)
+		}
+		p, reason, err := model.Complete(ctx, outgoing, defs)
 		if err != nil {
 			// The previous tool batch was fully recorded before contacting the model.
 			// A new user turn can continue even when this provider response was truncated.
@@ -119,6 +128,9 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 				return "", err
 			}
 			return answer.Content, nil
+		}
+		if synthesis && len(answer.Calls) > 0 {
+			return interrupt(ErrBudget)
 		}
 		if reason != "tool_calls" || len(answer.Calls) == 0 {
 			return interrupt(fmt.Errorf("incomplete provider turn (%s)", reason))
@@ -149,5 +161,5 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			}
 		}
 	}
-	return interrupt(errors.New("model request budget exhausted"))
+	return interrupt(ErrBudget)
 }

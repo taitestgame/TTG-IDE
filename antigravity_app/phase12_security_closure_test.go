@@ -211,10 +211,11 @@ func TestPhase12_Closure_P1202_MCPEvidenceSemanticsWALAndReadback(t *testing.T) 
 	ws := t.TempDir()
 
 	var (
-		mu               sync.Mutex
-		timeoutMutations atomic.Int32
-		unverifiedCalls  atomic.Int32
-		committedRecords = map[string]string{}
+		mu                 sync.Mutex
+		timeoutMutations   atomic.Int32
+		mutationDispatched = make(chan struct{})
+		unverifiedCalls    atomic.Int32
+		committedRecords   = map[string]string{}
 	)
 
 	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -284,7 +285,9 @@ func TestPhase12_Closure_P1202_MCPEvidenceSemanticsWALAndReadback(t *testing.T) 
 			case "mutate_async_pending":
 				sendOK(map[string]any{"content": []map[string]any{{"type": "text", "text": `{"status":"accepted","job_id":"async_job_77","message":"queued for worker"}`}}})
 			case "mutate_timeout_after_effect":
-				timeoutMutations.Add(1)
+				if timeoutMutations.Add(1) == 1 {
+					close(mutationDispatched)
+				}
 				select {
 				case <-r.Context().Done():
 					return
@@ -384,10 +387,28 @@ func TestPhase12_Closure_P1202_MCPEvidenceSemanticsWALAndReadback(t *testing.T) 
 		runCtx := agent.WithHostTaskGrant(agent.WithActionRequired(context.Background(), true), hostGrant)
 		var cancel context.CancelFunc
 		if timeout > 0 {
-			runCtx, cancel = context.WithTimeout(runCtx, timeout)
+			if toolName == "mutate_timeout_after_effect" && timeoutMutations.Load() == 0 {
+				runCtx, cancel = context.WithTimeout(runCtx, 30*time.Second)
+				go func(ctx context.Context, stop context.CancelFunc) {
+					select {
+					case <-ctx.Done():
+						return
+					case <-mutationDispatched:
+					}
+					timer := time.NewTimer(timeout)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+					case <-timer.C:
+						stop()
+					}
+				}(runCtx, cancel)
+			} else {
+				runCtx, cancel = context.WithTimeout(runCtx, timeout)
+			}
 			defer cancel()
 		}
-		plan, err := app.agentRuntime.ExecuteWithSystemAndConfig(runCtx, sessionID, "MCP verification test", "Invoke adv_mcp/"+toolName, nil, cfg)
+		plan, err := app.nativeSession(runCtx, app.currentWorkspaceGeneration(), ws, app.agentRuntime, sessionID, "MCP verification test", "Invoke adv_mcp/"+toolName, "", nil, cfg)
 		if plan == nil {
 			return agent.ExecutionReceipt{}, false, err
 		}

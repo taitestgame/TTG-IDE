@@ -70,7 +70,7 @@ func TestProviderFailureAllowsNextUserTurn(t *testing.T) {
 		t.Fatal("missing provider failure")
 	}
 	reply := functionModel(func(_ context.Context, messages, defs []Message) (Message, string, error) {
-		if len(messages) != 2 {
+		if len(messages) != 3 {
 			t.Fatalf("unexpected projected history %s", messages)
 		}
 		return Message(`{"role":"assistant","content":"ok"}`), "stop", nil

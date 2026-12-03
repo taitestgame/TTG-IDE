@@ -20,7 +20,10 @@ import (
 	"ttgide/internal/checkpoint"
 )
 
+type ResearchSession func(context.Context, *agent.AgentRuntime, string, string, string, agent.AgentRuntimeConfig) (*agent.Plan, error)
+
 type Manager struct {
+	researchSession           ResearchSession
 	mu                        sync.Mutex
 	root                      string
 	experiments               map[string]*Experiment
@@ -51,7 +54,7 @@ func nonce(prefix string) string {
 	}
 	return prefix + hex.EncodeToString(b)
 }
-func NewManager(ctx context.Context, root string, notify func(capabilities.TaskContractV1)) (*Manager, error) {
+func NewManager(ctx context.Context, root string, notify func(capabilities.TaskContractV1), session ...ResearchSession) (*Manager, error) {
 	path, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -118,6 +121,9 @@ func NewManager(ctx context.Context, root string, notify func(capabilities.TaskC
 				return nil, err
 			}
 		}
+	}
+	if len(session) > 0 {
+		m.researchSession = session[0]
 	}
 	return m, nil
 }

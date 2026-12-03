@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 	"ttgide/internal/capabilities"
 	nh "ttgide/internal/nextharness"
+	"ttgide/internal/nextharness/projection"
 )
 
 // The capability manager owns handlers; the outgoing schemas follow the session's discovery state.
@@ -42,6 +45,19 @@ func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Me
 	if m.system != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": m.system})
 	}
+	limit := m.cfg.TokenLimit
+	if limit <= 0 {
+		limit = 32000
+	}
+	// Conservative byte budget leaves room for wire framing and model output.
+	room := limit - min(limit/4, max(512, m.cfg.MaxOutputTokens)) - len(m.system)
+	for _, def := range tools {
+		room -= len(def)
+	}
+	history, err := projection.Window(history, room)
+	if err != nil {
+		return nil, "", err
+	}
 	for _, raw := range history {
 		var v map[string]any
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -68,7 +84,7 @@ func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Me
 }
 
 // RunNativeSession binds the IDE provider and prepared operation services to the SQLite turn loop.
-func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, system, input, verify string, files []string, cfg AgentRuntimeConfig) (*Plan, error) {
+func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, system, input, verify string, files []string, cfg AgentRuntimeConfig) (resultPlan *Plan, runErr error) {
 	core, err := nh.Open(ctx, db)
 	if err != nil {
 		return nil, err
@@ -77,6 +93,10 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		return nil, fmt.Errorf("session %q already running", id)
 	}
 	defer h.sessions.lifecycle.endRun(id)
+	ctx, finish := h.observeTaskRun(ctx, id)
+	if finish != nil {
+		defer func() { finish(resultPlan, runErr) }()
+	}
 	// Import only completed legacy conversation pairs. A UI may already have
 	// stored this turn's user message. Never import its pending tool operations.
 	if _, err := db.ExecContext(ctx, `WITH previous AS (
@@ -154,6 +174,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		return result.Result, nil
 	}
+	groups := map[string][]nh.Tool{}
 	var plugins []nh.Plugin
 	for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), scope, true) {
 		fn := schema["function"].(map[string]any)
@@ -162,9 +183,24 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		if err != nil {
 			return nil, err
 		}
-		plugins = append(plugins, nh.Plugin{Name: name, Start: func(context.Context) ([]nh.Tool, func(), error) {
-			return []nh.Tool{{Definition: raw, Run: run}}, nil, nil
-		}})
+		definition, ok := h.capManager.GetDefinition(name)
+		if !ok {
+			continue
+		}
+		group := definition.Category
+		if group == "" {
+			group = "general"
+		}
+		groups[group] = append(groups[group], nh.Tool{Definition: raw, Run: run})
+	}
+	var names []string
+	for group := range groups {
+		names = append(names, group)
+	}
+	sort.Strings(names)
+	for _, group := range names {
+		tools := groups[group]
+		plugins = append(plugins, nh.Plugin{Name: group, Start: func(context.Context) ([]nh.Tool, func(), error) { return tools, nil, nil }})
 	}
 	registry, failed := nh.Activate(ctx, func(ctx context.Context, session string, c nh.Call) error {
 		if session != id || !h.capManager.ToolEnabled(c.Function.Name) {
@@ -186,7 +222,47 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if verify != "" {
 		input += "\nRequested verification: " + verify
 	}
+	if system == "" {
+		system = "Inspect relevant workspace files before editing. Use the smallest justified change and verify it with the available tools. For an isolated test command use a direct command without shell chaining or redirection."
+	}
+	system += "\nUse tools only when needed. Respect permission denials. Report verified results and remaining uncertainty concisely."
 	answer, err := core.Turn(ctx, id, input, nativeSessionModel{h, cfg, id, system}, tools, cfg.MaxTurns)
+	if errors.Is(err, nh.ErrBudget) {
+		var evidence []string
+		for _, call := range plan.ToolCalls {
+			if r := call.Receipt; r != nil && r.Verified && r.Success {
+				evidence = append(evidence, fmt.Sprintf("%s %s (%s)", r.CanonicalID, r.CanonicalTarget, r.Outcome))
+			}
+		}
+		answer = "Task incomplete: the model request budget was reached."
+		if len(evidence) > 0 {
+			answer += "\nVerified operations:\n" + strings.Join(evidence, "\n")
+		}
+		plan.TaskStatus = "PARTIAL"
+		plan.StopReason = StopResearchBudget
+		err = nil
+	}
+	// A verified edit followed by a successful, host-confined test provides
+	// completion evidence for a scoped coding run. A partial answer never promotes it.
+	if err == nil && plan.StopReason == "" && !plan.UnknownOutcome {
+		changed, tested := false, false
+		for _, c := range plan.ToolCalls {
+			r := c.Receipt
+			if r == nil {
+				continue
+			}
+			if r.Outcome == capabilities.OutcomeCommitted {
+				changed = r.Verified && r.Success
+				tested = false
+			}
+			if c.hostEvidence != nil && c.hostEvidence.Process != nil {
+				proc := c.hostEvidence.Process
+				tested = changed && r.Verified && r.Success && proc.ExitCode != nil && *proc.ExitCode == 0 && r.Metadata["boundary_kind"] == "windows_low_integrity_hermetic_go_test"
+			}
+		}
+		plan.ExecutionEvidenceVerified = tested
+		plan.TaskCompleted = tested
+	}
 	plan.Answer = answer
 	if err == nil {
 		h.emit("answer", id, map[string]any{"text": answer, "toolCalls": plan.ToolCalls, "response_handled": true})

@@ -1904,7 +1904,7 @@ func anthropicRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]a
 	toolErrors := collectToolErrorMap(messages)
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
-	messages = formatOpenAIMessages(messages, useNativeTools, cfg.WorkspaceRoot)
+	messages = formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
 	if ertbActive {
 		messages = addERTBUltraToolProtocol(messages, tools)
 	}
@@ -2508,7 +2508,7 @@ func geminiRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]any,
 	toolErrors := collectToolErrorMap(messages)
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
-	formatted := formatOpenAIMessages(messages, useNativeTools, cfg.WorkspaceRoot)
+	formatted := formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
 	if ertbActive {
 		formatted = addERTBUltraToolProtocol(formatted, tools)
 	}
@@ -3211,7 +3211,7 @@ func callOpenAIResponses(ctx context.Context, cfg AgentRuntimeConfig, sessionID 
 	}
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
-	formatted := formatOpenAIMessages(messages, useNativeTools, cfg.WorkspaceRoot)
+	formatted := formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
 	if ertbActive {
 		formatted = addERTBUltraToolProtocol(formatted, tools)
 	}

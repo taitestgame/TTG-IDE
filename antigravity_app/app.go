@@ -2875,15 +2875,25 @@ func (a *App) executeCronSchedule(ctx context.Context, job termTool.CronSchedule
 		a.endAgentRun(job.SessionID)
 		return err
 	}
-	_, runErr := a.agentRuntime.ExecuteCronInDir(ctx, job.SessionID, cronPrompt, job.WorkingDirectory, runtimeConfig)
-	a.endAgentRun(job.SessionID)
-	a.persistCronSession(job)
+	defer a.endAgentRun(job.SessionID)
+	if job.WorkingDirectory != "" {
+		ctx = agent.WithWorkingDirectory(ctx, job.WorkingDirectory)
+	}
+	gen := a.currentWorkspaceGeneration()
+	plan, runErr := a.nativeSession(ctx, gen, job.WorkspacePath, a.agentRuntime, job.SessionID, "Execute this scheduled task within its existing permissions. Report the outcome for the recipient.", cronPrompt, "", nil, runtimeConfig)
 	if runErr != nil {
 		return runErr
 	}
-	if job.DeliveryTarget == "file" {
-		return a.deliverCronResult(job)
+	if plan == nil || plan.Answer == "" {
+		return fmt.Errorf("scheduled run produced no answer")
 	}
+	if err := a.saveMessageForGeneration(gen, job.WorkspacePath, "cron_"+link.Identity.Key()+"_result", job.SessionID, "assistant", plan.Answer, ""); err != nil {
+		return err
+	}
+	if job.DeliveryTarget == "file" {
+		return a.deliverCronResult(job, plan.Answer)
+	}
+
 	return nil
 }
 
@@ -3243,19 +3253,10 @@ func cronDeliveryFile(workspace, relative string, createDirs bool) (string, erro
 }
 
 // [App.deliverCronResult] Tác dụng: Xử lý nghiệp vụ deliver lịch hẹn tự động (Cron) result | Gọi tới: cronDeliveryFile, SnapshotSession, cronMessageContent, cronDeliveryMarker, Format, appendCronDelivery.
-func (a *App) deliverCronResult(job termTool.CronSchedule) error {
+func (a *App) deliverCronResult(job termTool.CronSchedule, response string) error {
 	path, err := cronDeliveryFile(a.workspaceRoot, job.DeliveryPath, true)
 	if err != nil {
 		return err
-	}
-	var response string
-	for _, message := range a.agentRuntime.SnapshotSession(job.SessionID).Messages {
-		role, _ := message["role"].(string)
-		if role == "assistant" {
-			if content := strings.TrimSpace(cronMessageContent(message["content"])); content != "" {
-				response = content
-			}
-		}
 	}
 	if response == "" {
 		return fmt.Errorf("cron run produced no assistant response to deliver")
@@ -5337,7 +5338,7 @@ func (a *App) StartTelegramGateway(botToken string, allowedUsers []string) (stri
 		logger.Log("INFO", "Telegram", fmt.Sprintf("Starting chat=%d session=%s model=%s provider=%s ide=%t cwd=%s", chatID, sessionID, runConfig.Model, runConfig.ProviderName, isTracking, telegramWorkingDirectory(a.workspaceRoot, isTracking)))
 		a.ensureMCPToolsReady(ctx, prompt, a.capManager)
 		systemPrompt += a.telegramRecall(ctx, sessionID, prompt)
-		plan, err := a.agentRuntime.ExecuteWithSystemAndConfig(ctx, sessionID, systemPrompt, userPromptToSend, attachments, runConfig)
+		plan, err := a.nativeSession(ctx, a.currentWorkspaceGeneration(), a.activeWorkspace(), a.agentRuntime, sessionID, systemPrompt, userPromptToSend, "", attachments, runConfig)
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
