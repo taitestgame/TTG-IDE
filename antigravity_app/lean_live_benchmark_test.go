@@ -603,28 +603,52 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 }
 
 type liveRankOracle struct {
-	Expected int
-	Matches  int
-	Evidence bool
-	IDs      []string
-	Status   string
+	Expected    int
+	Matches     int
+	Evidence    bool
+	IDs         []string
+	Status      string
+	SourceError string `json:"source_error,omitempty"`
 }
 
 func evaluateLiveRankedUSGS(ctx context.Context, plan *agent.Plan) liveRankOracle {
 	out := liveRankOracle{Status: "REVIEW_REQUIRED"}
 	url := "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-04-01T00:00:00Z&endtime=2024-04-03T23:59:59Z&minmagnitude=5.5&eventtype=earthquake&orderby=time&limit=3"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return out
+	type event struct {
+		ID         string
+		Properties struct {
+			Mag  float64
+			Time int64
+		}
 	}
-	client := http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return out
+	var response struct{ Features []event }
+	client := http.Client{Timeout: 9 * time.Second}
+	for attempt := 0; attempt < 3; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			out.SourceError = err.Error()
+			break
+		}
+		req.Header.Set("Accept", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			out.SourceError = err.Error()
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		response.Features = nil
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&response)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && decodeErr == nil && len(response.Features) == 3 {
+			out.SourceError = ""
+			break
+		}
+		out.SourceError = fmt.Sprintf("HTTP %d, events=%d, decode=%v", resp.StatusCode, len(response.Features), decodeErr)
 	}
-	defer resp.Body.Close()
-	var response struct{ Features []struct{ ID string } }
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&response) != nil || len(response.Features) != 3 {
+	if len(response.Features) != 3 || out.SourceError != "" {
+		out.Status = "SOURCE_UNAVAILABLE"
 		return out
 	}
 	out.Expected = len(response.Features)
@@ -635,13 +659,26 @@ func evaluateLiveRankedUSGS(ctx context.Context, plan *agent.Plan) liveRankOracl
 		return out
 	}
 	remaining := strings.ToLower(plan.Answer)
-	for _, id := range out.IDs {
-		idx := strings.Index(remaining, strings.ToLower(id))
+	for i, entry := range response.Features {
+		id := strings.ToLower(entry.ID)
+		idx := strings.Index(remaining, id)
 		if idx < 0 {
 			break
 		}
+		afterID := remaining[idx+len(id):]
+		record := afterID
+		if i+1 < len(response.Features) {
+			if next := strings.Index(record, strings.ToLower(response.Features[i+1].ID)); next >= 0 {
+				record = record[:next]
+			}
+		}
+		when := time.UnixMilli(entry.Properties.Time).UTC()
+		magnitude := regexp.MustCompile(fmt.Sprintf(`\b%s\b`, regexp.QuoteMeta(fmt.Sprint(entry.Properties.Mag))))
+		if !magnitude.MatchString(record) || !strings.Contains(record, when.Format("15:04:05")) {
+			break
+		}
 		out.Matches++
-		remaining = remaining[idx+len(id):]
+		remaining = afterID
 	}
 	for _, c := range plan.ToolCalls {
 		if !c.IsError && c.Name == "fetch_web_request" && strings.HasPrefix(fmt.Sprint(c.Arguments["url"]), "https://earthquake.usgs.gov/") &&

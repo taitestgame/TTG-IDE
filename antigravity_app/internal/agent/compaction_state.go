@@ -197,6 +197,7 @@ type CompactionState struct {
 	BaseRevision                int64            `json:"base_revision,omitempty"`
 	Revision                    int64            `json:"revision"`
 	CompactionCount             int              `json:"compaction_count"`
+	NativeProjectedMessages     int              `json:"native_projected_messages,omitempty"`
 	UpdatedAt                   string           `json:"updated_at"`
 	OriginalObjective           string           `json:"original_objective,omitempty"`
 	OriginalObjectiveSuperseded bool             `json:"original_objective_superseded,omitempty"`
@@ -297,8 +298,8 @@ func (cs *CompactionState) ValidateRevocationMetadata() error {
 	if cs.Revision < 0 {
 		return fmt.Errorf("negative compaction revision %d", cs.Revision)
 	}
-	if cs.CompactionCount < 0 {
-		return fmt.Errorf("negative compaction count %d", cs.CompactionCount)
+	if cs.CompactionCount < 0 || cs.NativeProjectedMessages < 0 {
+		return fmt.Errorf("negative compaction counter")
 	}
 	revokedFactSet := make(map[string]bool, len(cs.RevokedFactIDs))
 	for i, fid := range cs.RevokedFactIDs {

@@ -230,8 +230,14 @@ func loadDurableCompaction(store SessionStore, sessionID string) (*CompactionSta
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, -1, fmt.Errorf("REVOCATION_STATE_UNREADABLE: load session compaction for %q: %w", sessionID, err)
 	}
-	if err != nil || strings.TrimSpace(raw) == "" {
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, ok := store.(SessionCompactionCASStore); ok {
+			return nil, 0, nil
+		}
 		return nil, -1, nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, revision, nil
 	}
 	state, err := UnmarshalCompactionState(raw)
 	if err != nil {
@@ -767,12 +773,42 @@ func (s *sessionService) setCompactionStateWithDBRev(sessionID string, cs *Compa
 // CAS so two divergent snapshots forked from the same base revision (even with identical Revision
 // numbers) can never silently overwrite each other in RAM or SQLite.
 func (s *sessionService) persistCompactionState(sessionID string, cs *CompactionState) error {
-	if cs == nil || (cs.CompactionCount == 0 && cs.Revision == 0) || strings.TrimSpace(sessionID) == "" {
-		return nil
-	}
+	s.compactionMu.Lock()
+	defer s.compactionMu.Unlock()
+	return s.persistCompactionStateLocked(sessionID, cs)
+}
+
+func (s *sessionService) mutateCompactionState(sessionID string, update func(*CompactionState) (bool, error)) error {
 	s.compactionMu.Lock()
 	defer s.compactionMu.Unlock()
 
+	s.storeMu.RLock()
+	store := s.store
+	s.storeMu.RUnlock()
+	base, dbRev, err := loadDurableCompaction(store, sessionID)
+	if err != nil {
+		return err
+	}
+	if base == nil && dbRev < 0 {
+		base = s.compactionState(sessionID)
+	}
+	if base == nil {
+		base = &CompactionState{Version: compactionStateVersion, SessionID: sessionID}
+	}
+	next := CloneCompactionState(base)
+	next.BaseRevision = base.Revision
+	changed, err := update(next)
+	if err != nil || !changed {
+		return err
+	}
+	s.setCompactionStateWithDBRev(sessionID, base, dbRev)
+	return s.persistCompactionStateLocked(sessionID, next)
+}
+
+func (s *sessionService) persistCompactionStateLocked(sessionID string, cs *CompactionState) error {
+	if cs == nil || (cs.CompactionCount == 0 && cs.Revision == 0) || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
 	s.historyMu.Lock()
 	existing := s.compactions[sessionID]
 	expectedDBRev := int64(-1)
@@ -834,6 +870,16 @@ func (s *sessionService) todoItems(sessionID string) []todoItem {
 
 // GetSessionCompactionState returns a detached copy of the session's structured compaction state.
 func (h *AgentRuntime) GetSessionCompactionState(sessionID string) *CompactionState {
+	h.sessions.storeMu.RLock()
+	store := h.sessions.store
+	h.sessions.storeMu.RUnlock()
+	if _, ok := store.(SessionCompactionStore); ok {
+		state, _, err := loadDurableCompaction(store, sessionID)
+		if err == nil {
+			return state
+		}
+		return nil
+	}
 	return h.sessions.compactionState(sessionID)
 }
 
@@ -852,14 +898,10 @@ func (h *AgentRuntime) SupersedeSessionCompactionFactByID(sessionID, factID, old
 // SupersedeSessionCompactionFactWithProvenance invalidates a fact using structured factID,
 // source message provenance IDs, and/or needle fallback and persists the revision atomically via CAS.
 func (h *AgentRuntime) SupersedeSessionCompactionFactWithProvenance(sessionID, factID, oldNeedle, replacement string, revokedMessageIDs []string) error {
-	cs := h.sessions.compactionState(sessionID)
-	if cs == nil {
-		cs = &CompactionState{Version: compactionStateVersion, SessionID: sessionID}
-	}
-	if err := cs.SupersedeFactWithProvenance(factID, oldNeedle, replacement, revokedMessageIDs); err != nil {
-		return err
-	}
-	return h.sessions.persistCompactionState(sessionID, cs)
+	return h.sessions.mutateCompactionState(sessionID, func(cs *CompactionState) (bool, error) {
+		err := cs.SupersedeFactWithProvenance(factID, oldNeedle, replacement, revokedMessageIDs)
+		return err == nil, err
+	})
 }
 
 // [sessionService.loadHistory] Tác dụng: Nạp dữ liệu lịch sử ngữ cảnh | Gọi tới: s.saveHistory, s.addTouchedFiles.

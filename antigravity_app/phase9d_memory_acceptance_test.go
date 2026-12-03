@@ -2679,6 +2679,12 @@ func TestPhase09D_P0_RevocationRestoreAtomicitySQLite(t *testing.T) {
 		// D. Fresh App 2 + AgentRuntime after restart on same SQLite DB
 		app2 := bootPhase9DAppWithProfile(t, profile, ws, srv.URL+"/v1", "full", 16000)
 		defer app2.shutdown(context.Background())
+		// A new revocation before the first post-restart turn must preserve the old one.
+		app2.assistant().mu.Lock()
+		rt2 := app2.assistant().runtime
+		app2.assistant().mu.Unlock()
+		mustNoErr(t, "Supersede after restart", rt2.SupersedeSessionCompactionFactWithProvenance(
+			sessID, "", "Unrelated retired preference", "", nil))
 		_, err = app2.assistant().execute(context.Background(), sessID, "Verify active value after restart", nil)
 		mustNoErr(t, "App2 post-restart execute", err)
 

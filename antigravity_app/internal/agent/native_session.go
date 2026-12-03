@@ -153,6 +153,7 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 	// translating the remaining prompt capacity to a conservative byte limit.
 	inputTokens := limit - min(limit/3, max(512, m.cfg.MaxOutputTokens))
 	room := 3*inputTokens - len(system)
+	tools = m.projectToolSchemas(tools, room/2)
 	for _, def := range tools {
 		room -= len(def)
 	}
@@ -163,10 +164,24 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 	if system != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": system})
 	}
-	history, err = projection.Window(history, room)
+	projected, err := projection.Window(history, room)
 	if err != nil {
 		return nil, "", err
 	}
+	if omitted := len(history) - len(projected); omitted > 0 && m.privacySession == "" {
+		if err := m.host.sessions.mutateCompactionState(m.session, func(state *CompactionState) (bool, error) {
+			if omitted <= state.NativeProjectedMessages {
+				return false, nil
+			}
+			state.NativeProjectedMessages = omitted
+			state.CompactionCount++
+			state.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			return true, nil
+		}); err != nil {
+			return nil, "", err
+		}
+	}
+	history = projected
 	for _, raw := range history {
 		var v map[string]any
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -226,8 +241,14 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 	if len(tools) == 0 && (findUnfencedToolDirectiveLeak(out.ContentText) != "" || strings.HasPrefix(strings.TrimSpace(out.ContentText), "<｜DSML｜")) {
 		return nil, "", nh.ErrBudget
 	}
+	reason := out.FinishReason
+	// Some OpenAI-compatible providers use "stop" for a complete native batch.
+	// The core still validates its IDs, call shapes and arguments before dispatch.
+	if reason == "stop" && len(out.ToolCalls) > 0 {
+		reason = "tool_calls"
+	}
 	p, err := json.Marshal(out.RawMessage)
-	return p, out.FinishReason, err
+	return p, reason, err
 }
 
 // RunNativeSession binds the IDE provider and prepared operation services to the SQLite turn loop.
@@ -433,7 +454,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	negotiator := newPermissionNegotiator()
 	var model *nativeSessionModel
 	run := func(ctx context.Context, session string, c nh.Call) (string, error) {
-		call := ToolCall{ID: c.ID, Name: c.Function.Name}
+		call := ToolCall{ID: c.ID, Name: c.Function.Name, ExtraContent: c.ExtraContent}
 		reject := func(reason string) (string, error) {
 			call.IsError = true
 			call.Result = reason
@@ -693,13 +714,22 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		plan.ExecutionEvidenceVerified = tested
 		plan.TaskCompleted = tested
 		contract, inherited := InheritedCompletionContractFromContext(ctx)
-		if !inherited && model.proposal != nil {
-			// The proposal describes the evidence to look for. It does not grant authority.
-			contract = RefineCompletionContractByProposal(BuildCompletionContract(input, verify, files, ""), *model.proposal, scope)
+		if !inherited {
+			contract = BuildCompletionContract(input, verify, files, "")
+			if model.proposal != nil {
+				// The proposal describes the evidence to look for. It does not grant authority.
+				contract = RefineCompletionContractByProposal(contract, *model.proposal, scope)
+			}
+		} else if verify != "" && contract.GateCommand == "" {
+			contract.GateCommand = verify
 		}
 		inspection := contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
-		if inherited || model.proposal != nil {
+		if inherited || model.proposal != nil || contract.RequiresAction {
 			plan.CompletionContract = &contract
+		}
+		if contract.GateCommand != "" || !plan.TaskCompleted && (contract.RequiresStateMutation || auth.HasExplicitTaskGrant) {
+			plan.TaskCompleted = verifiedNativeStateChange(contract, scope, plan.ToolCalls)
+			plan.ExecutionEvidenceVerified = plan.TaskCompleted
 		}
 		if contract.Expectation == ExpectationDeliverableArtifact && !plan.TaskCompleted {
 			plan.TaskCompleted = verifiedScratchDeliverables(contract.ExpectedDeliverables, h.sessions.lifecycle.workingDir(id), plan.ToolCalls)
@@ -798,4 +828,47 @@ func verifiedScratchDeliverables(expected []string, scratch string, calls []Tool
 		}
 	}
 	return len(verified) > 0
+}
+
+// State-changing completion requires a current postimage or a completed child
+// receipt and satisfies any explicit verification gate in the inherited contract.
+func verifiedNativeStateChange(contract CompletionContract, scope ActionScope, calls []ToolCall) bool {
+	var receipts []ExecutionReceipt
+	for _, call := range calls {
+		if call.Receipt != nil {
+			receipts = append(receipts, *call.Receipt)
+		}
+	}
+	gateOK, _, _ := verifyMandatoryGateCommand(contract, scope, receipts)
+	if !gateOK {
+		return false
+	}
+	targets := make(map[string]bool)
+	changed := false
+	for i, receipt := range receipts {
+		if receipt.Outcome != capabilities.OutcomeCommitted || !receiptMatchesActionScopeLineage(scope, receipt) ||
+			!isReceiptArtifactFresh(receipt, receipts[i+1:]) {
+			continue
+		}
+		if receipt.ArtifactDomain == "project" && receiptHasEffect(receipt.Effects, EffectFileWrite) {
+			targets[capabilities.CanonicalFileTarget(receipt.CanonicalTarget)] = true
+			changed = true
+		}
+		if receipt.Metadata["delegated_task_state"] == "completed" && receipt.Metadata["delegated_artifacts"] != "" {
+			var files map[string]string
+			if json.Unmarshal([]byte(receipt.Metadata["delegated_artifacts"]), &files) == nil {
+				root := ownerProjectRootForScope(scope.WorkspaceRoot)
+				for path := range files {
+					targets[capabilities.CanonicalFileTarget(scopeTargetPath(root, path))] = true
+					changed = true
+				}
+			}
+		}
+	}
+	for _, path := range contract.TargetFiles {
+		if !targets[capabilities.CanonicalFileTarget(scopeTargetPath(ownerProjectRootForScope(scope.WorkspaceRoot), path))] {
+			return false
+		}
+	}
+	return changed
 }

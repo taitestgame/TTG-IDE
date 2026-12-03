@@ -21,9 +21,10 @@ type Model interface {
 	Complete(context.Context, []Message, []Message) (Message, string, error)
 }
 type Call struct {
-	ID       string `json:"id"`
-	Type     string `json:"type"`
-	Function struct {
+	ID           string `json:"id"`
+	Type         string `json:"type"`
+	ExtraContent any    `json:"extra_content,omitempty"`
+	Function     struct {
 		Name      string `json:"name"`
 		Arguments string `json:"arguments"`
 	} `json:"function"`

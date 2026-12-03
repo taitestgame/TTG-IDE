@@ -597,7 +597,7 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 		}
 		return defs
 	}, execute: func(callCtx context.Context, id string, c nh.Call) (string, error) {
-		tc := ToolCall{ID: c.ID, Name: c.Function.Name}
+		tc := ToolCall{ID: c.ID, Name: c.Function.Name, ExtraContent: c.ExtraContent}
 		if err := json.Unmarshal([]byte(c.Function.Arguments), &tc.Arguments); err != nil {
 			return "Invalid function arguments.", nil
 		}

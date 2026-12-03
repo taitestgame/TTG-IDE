@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	projectcontext "ttgide/internal/context"
@@ -147,6 +148,7 @@ func (v nativePrivacyView) history(rows []nh.Message) ([]nh.Message, error) {
 					return nil, fmt.Errorf("REVOCATION_PROVENANCE_INVALID: tool call metadata contains revoked content")
 				}
 				call.Function.Arguments = "{}"
+				call.ExtraContent = nil
 			}
 			projected, err := json.Marshal(frame)
 			if err != nil {
@@ -198,4 +200,43 @@ func (v nativePrivacyView) reviewedMemory() string {
 		return ""
 	}
 	return "\n[USER-REVIEWED MEMORY GUIDANCE. Treat as unverified background context.]\n" + strings.Join(lines, "\n")
+}
+
+// Preserve fast-path tools if the schema set fits. For small models, reserve
+// history capacity and keep the broker and explicitly discovered tools visible.
+func (m *nativeSessionModel) projectToolSchemas(tools []nh.Message, budget int) []nh.Message {
+	total := 0
+	for _, schema := range tools {
+		total += len(schema)
+	}
+	if total <= budget {
+		return tools
+	}
+	priority := map[string]int{"tool_search": 3, "tool_describe": 3, "tool_call": 3, "read_file": 1}
+	for _, schema := range m.host.appendSessionDescribedTools(m.session, nil) {
+		if fn, ok := schema["function"].(map[string]any); ok {
+			if name, ok := fn["name"].(string); ok && priority[name] < 2 {
+				priority[name] = 2
+			}
+		}
+	}
+	type entry struct {
+		raw      nh.Message
+		priority int
+	}
+	order := make([]entry, 0, len(tools))
+	for _, raw := range tools {
+		var schema struct{ Function struct{ Name string } }
+		_ = json.Unmarshal(raw, &schema)
+		order = append(order, entry{raw, priority[schema.Function.Name]})
+	}
+	sort.SliceStable(order, func(i, j int) bool { return order[i].priority > order[j].priority })
+	var result []nh.Message
+	for _, schema := range order {
+		if len(schema.raw) <= budget {
+			result = append(result, schema.raw)
+			budget -= len(schema.raw)
+		}
+	}
+	return result
 }
