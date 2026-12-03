@@ -44,6 +44,7 @@ type Checkpoint struct {
 type Core struct {
 	db         *sql.DB
 	Checkpoint Checkpoint
+	Steering   func() []string
 }
 
 func Open(ctx context.Context, db *sql.DB) (*Core, error) {
@@ -123,6 +124,13 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 	for attempt := 0; attempt < maxRequests; attempt++ {
 		if err = ctx.Err(); err != nil {
 			return "", err
+		}
+		if c.Steering != nil {
+			for _, message := range c.Steering() {
+				if err := record(ctx, "steer", wire(map[string]string{"role": "user", "content": "Operator steering for the current task:\n" + message})); err != nil {
+					return "", err
+				}
+			}
 		}
 		defs := host.Definitions()
 		outgoing := history

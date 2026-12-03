@@ -568,6 +568,22 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 	if err != nil {
 		return "", err
 	}
+	if steering, ok := subCtx.Value(subagentSteerContextKey{}).(<-chan string); ok {
+		core.Steering = func() []string {
+			var messages []string
+			for {
+				select {
+				case message, open := <-steering:
+					if !open {
+						return messages
+					}
+					messages = append(messages, message)
+				default:
+					return messages
+				}
+			}
+		}
+	}
 	subagentConfig.ERTBCanaryEnabled = false
 	subagentConfig.ERTBToolTransport = "native"
 	worker := workerSessionTools{definitions: func() []nh.Message {

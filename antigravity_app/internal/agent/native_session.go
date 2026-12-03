@@ -142,6 +142,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		return nil, fmt.Errorf("session %q already running", id)
 	}
 	defer h.sessions.lifecycle.endRun(id)
+	core.Steering = func() []string { return h.sessions.lifecycle.takeSteers(id) }
+	defer h.sessions.lifecycle.clearSteers(id)
 	ctx, finish := h.observeTaskRun(ctx, id)
 	if finish != nil {
 		defer func() { finish(resultPlan, runErr) }()
