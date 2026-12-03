@@ -54,18 +54,7 @@ func projectResearchHistory(history *ContextHistory, receipts []ExecutionReceipt
 	view := *history
 	view.messages = make([]map[string]any, 0, len(history.messages))
 	seen := make(map[HostStructuredEvidenceRecord]string)
-	var boundary int
-	if activeUser != nil {
-		boundary = len(history.messages)
-		activeContent := contentText(activeUser["content"])
-		for i := len(history.messages) - 1; i >= 0; i-- {
-			message := history.messages[i]
-			if message["role"] == "user" && !isInternalRuntimeMessage(message) && contentText(message["content"]) == activeContent {
-				boundary = i + 1
-				break
-			}
-		}
-	}
+	boundary := activeTurnBoundary(history, activeUser)
 	for i, original := range history.messages {
 		message := maps.Clone(original)
 		id, _ := message["tool_call_id"].(string)
@@ -241,4 +230,59 @@ func researchReceiptsReadOnly(calls []ToolCall) bool {
 		}
 	}
 	return true
+}
+
+// Collapse exact verified read repeats only in the provider projection. Keep
+// every function-response ID and leave the host's conversation and evidence intact.
+func projectRepeatedReadResults(history *ContextHistory, receipts []ExecutionReceipt, activeUser map[string]any) *ContextHistory {
+	readIDs := map[string]bool{}
+	for _, r := range receipts {
+		if r.Success && r.Verified && len(r.Effects) == 1 && r.Effects[0] == EffectRead {
+			readIDs[r.CallID] = true
+		}
+	}
+	if len(readIDs) < 2 {
+		return history
+	}
+	view := *history
+	var projected []map[string]any
+	prior := map[string]string{}
+	for i := activeTurnBoundary(history, activeUser); i < len(history.messages); i++ {
+		m := history.messages[i]
+		id, _ := m["tool_call_id"].(string)
+		raw, _ := m["content"].(string)
+		if m["role"] != "tool" || !readIDs[id] || len(raw) < 240 || m["is_error"] == true {
+			continue
+		}
+		if earlier, found := prior[raw]; found && earlier != id {
+			if projected == nil {
+				projected = append([]map[string]any(nil), history.messages...)
+			}
+			msg := maps.Clone(m)
+			encoded, _ := json.Marshal(map[string]string{"repeat_of_tool_call": earlier, "status": "identical verified read result"})
+			msg["content"] = string(encoded)
+			projected[i] = msg
+		} else {
+			prior[raw] = id
+		}
+	}
+	if projected == nil {
+		return history
+	}
+	view.messages = projected
+	return &view
+}
+
+func activeTurnBoundary(history *ContextHistory, activeUser map[string]any) int {
+	if activeUser == nil {
+		return 0
+	}
+	activeContent := contentText(activeUser["content"])
+	for i := len(history.messages) - 1; i >= 0; i-- {
+		message := history.messages[i]
+		if message["role"] == "user" && !isInternalRuntimeMessage(message) && contentText(message["content"]) == activeContent {
+			return i + 1
+		}
+	}
+	return len(history.messages)
 }

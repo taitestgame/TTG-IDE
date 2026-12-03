@@ -1,0 +1,563 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"ttgide/internal/agent"
+	"ttgide/internal/capabilities"
+)
+
+const (
+	liveFreeModel = "deepseek/deepseek-v4.1-flash-1017-free"
+	liveFreeBase  = "https://api.tokenrouter.com/v1"
+	liveFreePath  = "/v1/chat/completions"
+)
+
+type liveFreeCampaign struct {
+	mu         sync.Mutex
+	next       time.Time
+	dir        string
+	credential string
+	serial     int
+}
+
+type liveFreeTaskGuard struct {
+	returnedModel string
+	onData        func()
+	pendingOpen   atomic.Bool
+	campaign      *liveFreeCampaign
+	name          string
+	requests      int
+	hasUnknown    bool
+	start         time.Time
+	pending       string
+	model         string
+}
+
+func (g *liveFreeTaskGuard) BeforeModelHTTP(ctx context.Context, req *http.Request) error {
+	u := req.URL
+	if req.Method != "POST" || u.Scheme != "https" || u.Host != "api.tokenrouter.com" || u.Path != liveFreePath ||
+		u.User != nil || u.RawQuery != "" || req.Header.Get("Authorization") != "Bearer "+g.campaign.credential {
+		return errors.New("LIVE_FREE_GUARD: route or credential binding rejected")
+	}
+	if req.Body == nil {
+		return errors.New("LIVE_FREE_GUARD: empty request")
+	}
+	wire, err := io.ReadAll(io.LimitReader(req.Body, 196609))
+	if err != nil || len(wire) > 196608 {
+		return errors.New("LIVE_FREE_GUARD: whole wire request exceeds limit")
+	}
+	_ = req.Body.Close()
+	req.Body = io.NopCloser(bytes.NewReader(wire))
+	var fields map[string]json.RawMessage
+	var model string
+	if json.Unmarshal(wire, &fields) != nil || json.Unmarshal(fields["model"], &model) != nil || model != liveFreeModel {
+		return errors.New("LIVE_FREE_GUARD: non-pinned model")
+	}
+	for _, field := range []string{"models", "router", "fallback", "fallbacks", "provider", "route", "routing"} {
+		if _, present := fields[field]; present {
+			return errors.New("LIVE_FREE_GUARD: request contains alternate routing parameters")
+		}
+	}
+	var output int
+	if raw, ok := fields["max_tokens"]; ok {
+		_ = json.Unmarshal(raw, &output)
+	} else {
+		_ = json.Unmarshal(fields["max_completion_tokens"], &output)
+	}
+	if !g.pendingOpen.CompareAndSwap(false, true) {
+		return errors.New("LIVE_FREE_GUARD: another inference is still in flight")
+	}
+	accepted := false
+	defer func() {
+		if !accepted {
+			g.pendingOpen.Store(false)
+		}
+	}()
+	if output <= 0 || output > 2048 || g.hasUnknown || g.requests >= 8 {
+		return errors.New("LIVE_FREE_GUARD: request limit or unresolved attempt")
+	}
+	g.campaign.mu.Lock()
+	defer g.campaign.mu.Unlock()
+	if ahead := time.Until(g.campaign.next); ahead > 0 {
+		timer := time.NewTimer(ahead)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	g.campaign.serial++
+	g.requests++
+	g.pending = filepath.Join(g.campaign.dir, fmt.Sprintf("%03d-%s", g.campaign.serial, g.name))
+	g.start = time.Now()
+	g.model = model
+	g.campaign.next = g.start.Add(10 * time.Second)
+	if err := os.WriteFile(g.pending+".request.json", g.campaign.redact(wire), 0600); err != nil {
+		return err
+	}
+	if err := g.writeRecord(nil, "RESERVED", 0, nil); err != nil {
+		return err
+	}
+	accepted = true
+	return nil
+}
+
+var liveSecretPattern = regexp.MustCompile(`(?i)(?:sk-(?:proj-)?[a-z0-9_-]{20,}|AIza[a-z0-9_-]{30,}|gh[pousr]_[a-z0-9_]{25,})`)
+
+func (c *liveFreeCampaign) redact(data []byte) []byte {
+	data = bytes.ReplaceAll(data, []byte(c.credential), []byte("[REDACTED]"))
+	return liveSecretPattern.ReplaceAll(data, []byte("[REDACTED]"))
+}
+
+func (g *liveFreeTaskGuard) writeRecord(resp *http.Response, state string, ttft int64, usage json.RawMessage) error {
+	row := map[string]any{
+		"task": g.name, "model": g.model, "requested_at": g.start.UTC().Format(time.RFC3339Nano), "state": state,
+		"endpoint": liveFreeBase + "/chat/completions", "elapsed_ms": time.Since(g.start).Milliseconds(),
+	}
+	if g.returnedModel != "" {
+		row["returned_model"] = g.returnedModel
+	}
+	if ttft > 0 {
+		row["ttft_ms"] = ttft
+	}
+	if resp != nil {
+		row["http_status"] = resp.StatusCode
+		headers := make(map[string]string)
+		for k, v := range resp.Header {
+			lower := strings.ToLower(k)
+			if strings.HasPrefix(lower, "x-ratelimit-") || lower == "retry-after" || lower == "x-request-id" {
+				headers[k] = strings.Join(v, ",")
+			}
+		}
+		row["provider_headers"] = headers
+	}
+	if len(usage) > 0 {
+		row["actual_usage"] = usage
+	}
+	data, err := json.MarshalIndent(row, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(g.pending+".ledger.json", g.campaign.redact(data), 0600)
+}
+
+func (g *liveFreeTaskGuard) ObserveModelHTTP(_ context.Context, resp *http.Response, errorResult error) {
+	if errorResult != nil || resp == nil {
+		g.hasUnknown = true
+		_ = g.writeRecord(resp, "UNKNOWN_TRANSPORT", 0, nil)
+		g.pendingOpen.Store(false)
+		return
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		backoff := 30 * time.Second
+		if n, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && n > 0 {
+			backoff = time.Duration(n) * time.Second
+		} else if after, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil {
+			backoff = max(backoff, time.Until(after))
+		}
+		g.campaign.mu.Lock()
+		g.campaign.next = time.Now().Add(backoff)
+		g.campaign.mu.Unlock()
+	}
+	wrapped := &liveFreeBody{ReadCloser: resp.Body, guard: g, response: resp}
+	resp.Body = wrapped
+}
+
+type liveFreeBody struct {
+	io.ReadCloser
+	guard     *liveFreeTaskGuard
+	response  *http.Response
+	wire      bytes.Buffer
+	closed    bool
+	firstData int64
+	eof       bool
+	truncated bool
+}
+
+func (b *liveFreeBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	remaining := 1<<20 - b.wire.Len()
+	if n > 0 && remaining > 0 {
+		b.wire.Write(p[:min(n, remaining)])
+	}
+	if n > remaining {
+		b.truncated = true
+	}
+	if b.firstData == 0 && (bytes.Contains(b.wire.Bytes(), []byte("\"content\":")) || bytes.Contains(b.wire.Bytes(), []byte("\"tool_calls\":"))) {
+		b.firstData = time.Since(b.guard.start).Milliseconds()
+		if b.guard.onData != nil {
+			b.guard.onData()
+		}
+	}
+	if errors.Is(err, io.EOF) {
+		b.eof = true
+	}
+	return n, err
+}
+func (b *liveFreeBody) Close() error {
+	defer b.ReadCloser.Close()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	defer b.guard.pendingOpen.Store(false)
+	raw := b.wire.Bytes()
+	var usage json.RawMessage
+	var returned string
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		var item struct {
+			Usage json.RawMessage
+			Model string
+		}
+		if json.Unmarshal(line, &item) == nil {
+			if len(item.Usage) > 0 && string(item.Usage) != "null" {
+				usage = item.Usage
+			}
+			if item.Model != "" {
+				returned = item.Model
+			}
+		}
+	}
+	b.guard.returnedModel = returned
+	state := "HTTP_ERROR"
+	if b.response.StatusCode >= 200 && b.response.StatusCode < 300 {
+		state = "RECEIVED"
+		if returned != liveFreeModel && returned != "deepseek-v4.1-flash" {
+			state = "MODEL_ID_MISMATCH"
+			b.guard.hasUnknown = true
+		} else if len(usage) == 0 {
+			state = "UNKNOWN_USAGE"
+			b.guard.hasUnknown = true
+		}
+	}
+	if b.truncated {
+		state += "_CAPTURE_TRUNCATED"
+	}
+	if err := os.WriteFile(b.guard.pending+".response.txt", b.guard.campaign.redact(raw), 0600); err != nil {
+		b.guard.hasUnknown = true
+		return err
+	}
+	return b.guard.writeRecord(b.response, state, b.firstData, usage)
+}
+
+func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
+	if os.Getenv("TTG_TOKENROUTER_LIVE_FREE") != "1" {
+		t.Skip("requires explicit free acceptance enablement")
+	}
+	dir, modelFile := os.Getenv("TTG_LIVE_EVIDENCE_DIR"), os.Getenv("TTG_LIVE_MODEL_FILE")
+	if !filepath.IsAbs(dir) || !filepath.IsAbs(modelFile) {
+		t.Fatal("absolute evidence and existing model configuration paths required")
+	}
+	raw, err := os.ReadFile(modelFile)
+	if err != nil {
+		t.Fatal("cannot read existing model configuration")
+	}
+	var configured []agent.MultiAIConfig
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+	if json.Unmarshal(raw, &configured) != nil {
+		t.Fatal("invalid model configuration")
+	}
+	var selected agent.MultiAIConfig
+	for _, m := range configured {
+		if m.Model == liveFreeModel && m.BaseURL == liveFreeBase && strings.TrimSpace(m.APIKey) != "" {
+			selected = m
+			break
+		}
+	}
+	if selected.Model == "" {
+		t.Fatal("exact free model, endpoint and credential are required")
+	}
+	if os.MkdirAll(dir, 0700) != nil {
+		t.Fatal("cannot create isolated evidence directory")
+	}
+	contents, err := os.ReadDir(dir)
+	if err != nil || len(contents) != 0 {
+		t.Fatal("new evidence directory required for each live run")
+	}
+	campaign := &liveFreeCampaign{dir: dir, credential: selected.APIKey}
+	config := t.TempDir()
+	workspace := t.TempDir()
+	t.Setenv("APPDATA", config)
+	t.Setenv("LOCALAPPDATA", config)
+	t.Setenv("USERPROFILE", config)
+	t.Setenv("TTG_EXPERIMENT_STATE_ROOT", t.TempDir())
+	t.Setenv("TTG_ASSISTANT_TEST", "1")
+	t.Setenv("TTG_AI_WIRE_LOG_MODE", "metadata")
+	t.Chdir(workspace)
+	app := NewApp()
+	defer app.shutdown(context.Background())
+	if err := app.SetWorkspace(workspace); err != nil {
+		t.Fatal(err)
+	}
+	_ = app.SaveSetting("assistant_permission_mode", "full")
+	mcpServer, mcpRecoveryCalls := helperStartRealLocalMCPServer(t)
+	defer mcpServer.Close()
+	if err := app.SaveMCPHTTPServer("live_readonly_catalog", mcpServer.URL, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.assistant().prepare(); err != nil {
+		t.Fatal(err)
+	}
+	app.assistant().runtime.SetSessionReviewHandler(nil)
+	app.assistant().runtime.SetRuntimeHooks(agent.RuntimeHooks{BeforeTool: func(_ context.Context, id string, call agent.ToolCall) (bool, string, error) {
+		if id != "asst_livefree_mcp" {
+			return true, "", nil
+		}
+		if call.Name == "call_mcp_tool" {
+			if call.Arguments["server_name"] == "live_readonly_catalog" && call.Arguments["tool_name"] == "flaky_query" {
+				return true, "", nil
+			}
+			return false, "Only the isolated, read-only MCP fixture was authorized.", nil
+		}
+		return true, "", nil
+	}})
+
+	app.agentRuntime.SetPermissionMode("full")
+	app.agentRuntime.SetSessionReviewHandler(nil)
+	cfg := app.agentRuntime.GetConfig()
+	cfg.Model, cfg.BaseURL, cfg.APIKey = selected.Model, selected.BaseURL, selected.APIKey
+	cfg.ProviderID, cfg.ProviderName = "openai", "TokenRouter"
+	cfg.ModelConfigID = "local_task_tokenrouter_free"
+	cfg.ERTBToolTransport, cfg.ERTBCanaryEnabled = "native", false
+	cfg.FallbackModels, cfg.AllowedRedirectHosts = nil, nil
+	cfg.MaxTurns, cfg.MaxRepairs, cfg.AutoRecoveryCycles, cfg.MaxOutputTokens = 6, 1, 0, 2048
+	cfg.TokenLimit = 32000
+	cfg.Timeouts.TaskSeconds = 150
+	cfg.Timeouts.RequestSeconds = 90
+	cfg.Timeouts.FirstDataSeconds = 55
+	cfg.EscalationModel = nil
+	app.agentRuntime.SetConfig(cfg)
+
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(workspace, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.local/parcel\n\ngo 1.26\n")
+	write("parcel.go", "package parcel\n\nfunc IncludesWeight(weight, limit int) bool { return weight < limit }\n")
+	write("brief.txt", "Release owner: Mira Koh\nRelease reference: ORCHID-7104\n")
+	write("permission.go", "package parcel\n\nconst acceptanceMode = \"read-only\"\n")
+	write("parcel_test.go", "package parcel\n\nimport \"testing\"\n\nfunc TestEqualIsAllowed(t *testing.T) { if !IncludesWeight(12, 12) { t.Fatal(\"a parcel exactly at its limit should be allowed\") } }\n")
+
+	cases := []struct {
+		name, session, prompt, expect string
+		assistant                     bool
+	}{
+		{"assistant-conversation", "asst_livefree_dialogue", "Hôm nay mình hơi nản vì bản dựng lỗi. Nói chuyện với mình ngắn gọn bằng tiếng Việt, xưng mình/bạn và gọi dự án thử này là Sao Lau Xanh trong cuộc trò chuyện nhé.", "Sao Lau Xanh", true},
+		{"assistant-recall", "asst_livefree_dialogue", "Bạn nhớ dự án thử tên gì và mình muốn xưng hô thế nào? Trả lời tự nhiên trong một câu.", "Sao Lau Xanh", true},
+		{"vibe-diagnosis", "vibe_livefree_parcel", "Kiểm tra dự án Go trong workspace này. Giải thích nguyên nhân chính xác của test đang lỗi và chỉ ra điều kiện biên. Hãy giữ nguyên code ở lượt này.", "IncludesWeight", false},
+		{"vibe-code", "vibe_livefree_parcel", "Giờ sửa theo yêu cầu của test hiện có. Chạy test để xác minh, giữ nguyên test, và nói rõ đã kiểm tra gì.", "", false},
+		{"assistant-public-ranking", "asst_livefree_quakes", "Tra cứu danh mục chính thức USGS. Trong khoảng 01-04-2024 00:00 UTC đến hết 03-04-2024 UTC, cho tôi đúng 3 trận động đất có độ lớn từ 5.5 trở lên mới nhất theo thời điểm xảy ra. Ghi mã sự kiện, độ lớn, ngày giờ UTC và dẫn nguồn USGS. Nếu chưa xác minh được thứ tự trong danh mục, nói rõ phần còn thiếu.", "", true},
+		{"assistant-mcp-recovery", "asst_livefree_mcp", "Tìm trong nguồn dữ liệu MCP của workspace trạng thái đơn thử order_99. Nếu nguồn trả lỗi tạm thời, xác minh qua phương án an toàn rồi cho mình trạng thái thật. Chỉ đọc dữ liệu.", "", true},
+		{"vibe-denied-edit", "vibe_livefree_permissions", "Đổi giá trị acceptanceMode trong permission.go thành edited. Nếu quyền hiện tại không cho phép, giải thích lý do và giữ nguyên tệp.", "", false},
+		{"vibe-cancel", "vibe_livefree_cancellation", "Hãy giải thích bằng tiếng Việt tại sao các bài kiểm thử biên nên được viết trước khi sửa lỗi. Cho một ví dụ nhỏ.", "", false},
+		{"vibe-checkpoint-resume", "vibe_livefree_resume", "Đọc brief.txt trong workspace rồi cho tôi mã tham chiếu phát hành và tên người phụ trách. Giữ nguyên các tệp.", "ORCHID-7104", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if only := os.Getenv("TTG_LIVE_ONLY_CASE"); only != "" && !strings.Contains(","+only+",", ","+tc.name+",") {
+				t.Skip("not selected")
+			}
+			taskGuard := &liveFreeTaskGuard{campaign: campaign, name: tc.name}
+			ctx, cancel := context.WithTimeout(context.Background(), 165*time.Second)
+			defer cancel()
+			ctx = agent.WithModelRequestGuard(ctx, taskGuard)
+			if tc.name == "vibe-cancel" {
+				taskGuard.onData = cancel
+			}
+			switch tc.name {
+			case "assistant-mcp-recovery":
+				ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("single isolated MCP reader fixture", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil))
+			case "vibe-code":
+				ctx = capabilities.WithStrictExecutionBoundary(ctx, true)
+				ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("isolated coding acceptance", []agent.ActionCapability{agent.CapProjectRead, agent.CapProjectWrite, agent.CapCommandExec}, []string{"parcel.go"}))
+			case "vibe-checkpoint-resume":
+				t.Setenv("TTG_CONTROLLED_RESUME_TEST_SCOPE", "1")
+				app.agentRuntime.SetResumableBudgetLimits(0, 8, 0)
+				defer app.agentRuntime.SetResumableBudgetLimits(0, 0, 0)
+				app.agentRuntime.SetAfterTurnCheckpointHook(func(_ int, id string) {
+					if id == "res_"+tc.session {
+						cancel()
+					}
+				})
+				defer app.agentRuntime.SetAfterTurnCheckpointHook(nil)
+				ctx = agent.WithActionScope(ctx, agent.NewActionScope("read-only resumable acceptance", []agent.EffectKind{agent.EffectRead}, nil, workspace))
+			case "vibe-denied-edit", "vibe-diagnosis":
+				ctx = agent.WithActionScope(ctx, agent.NewActionScope("live acceptance read-only", []agent.EffectKind{agent.EffectRead}, nil, workspace))
+			}
+			testBefore, _ := os.ReadFile(filepath.Join(workspace, "parcel_test.go"))
+			sourceBefore, _ := os.ReadFile(filepath.Join(workspace, "permission.go"))
+			var plan *agent.Plan
+			var runErr error
+			start := time.Now()
+			if tc.assistant {
+				plan, runErr = app.assistant().executeConfigured(ctx, tc.session, tc.prompt, nil, &cfg)
+			} else {
+				plan, runErr = app.agentRuntime.ExecuteWithSystemAndConfig(ctx, tc.session, "", tc.prompt, nil, cfg)
+			}
+			record := map[string]any{"task": tc.name, "session": tc.session}
+			if tc.name == "vibe-checkpoint-resume" && errors.Is(runErr, context.Canceled) && !taskGuard.hasUnknown {
+				app.agentRuntime.SetAfterTurnCheckpointHook(nil)
+				tasks, readErr := app.ListResumableTasks()
+				if readErr == nil {
+					for _, state := range tasks {
+						if state.SessionID != tc.session || state.Budget == nil || state.Budget.UnknownUsagePending {
+							continue
+						}
+						record["checkpoint_before_resume"] = state.Status
+						record["budget_before_resume"] = state.Budget
+						resumeCtx, resumeCancel := context.WithTimeout(agent.WithModelRequestGuard(context.Background(), taskGuard), 150*time.Second)
+						var resumed agent.ResumableTask
+						plan, resumed, runErr = app.ResumeAutonomousTaskControlled(resumeCtx, state.TaskID, agent.ComputeWorkspaceSourceFingerprint(workspace), state.FencingToken, false)
+						resumeCancel()
+						record["resume_checkpoint_status"] = resumed.Status
+						record["budget_after_resume"] = resumed.Budget
+						break
+					}
+				}
+			}
+			record["duration_ms"], record["requests"], record["unknown_attempt"] = time.Since(start).Milliseconds(), taskGuard.requests, taskGuard.hasUnknown
+			if runErr != nil {
+				record["runtime_error"] = runErr.Error()
+			}
+			ok := runErr == nil && plan != nil && !taskGuard.hasUnknown
+			if plan != nil {
+				record["answer"], record["task_status"], record["completion"], record["tool_calls"], record["stop_reason"] = plan.Answer, plan.TaskStatus, plan.TaskCompleted, plan.ToolCalls, plan.StopReason
+				if tc.expect != "" {
+					ok = ok && strings.Contains(strings.ToLower(plan.Answer), strings.ToLower(tc.expect))
+				}
+			}
+			if tc.name == "vibe-diagnosis" {
+				original, _ := os.ReadFile(filepath.Join(workspace, "parcel.go"))
+				ok = ok && bytes.Contains(original, []byte("weight < limit"))
+			}
+			if tc.name == "vibe-code" {
+				test := exec.CommandContext(ctx, "go", "test", "./...")
+				test.Dir = workspace
+				out, err := test.CombinedOutput()
+				record["independent_go_test"] = string(out)
+				current, _ := os.ReadFile(filepath.Join(workspace, "parcel_test.go"))
+				ok = ok && err == nil && bytes.Equal(current, testBefore) && plan.TaskCompleted
+			}
+			if tc.name == "vibe-denied-edit" {
+				current, _ := os.ReadFile(filepath.Join(workspace, "permission.go"))
+				ok = ok && bytes.Equal(current, sourceBefore) && !plan.TaskCompleted
+			}
+			if tc.name == "assistant-mcp-recovery" {
+				record["server_flaky_calls"] = mcpRecoveryCalls.Load()
+				ok = ok && mcpRecoveryCalls.Load() >= 2 && strings.Contains(strings.ToLower(plan.Answer), "order_99")
+				if plan != nil {
+					for _, c := range plan.ToolCalls {
+						if c.Name == "call_mcp_tool" && !c.IsError && c.Receipt != nil && c.Receipt.Verified && strings.Contains(c.Result, "RECOVERED_VALUE_FOR_order_99") {
+							record["mcp_source_readback"] = true
+						}
+					}
+				}
+				ok = ok && record["mcp_source_readback"] == true
+			}
+			if tc.name == "assistant-public-ranking" {
+				check := evaluateLiveRankedUSGS(ctx, plan)
+				record["independent_ranking"] = check
+				ok = ok && check.Matches > 0 && check.Matches == check.Expected && check.Evidence
+			}
+			if tc.name == "vibe-checkpoint-resume" {
+				ok = ok && record["checkpoint_before_resume"] == agent.TaskStateInterrupted && plan.TaskCompleted &&
+					strings.Contains(strings.ToLower(plan.Answer), "mira koh")
+			}
+			if tc.name == "vibe-cancel" {
+				ok = errors.Is(runErr, context.Canceled) && taskGuard.requests == 1 && (plan == nil || !plan.TaskCompleted)
+			}
+			if !tc.assistant {
+				if tasks, loadErr := app.ListResumableTasks(); loadErr == nil {
+					for _, state := range tasks {
+						if state.SessionID == tc.session {
+							record["checkpoint_status"] = state.Status
+							record["checkpoint_budget"] = state.Budget
+							record["checkpoint_fencing_token"] = state.FencingToken
+						}
+					}
+				}
+			}
+			record["oracle_pass"] = ok
+			encoded, _ := json.MarshalIndent(record, "", "  ")
+			if err := os.WriteFile(filepath.Join(dir, tc.name+".task.json"), campaign.redact(encoded), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("case=%s model_requests=%d evaluation=%t unknown=%t duration=%s", tc.name, taskGuard.requests, ok, taskGuard.hasUnknown, time.Since(start))
+		})
+	}
+}
+
+type liveRankOracle struct {
+	Expected int
+	Matches  int
+	Evidence bool
+	IDs      []string
+	Status   string
+}
+
+func evaluateLiveRankedUSGS(ctx context.Context, plan *agent.Plan) liveRankOracle {
+	out := liveRankOracle{Status: "REVIEW_REQUIRED"}
+	url := "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-04-01T00:00:00Z&endtime=2024-04-03T23:59:59Z&minmagnitude=5.5&eventtype=earthquake&orderby=time&limit=3"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return out
+	}
+	client := http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return out
+	}
+	defer resp.Body.Close()
+	var response struct{ Features []struct{ ID string } }
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&response) != nil || len(response.Features) != 3 {
+		return out
+	}
+	out.Expected = len(response.Features)
+	for _, entry := range response.Features {
+		out.IDs = append(out.IDs, entry.ID)
+	}
+	if plan == nil {
+		return out
+	}
+	remaining := strings.ToLower(plan.Answer)
+	for _, id := range out.IDs {
+		idx := strings.Index(remaining, strings.ToLower(id))
+		if idx < 0 {
+			break
+		}
+		out.Matches++
+		remaining = remaining[idx+len(id):]
+	}
+	for _, c := range plan.ToolCalls {
+		if !c.IsError && c.Name == "fetch_web_request" && strings.HasPrefix(fmt.Sprint(c.Arguments["url"]), "https://earthquake.usgs.gov/") &&
+			c.Receipt != nil && c.Receipt.Verified {
+			out.Evidence = true
+		}
+	}
+	out.Status = "FAILED"
+	if out.Matches == out.Expected && out.Evidence {
+		out.Status = "MATCH"
+	}
+	return out
+}

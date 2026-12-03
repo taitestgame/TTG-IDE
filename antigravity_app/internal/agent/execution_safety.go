@@ -260,6 +260,16 @@ func (h *AgentRuntime) preflightExecution(ctx context.Context, session string, t
 }
 
 func (h *AgentRuntime) preflightExecutionWithApprovalGate(ctx context.Context, session string, tc ToolCall, manager *capabilities.Manager, allowDeferredApproval bool) error {
+	profile := profileFromContext(ctx)
+	if profile == HarnessMinimal {
+		name := tc.Name
+		if manager != nil {
+			name = manager.CanonicalToolName(name)
+		}
+		if !profile.allowsTool(name) {
+			return fmt.Errorf("HARNESS_PROFILE_TOOL_DISABLED: %s is unavailable in the Minimal profile", name)
+		}
+	}
 	if err := checkDomainAttempt(ctx); err != nil {
 		return err
 	}

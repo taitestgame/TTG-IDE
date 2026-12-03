@@ -66,6 +66,7 @@ type CapabilityTruthEntry struct {
 // PromptComposeInput supplies the structured, host-verified inputs for the 10-section
 // canonical system prompt composer.
 type PromptComposeInput struct {
+	HarnessProfile        HarnessProfile
 	Role                  PromptAgentRole
 	Profile               string // "full" | "compact"
 	TransportERTB         bool

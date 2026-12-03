@@ -8417,11 +8417,21 @@ func (s *assistantService) executeConfigured(ctx context.Context, id, prompt str
 	}
 	s.mu.Unlock()
 	var recallBlock, knowledgeBlock string
-	if msgs, mErr := s.app.getMessagesForGeneration(svcGen, svcWS, id); mErr == nil && len(msgs) >= 6 {
+	harnessProfile, profileErr := agent.ResolveHarnessProfile(cfg.HarnessProfile, true)
+	if profileErr != nil {
+		return nil, profileErr
+	}
+	if msgs, mErr := s.app.getMessagesForGeneration(svcGen, svcWS, id); mErr == nil && len(msgs) >= 6 && harnessProfile.UsesAssistantKnowledge() {
 		recallBlock = s.app.telegramRecallForGeneration(ctx, svcGen, svcWS, id, prompt)
 	}
-	knowledgeBlock = s.app.assistantKnowledgeForGeneration(ctx, svcGen, svcWS, prompt)
-	system := asstPrompt.BuildTurnSystemPromptForProfile(cfg.AssistantPromptProfile, recallBlock, knowledgeBlock, time.Now())
+	if harnessProfile.UsesAssistantKnowledge() {
+		knowledgeBlock = s.app.assistantKnowledgeForGeneration(ctx, svcGen, svcWS, prompt)
+	}
+	promptProfile := cfg.AssistantPromptProfile
+	if harnessProfile != agent.HarnessLegacy {
+		promptProfile = "compact"
+	}
+	system := asstPrompt.BuildTurnSystemPromptForProfile(promptProfile, recallBlock, knowledgeBlock, time.Now())
 	hasCustomWorkingDir := false
 	if selected, ok := ctx.Value(assistantWorkingDirKey{}).(string); ok && selected != "" {
 		root = selected
@@ -9475,11 +9485,11 @@ func (a *App) saveAssistantFailureForGeneration(expectedGen uint64, expectedWork
 // [assistantMessageForUI] Tác dụng: Xử lý nghiệp vụ Trợ lý đa năng tin nhắn hội thoại for ui | Gọi tới: json.Unmarshal, json.Marshal.
 func assistantMessageForUI(message sqlite.MessageRecord) sqlite.MessageRecord {
 	var meta struct {
-		Files     []string         `json:"files,omitempty"`
-		Images    []string         `json:"images,omitempty"`
-		ToolCalls []agent.ToolCall `json:"toolCalls,omitempty"`
-		Failed    bool             `json:"failed,omitempty"`
-		Error     string           `json:"error,omitempty"`
+		Files           []string                      `json:"files,omitempty"`
+		Images          []string                      `json:"images,omitempty"`
+		ToolCalls       []agent.ToolCall              `json:"toolCalls,omitempty"`
+		Failed          bool                          `json:"failed,omitempty"`
+		Error           string                        `json:"error,omitempty"`
 		ProviderFailure *agent.ProviderFailureDetails `json:"providerFailure,omitempty"`
 	}
 	if json.Unmarshal([]byte(message.ToolCallsJSON), &meta) == nil {

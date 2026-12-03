@@ -37,28 +37,6 @@ import (
 // Section: planner.go
 // -----------------------------------------------------------------------------
 
-// Planner chịu trách nhiệm phân tích và chia nhỏ mục tiêu phức tạp thành các bước hành động cụ thể
-// [Planner] Cấu trúc dữ liệu (struct) biểu diễn planner (internal/agent/planning.go).
-type Planner struct{}
-
-// NewPlanner khởi tạo một bộ lập kế hoạch mới
-// [NewPlanner] Tác dụng: Khởi tạo đối tượng mới cho planner | Tệp: internal/agent/planning.go.
-func NewPlanner() *Planner {
-	return &Planner{}
-}
-
-// GeneratePlan tạo ra một Kế hoạch (Plan) dựa trên mục tiêu của người dùng
-// [Planner.GeneratePlan] Tác dụng: Xử lý nghiệp vụ generate kế hoạch thực thi (Plan) | Gọi tới: UnixMilli, ExtractStepsFromText.
-func (p *Planner) GeneratePlan(ctx context.Context, goal string, contextData string) (*Plan, error) {
-	planID := fmt.Sprintf("plan_%d", time.Now().UnixMilli())
-	return &Plan{
-		ID:          planID,
-		Goal:        goal,
-		CurrentStep: 0,
-		CreatedAt:   time.Now(),
-	}, nil
-}
-
 // -----------------------------------------------------------------------------
 // Section: plan_submission.go
 // -----------------------------------------------------------------------------

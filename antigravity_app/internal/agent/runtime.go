@@ -509,9 +509,9 @@ func matchesJSONSchemaType(expectedType string, val any) bool {
 // session lifecycle and composes context, model, tool, permission and checkpoint services.
 // [AgentRuntime] Cấu trúc dữ liệu (struct) biểu diễn Agent tự hành bộ thực thi AgentRuntime (internal/agent/runtime.go).
 type AgentRuntime struct {
-	contextEngine              *tfContext.Engine
-	capManager                 *capabilities.Manager
-	planner                    *Planner
+	contextEngine *tfContext.Engine
+	capManager    *capabilities.Manager
+
 	executor                   *toolExecutor
 	verifier                   *Verifier
 	checkpoints                CheckpointProvider
@@ -702,9 +702,9 @@ func NewAgentRuntime(
 ) *AgentRuntime {
 	cfg := DefaultAgentRuntimeConfig()
 	h := &AgentRuntime{
-		contextEngine:  ce,
-		capManager:     cm,
-		planner:        NewPlanner(),
+		contextEngine: ce,
+		capManager:    cm,
+
 		executor:       newToolExecutor(cm),
 		verifier:       NewVerifier(),
 		checkpoints:    cp,
@@ -731,9 +731,9 @@ func NewAgentRuntimeWithConfig(
 	eventCb func(event AgentEvent),
 ) *AgentRuntime {
 	h := &AgentRuntime{
-		contextEngine:  ce,
-		capManager:     cm,
-		planner:        NewPlanner(),
+		contextEngine: ce,
+		capManager:    cm,
+
 		executor:       newToolExecutor(cm),
 		verifier:       NewVerifier(),
 		checkpoints:    cp,
@@ -1275,6 +1275,19 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if pinned, ok := ctx.Value(cronRuntimeConfigContextKey{}).(AgentRuntimeConfig); ok {
 		runConfig = cloneRuntimeConfig(pinned)
 	}
+	harnessProfile, profileErr := ResolveHarnessProfile(runConfig.HarnessProfile, isAssistantRuntimeSession(sessionID))
+	if profileErr != nil {
+		return nil, profileErr
+	}
+	if _, managed := loopCtx.Value(domainAttemptContextKey{}).(*DomainAttempt); managed && runConfig.HarnessProfile == "" {
+		harnessProfile = HarnessLegacy
+	}
+	if harnessProfile.enabled() {
+		runConfig.HarnessProfile = harnessProfile
+		runConfig.ERTBCanaryEnabled = false
+		runConfig.ERTBToolTransport = "native"
+		loopCtx = context.WithValue(loopCtx, harnessProfileContextKey{}, harnessProfile)
+	}
 	loopCtx, stopTask := context.WithTimeout(loopCtx, timeoutSeconds(runConfig.Timeouts.TaskSeconds, 300))
 	defer stopTask()
 	loopCtx = context.WithValue(loopCtx, runtimeTimeoutPolicyKey{}, runConfig.Timeouts)
@@ -1284,7 +1297,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		runConfig.MaxTurns = DefaultAgentRuntimeConfig().MaxTurns
 	}
 	startedAt := time.Now()
-	h.emit("run_started", sessionID, map[string]any{"model": runConfig.Model, "prompt": currentPromptText(userGoal)})
+	h.emit("run_started", sessionID, map[string]any{"model": runConfig.Model, "prompt": currentPromptText(userGoal), "harness_profile": harnessProfile})
 	defer func() {
 		payload := ExecutionOutcome(result, runErr)
 		payload["success"], payload["duration_ms"], payload["model"] = runErr == nil && (result == nil || result.StopReason == ""), time.Since(startedAt).Milliseconds(), runConfig.Model
@@ -1292,7 +1305,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}()
 	var history *ContextHistory
 	defer func() {
-		if history != nil && result != nil && result.TaskCompleted && runErr == nil && ctx.Err() == nil && ctx.Value(skipBackgroundReviewContextKey{}) != true {
+		if harnessProfile.backgroundReview() && history != nil && result != nil && result.TaskCompleted && runErr == nil && ctx.Err() == nil && ctx.Value(skipBackgroundReviewContextKey{}) != true {
 			assistantAnswer := ""
 			toolCount := 0
 			if result != nil {
@@ -1501,9 +1514,19 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		workingDir := h.sessions.lifecycle.workingDir(sessionID)
 
 		if h.contextEngine != nil {
-			contextData = h.contextEngine.AssembleContextInDirWithProfile(cleanGoal, targetFile, targetCode, workingDir, availableTools, availableToolsets, runConfig.AssistantPromptProfile)
-			if memory := h.contextEngine.GetMemoryManager(); memory != nil {
-				if recall, recallErr := memory.PrefetchContext(loopCtx, cleanGoal, sessionID); recallErr != nil {
+			switch harnessProfile {
+			case HarnessMinimal:
+				contextData = targetCode
+			case HarnessAssistant, HarnessCoding, HarnessResearch:
+				contextData = h.contextEngine.AssembleContextInDirWithProfile(cleanGoal, targetFile, targetCode, workingDir, availableTools, availableToolsets, "compact")
+			default:
+				contextData = h.contextEngine.AssembleContextInDirWithProfile(cleanGoal, targetFile, targetCode, workingDir, availableTools, availableToolsets, runConfig.AssistantPromptProfile)
+			}
+			if memory := h.contextEngine.GetMemoryManager(); memory != nil && harnessProfile.externalRecall() {
+				recallCtx, cancelRecall := harnessProfile.recallContext(loopCtx)
+				recall, recallErr := memory.PrefetchContext(recallCtx, cleanGoal, sessionID)
+				cancelRecall()
+				if recallErr != nil {
 					logger.Log("WARN", "Memory", fmt.Sprintf("external memory recall failed: %v", recallErr))
 				} else if strings.TrimSpace(recall) != "" {
 					if strings.EqualFold(strings.TrimSpace(runConfig.AssistantPromptProfile), "compact") && len(recall) > 1200 {
@@ -1522,11 +1545,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 
 	// 2. Lập kế hoạch thực thi sơ bộ (Planner)
-	plan, err := h.planner.GeneratePlan(loopCtx, cleanGoal, contextData)
-	if err != nil {
-		h.emit("error", sessionID, err.Error())
-		return nil, fmt.Errorf("lập kế hoạch thất bại: %w", err)
-	}
+	now := time.Now()
+	plan := &Plan{ID: fmt.Sprintf("plan_%d", now.UnixMilli()), Goal: cleanGoal, CreatedAt: now}
 
 	if planExecutionRequest && approvedPlan != nil {
 		plan = clonePlan(approvedPlan)
@@ -1567,7 +1587,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 
 	// 4. Chuẩn bị Tool Schemas cho AI
-	toolSchemas := h.buildOpenAIToolSchemas()
+	var toolSchemas []map[string]any
+	if harnessProfile.enabled() && !planningRequest && !planExecutionRequest {
+		toolSchemas = harnessProfile.startupSchemas(h.buildOpenAIToolSchemas(true))
+	} else {
+		toolSchemas = h.buildOpenAIToolSchemas()
+	}
 	if planningRequest {
 		// Prefer the bounded local snapshot; expose only two read tools if it is unavailable.
 		toolSchemas = planningToolSchemas(toolSchemas, planContextInspected)
@@ -1734,7 +1759,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 		compactedContext = sessionCompaction.RenderForContext(compactedBudget)
 	}
+	capabilitySummary := ""
+	if !harnessProfile.enabled() {
+		capabilitySummary = h.BuildCapabilityTruthSummaryWithCeiling(runConfig, actionScope, taskAuth.HostCeiling, isCompactProfile)
+	}
 	promptProjection := ProjectPrompt(PromptComposeInput{
+		HarnessProfile:        harnessProfile,
 		Role:                  promptRole,
 		Profile:               runConfig.AssistantPromptProfile,
 		TransportERTB:         usesERTBTextTransport(runConfig),
@@ -1745,7 +1775,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		HasExplicitTaskScope:  hasExplicitTaskAuth,
 		Contract:              contract,
 		IncludeContractBlock:  includeContractBlock,
-		CapabilitySummary:     h.BuildCapabilityTruthSummaryWithCeiling(runConfig, actionScope, taskAuth.HostCeiling, isCompactProfile),
+		CapabilitySummary:     capabilitySummary,
 		DynamicContext:        contextData,
 		CompactedContext:      compactedContext,
 		ExtraTurnContext:      extraPrompt,
@@ -2226,6 +2256,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			actionScope,
 			resumedPermScope,
 		)
+		if harnessProfile == HarnessMinimal {
+			activeTurnTools = harnessProfile.startupSchemas(activeTurnTools)
+		}
 		// Pre-dispatch cumulative budget reservation (P11-03): NEVER reset across restarts!
 		if (runBudgetMaxTokens > 0 && runUsedTokens >= runBudgetMaxTokens) ||
 			(runBudgetMaxRequests > 0 && runUsedRequests >= runBudgetMaxRequests) ||
@@ -2281,9 +2314,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			runtimeNotice += "\nThe exact requested patch is already committed and verified. This is the final answer phase. Do not emit or repeat tool directives; summarize only the verified result."
 		}
 		modelHistory := history
+		if harnessProfile.enabled() {
+			modelHistory = projectRepeatedReadResults(history, currentTurnReceipts, activeUserMsg)
+		}
 		currentResearch := researchPolicy()
 		if currentResearch {
-			modelHistory = projectResearchHistory(history, currentTurnReceipts, activeUserMsg)
+			modelHistory = projectResearchHistory(modelHistory, currentTurnReceipts, activeUserMsg)
 			runtimeNotice += "\n" + goalLedger.RenderDynamicEnvelopeBlock()
 			if researchSynthesis {
 				runtimeNotice += "\nVerified research evidence is sufficient. Give a final answer from the records. Tool execution is closed."
@@ -4267,8 +4303,13 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 
 		postBatchReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 		orch.RecordObservedBatch(turn, len(executedBatchNames), postBatchReceipts)
+		var batchEvidence *HostStructuredEvidenceLedger
+		evidenceCollected := false
+		pivotSuggested := false
 		if researchPolicy() && !terminalToolFailure && !completionPending {
-			ledger := BuildHostStructuredEvidenceLedger(postBatchReceipts)
+			batchEvidence = BuildHostStructuredEvidenceLedger(postBatchReceipts)
+			evidenceCollected = true
+			ledger := batchEvidence
 			observedStructuredResearch = ledger != nil
 			if observedStructuredResearch {
 				goalLedger.RecordTurnEvidence(postBatchReceipts, ledger, workspaceRoot, false)
@@ -4323,6 +4364,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						break
 					}
 				case decision.ShouldContinue && decision.NudgeMessage != "":
+					pivotSuggested = true
 					history.Add(map[string]any{"role": "user", "content": decision.NudgeMessage,
 						"_transient_nudge": true, "_provenance": "runtime_internal"})
 				}
@@ -4331,8 +4373,12 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				}
 			}
 		}
-		if !orch.LegacyMode && !terminalToolFailure && !completionPending && turn < runConfig.MaxTurns {
-			ledger := BuildHostStructuredEvidenceLedger(postBatchReceipts)
+		if !orch.LegacyMode && !terminalToolFailure && !completionPending && turn < runConfig.MaxTurns &&
+			(!harnessProfile.enabled() || !pivotSuggested) {
+			if !evidenceCollected {
+				batchEvidence = BuildHostStructuredEvidenceLedger(postBatchReceipts)
+			}
+			ledger := batchEvidence
 			if ledger != nil && ledger.SearchRequestedCount > ledger.SearchVerifiedMatchedCount && ledger.FetchCalls == 0 &&
 				!haltedUncertain && !hasUnknownOutcomeReceipt(postBatchReceipts) {
 				// Advise the next turn without consuming a diagnostic pivot.

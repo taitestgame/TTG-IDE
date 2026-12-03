@@ -85,7 +85,10 @@ func ProjectPrompt(in PromptComposeInput) PromptProjection {
 
 	var stablePrefix string
 	mode := "full"
-	if useLean {
+	if in.HarnessProfile.enabled() && !in.TransportERTB {
+		mode = string(in.HarnessProfile)
+		stablePrefix = shortHarnessPrefix(in)
+	} else if useLean {
 		mode = "lean"
 		stablePrefix = buildLeanStableSystemPrefix(in)
 	} else {
@@ -125,7 +128,7 @@ func ProjectPrompt(in PromptComposeInput) PromptProjection {
 		envParts = append(envParts, "Image attachment active: inspect visible details directly, separate readable text from uncertain text, and state plainly if the selected model cannot inspect images.")
 	}
 	if in.IncludeContractBlock {
-		if cb := strings.TrimSpace(in.Contract.PromptBlock()); cb != "" && useLean {
+		if cb := strings.TrimSpace(in.Contract.PromptBlock()); cb != "" && (useLean || in.HarnessProfile.enabled()) {
 			envParts = append(envParts, cb)
 		}
 	}

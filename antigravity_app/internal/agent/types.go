@@ -324,6 +324,7 @@ func DefaultOutputTokenLimit(baseURL string) int {
 // AgentRuntimeConfig contains model, safety, context and session runtime settings.
 // [AgentRuntimeConfig] Cấu trúc dữ liệu (struct) biểu diễn Agent tự hành bộ thực thi AgentRuntime cấu hình hệ thống (internal/agent/types.go).
 type AgentRuntimeConfig struct {
+	HarnessProfile           HarnessProfile       `json:"harnessProfile,omitempty"`
 	CompactFailureCapsules   bool                 `json:"compactFailureCapsules,omitempty"` // research opt-in; no authority or parser change
 	LocalOnly                bool                 `json:"localOnly,omitempty"`
 	AllowedRedirectHosts     []string             `json:"allowedRedirectHosts,omitempty"`

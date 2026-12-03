@@ -199,7 +199,7 @@ type ERTBCanaryTelemetry struct {
 // IsERTBCanaryEnabled kiểm tra xem chế độ Canary của Bản 1 (`hanesstool`) có được bật hay không.
 // Nếu Kill Switch kích hoạt, luôn trả về `false`.
 func IsERTBCanaryEnabled(cfg AgentRuntimeConfig) bool {
-	if IsERTBCanaryKillSwitchTripped() {
+	if cfg.HarnessProfile.enabled() || IsERTBCanaryKillSwitchTripped() {
 		return false
 	}
 	if cfg.ERTBCanaryEnabled {
