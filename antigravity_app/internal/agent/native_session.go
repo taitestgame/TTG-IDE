@@ -581,27 +581,30 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			plan.CompletionContract = &contract
 		}
 		if inspection || resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {
-			// A read-only continuation completes when the model returns a final answer
-			// after successful, verified reads. The caller independently judges its contents.
-			reads := len(plan.ToolCalls) > 0
-			if !reads && resumed != nil && len(resumed.Receipts) > 0 && len(resumed.PendingSteps) == 0 {
-				reads = true
-				for _, r := range resumed.Receipts {
-					if !r.Verified || !r.Success || r.Outcome != capabilities.OutcomeNoEffect {
-						reads = false
-						break
-					}
+			// Known failures can be followed by successful reads. The caller
+			// independently judges whether the answer covers the requested facts.
+			reads, onlyReads := false, true
+			observe := func(r *ExecutionReceipt) {
+				if r == nil {
+					return
+				}
+				if r.Outcome == capabilities.OutcomeCommitted || r.Outcome == capabilities.OutcomeUnknown {
+					onlyReads = false
+				}
+				if r.Verified && r.Success && r.Outcome == capabilities.OutcomeNoEffect {
+					reads = true
+				}
+			}
+			if resumed != nil {
+				for i := range resumed.Receipts {
+					observe(&resumed.Receipts[i])
 				}
 			}
 			for _, c := range plan.ToolCalls {
-				r := c.Receipt
-				if c.IsError || r == nil || !r.Verified || !r.Success || r.Outcome != capabilities.OutcomeNoEffect {
-					reads = false
-					break
-				}
+				observe(c.Receipt)
 			}
-			plan.TaskCompleted = reads
-			plan.ExecutionEvidenceVerified = reads
+			plan.TaskCompleted = reads && onlyReads
+			plan.ExecutionEvidenceVerified = onlyReads && reads
 		}
 	}
 	plan.Answer = answer

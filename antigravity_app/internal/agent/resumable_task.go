@@ -437,7 +437,9 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 		}
 		if stepStatus == "COMPLETED" {
 			completedSteps = append(completedSteps, st)
-		} else {
+		} else if snap.NativeSeq == 0 || stepStatus == "UNKNOWN" {
+			// A native checkpoint already contains the complete model/tool batch.
+			// A known failure belongs in its receipts, not in the pending replay set.
 			pendingSteps = append(pendingSteps, st)
 		}
 		walRefs = append(walRefs, WALReference{

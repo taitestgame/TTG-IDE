@@ -206,3 +206,51 @@ func TestNativeProviderDeadlineKeepsVerifiedProgress(t *testing.T) {
 		t.Fatalf("missing verified read receipt after provider deadline: %#v", plan.ToolCalls)
 	}
 }
+
+func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "result.txt"), []byte("Result: DUNE-84\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			writeSSENativeToolCall(w, "missing", "read_file", map[string]any{"path": "absent.txt"})
+		case 2:
+			writeSSENativeToolCall(w, "result", "read_file", map[string]any{"path": "result.txt"})
+		default:
+			writeSSEChunks(w, []string{"DUNE-84"})
+		}
+	}))
+	defer srv.Close()
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = agent.WithActionScope(ctx, agent.NewActionScope("native read-only replay", []agent.EffectKind{agent.EffectRead}, nil, ws))
+	var taskID string
+	app.agentRuntime.SetAfterTurnCheckpointHook(func(turn int, id string) {
+		if turn == 2 {
+			taskID = id
+			cancel()
+		}
+	})
+	_, err := app.triggerAgent(ctx, "sess_native_read_recovery", "Read result.txt and return its reference.", "", nil)
+	app.agentRuntime.SetAfterTurnCheckpointHook(nil)
+	if err == nil || taskID == "" {
+		t.Fatalf("expected interruption at the second checkpoint: task=%q err=%v", taskID, err)
+	}
+	fingerprint := agent.ComputeWorkspaceSourceFingerprint(ws)
+	recovery, err := app.PlanTaskRecovery(taskID, fingerprint)
+	if err != nil || !recovery.CanResumeAutomatically || len(recovery.SafePendingSteps) != 0 {
+		t.Fatalf("a recorded failed read must not block resume: %#v %v", recovery, err)
+	}
+	resumed, err := app.ResumeTaskSafe(taskID, fingerprint, recovery.FencingToken)
+	if err != nil || resumed.Status != agent.TaskStateCompleted || requests.Load() != 3 {
+		t.Fatalf("expected one synthesis request and no replay: status=%s requests=%d err=%v", resumed.Status, requests.Load(), err)
+	}
+	if resumed.ContextSnapshot == nil || recovery.RestoredContext == nil || resumed.ContextSnapshot.RequestID == "" || resumed.ContextSnapshot.RequestID != recovery.RestoredContext.RequestID {
+		t.Fatal("resume lost the original WAL request identity")
+	}
+}
