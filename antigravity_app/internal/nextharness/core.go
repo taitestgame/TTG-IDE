@@ -123,6 +123,14 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		defs := host.Definitions()
 		outgoing := history
 		synthesis := attempt == maxRequests-1
+		if budget, ok := model.(interface{ RemainingRequests(context.Context) int }); ok {
+			switch budget.RemainingRequests(ctx) {
+			case 0:
+				return interrupt(ErrBudget)
+			case 1:
+				synthesis = true
+			}
+		}
 		if synthesis {
 			defs = nil
 			outgoing = append([]Message{wire(map[string]string{"role": "system", "content": "This is the final response. Summarize the available evidence, identify unfinished work, and do not request tools."})}, history...)

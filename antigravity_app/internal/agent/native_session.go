@@ -47,6 +47,11 @@ type nativeSessionModel struct {
 	session, system string
 }
 
+func (m nativeSessionModel) RemainingRequests(ctx context.Context) int {
+	requests, _, _ := collectRemainingStreamRepairBudgets(ctx, m.session, m.cfg, nil)
+	return requests
+}
+
 func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
 	var messages, defs []map[string]any
 	if m.system != "" {
@@ -251,14 +256,20 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		if err := json.Unmarshal([]byte(c.Function.Arguments), &call.Arguments); err != nil {
 			return "", err
 		}
+		reject := func(reason string) (string, error) {
+			call.IsError = true
+			call.Result = reason
+			plan.ToolCalls = append(plan.ToolCalls, call)
+			return reason, nil
+		}
 		if resumed != nil {
 			if e := resumed.PermissionScope.AuthorizeStep(h.capManager, root, TaskStep{ID: c.ID, Tool: call.Name, Arguments: call.Arguments, Idempotent: true}); e != nil {
-				return "Permission denied: " + e.Error(), nil
+				return reject("Permission denied: " + e.Error())
 			}
 		}
 		op, err := h.PrepareOperation(ctx, session, call, h.capManager)
 		if err != nil {
-			return "Operation rejected: " + err.Error(), nil
+			return reject("Operation rejected: " + err.Error())
 		}
 		result, _, err := h.ExecutePrepared(ctx, op)
 		if result.Receipt == nil {

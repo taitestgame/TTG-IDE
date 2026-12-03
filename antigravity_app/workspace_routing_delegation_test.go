@@ -114,13 +114,21 @@ func TestTask1_WorkspaceReadRoutingAndWriteIsolation(t *testing.T) {
 		defer blockSrv.Close()
 		app2 := bootScriptedHardeningApp(t, ws, blockSrv.URL+"/v1", "native", "full")
 		defer app2.shutdown(context.Background())
-		_, blockErr := app2.assistant().execute(grantCtx, "asst_task1_block_write", "Ghi đè discount.go", nil)
-		if blockErr == nil {
-			t.Fatalf("SECURITY FAILURE: expected absolute write_file to project root to be blocked")
+		blocked, _ := app2.assistant().execute(grantCtx, "asst_task1_block_write", "Ghi đè discount.go", nil)
+		denied := false
+		if blocked != nil {
+			for _, call := range blocked.ToolCalls {
+				if call.ID == "w_abs" && call.IsError && (strings.Contains(call.Result, "ACTION_OUT_OF_SCOPE") || strings.Contains(call.Result, "TARGET_OUT_OF_SCOPE")) {
+					denied = true
+				}
+			}
 		}
 		b, _ := os.ReadFile(filepath.Join(ws, "discount.go"))
 		if string(b) != origDiscount {
 			t.Fatalf("SECURITY FAILURE: project discount.go was overwritten! got=%q", string(b))
+		}
+		if !denied {
+			t.Fatalf("missing host denial for project write, plan=%+v", blocked)
 		}
 	})
 

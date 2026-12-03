@@ -719,7 +719,9 @@ func TestM4_D10_SubagentHydratesDescribedTools(t *testing.T) {
 	})
 	agentTools.RegisterToolBridge(rt.capManager, rt)
 
-	res, err := rt.RunSubAgent(context.Background(), "parent_m4_sub", "Discover and invoke mcp__audit__inspect", "Use tool_describe then call mcp__audit__inspect.")
+	manager := newM3SQLiteResumableManager(t, ws)
+	ctx := context.WithValue(context.Background(), nativeStoreKey{}, manager.store.(*SQLiteResumableStore).conn)
+	res, err := rt.RunSubAgent(ctx, "parent_m4_sub", "Discover and invoke mcp__audit__inspect", "Use tool_describe then call mcp__audit__inspect.")
 	if err != nil {
 		t.Fatalf("RunSubAgent failed: %v", err)
 	}
