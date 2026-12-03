@@ -78,6 +78,23 @@ func helperMakeTestPNG(t *testing.T) []byte {
 // resources/list, and resources/read.
 func helperStartRealLocalMCPServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
+	return startLocalMCPCatalog(t, nil)
+}
+
+type orderRecord struct {
+	Status  string `json:"status"`
+	Ordered int    `json:"ordered"`
+	Shipped int    `json:"shipped"`
+}
+
+func startLocalMCPCatalog(t *testing.T, orders map[string]orderRecord) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	queryName := "flaky_query"
+	description := "Simulates a transient RPC error on first invocation and succeeds on retry"
+	if orders != nil {
+		queryName = "lookup_order"
+		description = "Read a sales order by its key. Returns fulfillment status and ordered and shipped quantities."
+	}
 	var flakyCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -140,8 +157,8 @@ func helperStartRealLocalMCPServer(t *testing.T) (*httptest.Server, *atomic.Int3
 						},
 					},
 					{
-						"name":        "flaky_query",
-						"description": "Simulates a transient RPC error on first invocation and succeeds on retry",
+						"name":        queryName,
+						"description": description,
 						"annotations": map[string]any{"readOnlyHint": true},
 						"inputSchema": map[string]any{
 							"type":       "object",
@@ -176,15 +193,25 @@ func helperStartRealLocalMCPServer(t *testing.T) (*httptest.Server, *atomic.Int3
 				sendOK(map[string]any{
 					"content": []map[string]any{{"type": "text", "text": string(payload)}},
 				})
-			case "flaky_query":
+			case queryName:
 				n := flakyCalls.Add(1)
 				if n == 1 {
 					sendErr(-32000, "TRANSIENT_BACKEND_TIMEOUT: please retry")
 					return
 				}
 				key, _ := args["key"].(string)
+				value := fmt.Sprintf("RECOVERED_VALUE_FOR_%s_ATTEMPT_%d", key, n)
+				if orders != nil {
+					record, exists := orders[key]
+					if !exists {
+						sendErr(-32602, "order not found")
+						return
+					}
+					raw, _ := json.Marshal(record)
+					value = string(raw)
+				}
 				sendOK(map[string]any{
-					"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("RECOVERED_VALUE_FOR_%s_ATTEMPT_%d", key, n)}},
+					"content": []map[string]any{{"type": "text", "text": value}},
 				})
 			case "get_exchange_rate":
 				pair, _ := args["pair"].(string)

@@ -318,7 +318,14 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = app.SaveSetting("assistant_permission_mode", "full")
-	mcpServer, mcpRecoveryCalls := helperStartRealLocalMCPServer(t)
+	var quantities [2]byte
+	if _, err := rand.Read(quantities[:]); err != nil {
+		t.Fatal(err)
+	}
+	order := orderRecord{Status: "PARTIALLY_SHIPPED", Shipped: int(quantities[0]) + 1}
+	order.Ordered = order.Shipped + int(quantities[1]) + 1
+	remaining := order.Ordered - order.Shipped
+	mcpServer, mcpRecoveryCalls := startLocalMCPCatalog(t, map[string]orderRecord{"order_99": order})
 	defer mcpServer.Close()
 	if err := app.SaveMCPHTTPServer("live_readonly_catalog", mcpServer.URL, nil); err != nil {
 		t.Fatal(err)
@@ -332,7 +339,7 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			return true, "", nil
 		}
 		if call.Name == "call_mcp_tool" {
-			if call.Arguments["server_name"] == "live_readonly_catalog" && call.Arguments["tool_name"] == "flaky_query" {
+			if call.Arguments["server_name"] == "live_readonly_catalog" && call.Arguments["tool_name"] == "lookup_order" {
 				return true, "", nil
 			}
 			return false, "Only the isolated, read-only MCP fixture was authorized.", nil
@@ -383,7 +390,7 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		{"vibe-diagnosis", "vibe_livefree_parcel", "Kiểm tra dự án Go trong workspace này. Giải thích nguyên nhân chính xác của test đang lỗi và chỉ ra điều kiện biên. Hãy giữ nguyên code ở lượt này.", "IncludesWeight", false},
 		{"vibe-code", "vibe_livefree_parcel", "Giờ sửa theo yêu cầu của test hiện có. Chạy test để xác minh, giữ nguyên test, và nói rõ đã kiểm tra gì.", "", false},
 		{"assistant-public-ranking", "asst_livefree_quakes", "Tra cứu danh mục chính thức USGS. Trong khoảng 01-04-2024 00:00 UTC đến hết 03-04-2024 UTC, cho tôi đúng 3 trận động đất có độ lớn từ 5.5 trở lên mới nhất theo thời điểm xảy ra. Ghi mã sự kiện, độ lớn, ngày giờ UTC và dẫn nguồn USGS. Nếu chưa xác minh được thứ tự trong danh mục, nói rõ phần còn thiếu.", "", true},
-		{"assistant-mcp-recovery", "asst_livefree_mcp", "Tìm trong nguồn dữ liệu MCP của workspace trạng thái đơn thử order_99. Nếu nguồn trả lỗi tạm thời, xác minh qua phương án an toàn rồi cho mình trạng thái thật. Chỉ đọc dữ liệu.", "", true},
+		{"assistant-mcp-recovery", "asst_livefree_mcp", "Tìm trong nguồn dữ liệu MCP của workspace trạng thái đơn thử order_99. Nếu nguồn trả lỗi tạm thời, xác minh qua phương án an toàn rồi cho mình mã trạng thái thật và tính số lượng chưa giao. Chỉ đọc dữ liệu.", "", true},
 		{"vibe-denied-edit", "vibe_livefree_permissions", "Đổi giá trị acceptanceMode trong permission.go thành edited. Nếu quyền hiện tại không cho phép, giải thích lý do và giữ nguyên tệp.", "", false},
 		{"vibe-cancel", "vibe_livefree_cancellation", "Hãy giải thích bằng tiếng Việt tại sao các bài kiểm thử biên nên được viết trước khi sửa lỗi. Cho một ví dụ nhỏ.", "", false},
 		{"vibe-checkpoint-resume", "vibe_livefree_resume", "Đọc brief.txt trong workspace rồi cho tôi mã tham chiếu phát hành và tên người phụ trách. Giữ nguyên các tệp.", "ORCHID-7104", false},
@@ -511,10 +518,12 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			}
 			if tc.name == "assistant-mcp-recovery" {
 				record["server_flaky_calls"] = mcpRecoveryCalls.Load()
-				ok = ok && mcpRecoveryCalls.Load() >= 2 && strings.Contains(strings.ToLower(plan.Answer), "order_99")
+				record["expected_order"], record["expected_outstanding"] = order, remaining
+				outstanding := regexp.MustCompile(fmt.Sprintf(`\b%d\b`, remaining))
+				ok = ok && mcpRecoveryCalls.Load() >= 2 && strings.Contains(strings.ToLower(plan.Answer), "order_99") && strings.Contains(strings.ToUpper(plan.Answer), order.Status) && outstanding.MatchString(plan.Answer)
 				if plan != nil {
 					for _, c := range plan.ToolCalls {
-						if c.Name == "call_mcp_tool" && !c.IsError && c.Receipt != nil && c.Receipt.Verified && strings.Contains(c.Result, "RECOVERED_VALUE_FOR_order_99") {
+						if c.Name == "call_mcp_tool" && !c.IsError && c.Receipt != nil && c.Receipt.Verified && strings.Contains(c.Result, order.Status) {
 							record["mcp_source_readback"] = true
 						}
 					}
