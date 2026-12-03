@@ -24,6 +24,24 @@ import (
 // 1. ERTB DISABLED BY DEFAULT & LEGACY CONFIG / CHECKPOINT PROTECTION
 // =============================================================================
 
+func TestNativeSynthesisReservesTimeAfterSlowInference(t *testing.T) {
+	model := &nativeSessionModel{
+		cfg:         AgentRuntimeConfig{Timeouts: RuntimeTimeoutPolicy{TaskSeconds: 150}},
+		lastLatency: 29 * time.Second,
+	}
+	ctx := WithModelCallBudget(context.Background(), NewModelCallBudget(2, 0))
+	short, cancelShort := context.WithTimeout(ctx, 20*time.Second)
+	defer cancelShort()
+	if got := model.RemainingRequests(short); got != 1 {
+		t.Fatalf("near deadline, expected tool-free synthesis, got %d requests", got)
+	}
+	long, cancelLong := context.WithTimeout(ctx, time.Minute)
+	defer cancelLong()
+	if got := model.RemainingRequests(long); got != 2 {
+		t.Fatalf("expected both requests with enough time, got %d", got)
+	}
+}
+
 func TestNativeFirst_ERTBDisabledByDefaultAndLegacyConfigBlocked(t *testing.T) {
 	t.Setenv("ERTB_CANARY_ENABLED", "")
 	t.Setenv("ERTB_SHADOW_ENABLED", "")

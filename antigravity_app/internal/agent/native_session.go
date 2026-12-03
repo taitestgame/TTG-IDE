@@ -63,10 +63,18 @@ type nativeSessionModel struct {
 	host            *AgentRuntime
 	cfg             AgentRuntimeConfig
 	session, system string
+	lastLatency     time.Duration
 }
 
-func (m nativeSessionModel) RemainingRequests(ctx context.Context) int {
+func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 	requests, _, _ := collectRemainingStreamRepairBudgets(ctx, m.session, m.cfg, nil)
+	if deadline, ok := ctx.Deadline(); ok && requests != 0 {
+		task := timeoutSeconds(m.cfg.Timeouts.TaskSeconds, 300)
+		reserve := min(task/5, max(researchSynthesisReserve(m.cfg.Timeouts), m.lastLatency))
+		if time.Until(deadline) <= reserve {
+			return 1
+		}
+	}
 	return requests
 }
 
@@ -150,7 +158,11 @@ func (m nativeSessionModel) completeRoute(ctx context.Context, history, tools []
 	if len(tools) > 0 {
 		ctx = reserveSynthesisRequest(ctx)
 	}
+	start := time.Now()
 	out, err := m.host.callModelOrFallbackWithConfig(ctx, m.session, m.cfg, messages, defs)
+	if err == nil {
+		m.lastLatency = time.Since(start)
+	}
 	if errors.Is(err, errReservedSynthesisRequest) {
 		if len(tools) > 0 {
 			return nil, "", errors.Join(err, nh.ErrSynthesisOnly)
@@ -502,7 +514,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if resumed != nil {
 		cfg.FallbackModels = nil
 	}
-	model := &nativeSessionModel{h, cfg, id, system}
+	model := &nativeSessionModel{host: h, cfg: cfg, session: id, system: system}
 	answer, err := core.Turn(ctx, id, input, model, tools, cfg.MaxTurns)
 	var limited *providerRateLimitError
 	var provider *nativeProviderFailure
