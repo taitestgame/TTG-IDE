@@ -400,8 +400,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	defer h.resetDescribedTools(id)
 	tools := sessionTools{Registry: registry, host: h, id: id, scope: scope, base: h.buildOpenAIToolSchemas()}
 	h.emit("run_started", id, map[string]any{"engine": "nextharness", "model": cfg.Model})
-	if len(files) > 0 {
-		input += fmt.Sprintf("\nContext files: %q", files)
+	if contextFiles := readOnlyContextFilesFromContext(ctx); len(contextFiles) > 0 {
+		input += fmt.Sprintf("\nContext files: %q", contextFiles)
 	}
 	if verify != "" {
 		input += "\nRequested verification: " + verify

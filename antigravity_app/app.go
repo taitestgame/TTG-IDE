@@ -2003,7 +2003,7 @@ func (a *App) nativeSession(ctx context.Context, gen uint64, workspace string, r
 	}
 	conn := db.Conn()
 	release()
-	return agent.RunNativeSession(ctx, conn, rt, id, system, input, verify, files, cfg)
+	return agent.RunNativeSession(agent.WithReadOnlyContextFiles(ctx, files), conn, rt, id, system, input, verify, nil, cfg)
 }
 
 func (a *App) TriggerAgent(sessionID, prompt, verifyCmd string, files []string) (*agent.Plan, error) {
@@ -2017,7 +2017,7 @@ func (a *App) triggerAgent(ctx context.Context, sessionID, prompt, verifyCmd str
 	defer a.endAgentRun(sessionID)
 	// D07: UI-attached files are read-only context attachments, NEVER an automatic mutation grant.
 	execCtx := agent.WithReadOnlyContextFiles(ctx, files)
-	return a.nativeSession(execCtx, a.currentWorkspaceGeneration(), a.activeWorkspace(), a.agentRuntime, sessionID, "", prompt, verifyCmd, files, a.agentRuntime.GetConfig())
+	return a.nativeSession(execCtx, a.currentWorkspaceGeneration(), a.activeWorkspace(), a.agentRuntime, sessionID, "", prompt, verifyCmd, nil, a.agentRuntime.GetConfig())
 }
 
 // TriggerPlan starts the saved session plan through an explicit UI action.

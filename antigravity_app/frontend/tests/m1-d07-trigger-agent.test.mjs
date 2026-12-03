@@ -11,13 +11,14 @@ test('D07: TriggerAgent decouples UI file attachments and @mentions from mutatio
   const appGo = fs.readFileSync(appGoPath, 'utf8');
   const start = appGo.indexOf('func (a *App) TriggerAgent(');
   assert.ok(start >= 0, 'TriggerAgent must exist in app.go');
-  const snippet = appGo.slice(start, start + 650);
+  const snippet = appGo.slice(start, appGo.indexOf('\n}', appGo.indexOf('func (a *App) triggerAgent(', start)));
   assert.ok(
     snippet.includes('agent.WithReadOnlyContextFiles('),
     'TriggerAgent must pass UI-attached files strictly via agent.WithReadOnlyContextFiles',
   );
   assert.ok(
-    snippet.includes('Execute(execCtx, sessionID, prompt, verifyCmd, nil)'),
-    'TriggerAgent must pass nil targetFiles to Execute so read-context attachments never grant write permissions',
+    snippet.includes('a.nativeSession(execCtx,') &&
+      snippet.includes('sessionID, "", prompt, verifyCmd, nil,'),
+    'TriggerAgent must pass nil targetFiles to the native session so read-context attachments never grant write permissions',
   );
 });
