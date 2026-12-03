@@ -1073,22 +1073,30 @@ func RegisterMCPTools(cm *capabilities.Manager, workspaceRoot string) {
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"server_name": map[string]any{"type": "string", "description": "Name of the MCP server to list tools from (optional; omit to list configured servers)"},
+					"server_name": map[string]any{"type": "string", "description": "Name of the MCP server to inspect. Omit to list configured servers and inspect tools if there is just one."},
 				},
 			},
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			sName, _ := args["server_name"].(string)
+			serverList := ""
 			if sName == "" {
 				servers := publicMCPServers(mgr)
 				b, _ := json.MarshalIndent(servers, "", "  ")
-				return fmt.Sprintf("Configured MCP servers:\n%s\nSpecify server_name to inspect its tools.", string(b)), nil
+				serverList = fmt.Sprintf("Configured MCP servers:\n%s\n", b)
+				if len(servers) != 1 {
+					return serverList + "Specify server_name to inspect its tools.", nil
+				}
+				sName = servers[0]["name"]
 			}
 			sName = canonicalMCPServerName(mgr, sName)
 			catalog.watch(sName)
 
 			client, err := mgr.GetClient(ctx, sName)
 			if err != nil {
+				if serverList != "" {
+					return serverList + "Tool discovery unavailable: " + err.Error(), nil
+				}
 				return "", err
 			}
 
@@ -1102,7 +1110,7 @@ func RegisterMCPTools(cm *capabilities.Manager, workspaceRoot string) {
 			if err != nil {
 				return "", err
 			}
-			return string(b), nil
+			return serverList + string(b), nil
 		},
 	})
 

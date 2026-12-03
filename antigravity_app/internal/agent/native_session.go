@@ -22,6 +22,17 @@ type sessionTools struct {
 	id    string
 	scope ActionScope
 	base  []map[string]any
+	plan  *Plan
+}
+
+func (t sessionTools) Execute(ctx context.Context, session string, c nh.Call) (string, error) {
+	if !t.Registered(c.Function.Name) {
+		denial := ToolCall{ID: c.ID, Name: c.Function.Name, IsError: true, Result: "Tool unavailable in the current permission scope."}
+		_ = json.Unmarshal([]byte(c.Function.Arguments), &denial.Arguments)
+		t.plan.ToolCalls = append(t.plan.ToolCalls, denial)
+		return denial.Result, nil
+	}
+	return t.Registry.Execute(ctx, session, c)
 }
 
 func (t sessionTools) Definitions() []nh.Message {
@@ -401,7 +412,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	}
 	h.resetDescribedTools(id)
 	defer h.resetDescribedTools(id)
-	tools := sessionTools{Registry: registry, host: h, id: id, scope: scope, base: h.buildOpenAIToolSchemas()}
+	tools := sessionTools{Registry: registry, plan: plan, host: h, id: id, scope: scope, base: h.buildOpenAIToolSchemas()}
 	h.emit("run_started", id, map[string]any{"engine": "nextharness", "model": cfg.Model})
 	if contextFiles := readOnlyContextFilesFromContext(ctx); len(contextFiles) > 0 {
 		input += fmt.Sprintf("\nContext files: %q", contextFiles)
