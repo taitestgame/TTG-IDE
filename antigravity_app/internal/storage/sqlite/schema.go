@@ -29,6 +29,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS next_harness_events (
+    session TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    PRIMARY KEY(session,seq)
+);
+CREATE TRIGGER IF NOT EXISTS next_harness_delete_session AFTER DELETE ON sessions
+BEGIN DELETE FROM next_harness_events WHERE session=OLD.id; END;
+
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,

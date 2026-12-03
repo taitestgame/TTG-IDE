@@ -1996,14 +1996,28 @@ func (a *App) RevealInExplorer(path string) error {
 
 // TriggerAgent kích hoạt chu trình AI Agent Vibe Loop
 // [App.TriggerAgent] Tác dụng: Xử lý nghiệp vụ trigger Agent tự hành | Gọi tới: logger.Log, a.ensureMCPToolsReady, a.beginAgentRun, a.endAgentRun, Execute.
+func (a *App) nativeSession(ctx context.Context, gen uint64, workspace string, rt *agent.AgentRuntime, id, system, input, verify string, files []string, cfg agent.AgentRuntimeConfig) (*agent.Plan, error) {
+	db, release, err := a.databaseForGeneration(gen, workspace)
+	if err != nil {
+		return nil, err
+	}
+	conn := db.Conn()
+	release()
+	return agent.RunNativeSession(ctx, conn, rt, id, system, input, verify, files, cfg)
+}
+
 func (a *App) TriggerAgent(sessionID, prompt, verifyCmd string, files []string) (*agent.Plan, error) {
+	return a.triggerAgent(a.ctx, sessionID, prompt, verifyCmd, files)
+}
+
+func (a *App) triggerAgent(ctx context.Context, sessionID, prompt, verifyCmd string, files []string) (*agent.Plan, error) {
 	logger.Log("INFO", "Agent", fmt.Sprintf("TriggerAgent [session=%s]: received prompt (%d chars), readContextFiles=%v", sessionID, len(prompt), files))
-	a.ensureMCPToolsReady(a.ctx, prompt, a.capManager)
+	a.ensureMCPToolsReady(ctx, prompt, a.capManager)
 	a.beginAgentRun(sessionID)
 	defer a.endAgentRun(sessionID)
 	// D07: UI-attached files are read-only context attachments, NEVER an automatic mutation grant.
-	execCtx := agent.WithReadOnlyContextFiles(a.ctx, files)
-	return a.agentRuntime.Execute(execCtx, sessionID, prompt, verifyCmd, nil)
+	execCtx := agent.WithReadOnlyContextFiles(ctx, files)
+	return a.nativeSession(execCtx, a.currentWorkspaceGeneration(), a.activeWorkspace(), a.agentRuntime, sessionID, "", prompt, verifyCmd, files, a.agentRuntime.GetConfig())
 }
 
 // TriggerPlan starts the saved session plan through an explicit UI action.
@@ -2012,10 +2026,15 @@ func (a *App) TriggerPlan(sessionID string) (*agent.Plan, error) {
 	logger.Log("INFO", "Agent", fmt.Sprintf("TriggerPlan [session=%s]", sessionID))
 	a.beginAgentRun(sessionID)
 	defer a.endAgentRun(sessionID)
-	if _, err := a.agentRuntime.ApproveSessionPlan(sessionID); err != nil {
+	saved, err := a.agentRuntime.ApproveSessionPlan(sessionID)
+	if err != nil {
 		return nil, err
 	}
-	return a.agentRuntime.ExecuteApprovedPlan(a.ctx, sessionID)
+	payload, err := json.Marshal(saved.Steps)
+	if err != nil {
+		return nil, err
+	}
+	return a.nativeSession(agent.WithHostOperationGrant(a.ctx, "approved_plan_execution"), a.currentWorkspaceGeneration(), a.activeWorkspace(), a.agentRuntime, sessionID, "", "Execute the approved plan: "+string(payload), "", nil, a.agentRuntime.GetConfig())
 }
 
 // SetPermissionMode cài đặt chế độ cấp quyền: "full", "ask", "plan"
@@ -8481,7 +8500,7 @@ func (s *assistantService) executeConfigured(ctx context.Context, id, prompt str
 			_ = s.app.saveSessionForGeneration(svcGen, svcWS, id, smartSessionTitle(origPrompt, 60))
 		}
 	}
-	plan, runErr := rt.ExecuteWithSystemAndConfig(ctx, id, system, prompt, attachments, cfg)
+	plan, runErr := s.app.nativeSession(ctx, svcGen, svcWS, rt, id, system, prompt, "", attachments, cfg)
 	if plan != nil {
 		claims := extractVerifiedTurnArtifactClaims(plan, id, s.tools)
 		verifiedArtifacts, artErr := asstArtifacts.CollectVerifiedTurnArtifactsForSession(
@@ -10179,9 +10198,9 @@ func (s *assistantService) launchCodeTurnWithContext(parentCtx context.Context, 
 		if err == nil {
 			if selectedModel != nil {
 				runCfg := s.app.agentRuntimeConfigForModel(codeRuntime.GetConfig(), *selectedModel)
-				plan, err = codeRuntime.ExecuteWithSystemAndConfig(codeCtx, id, "", modelGoal, files, runCfg)
+				plan, err = s.app.nativeSession(codeCtx, svcGen, svcWS, codeRuntime, id, "", modelGoal, "", files, runCfg)
 			} else {
-				plan, err = codeRuntime.Execute(codeCtx, id, modelGoal, "", files)
+				plan, err = s.app.nativeSession(codeCtx, svcGen, svcWS, codeRuntime, id, "", modelGoal, "", files, codeRuntime.GetConfig())
 			}
 		}
 		text := assistantAnswer(plan)

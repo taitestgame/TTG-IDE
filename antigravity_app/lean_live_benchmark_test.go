@@ -413,9 +413,24 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			if tc.assistant {
 				plan, runErr = app.assistant().executeConfigured(ctx, tc.session, tc.prompt, nil, &cfg)
 			} else {
-				plan, runErr = app.agentRuntime.ExecuteWithSystemAndConfig(ctx, tc.session, "", tc.prompt, nil, cfg)
+				plan, runErr = app.triggerAgent(ctx, tc.session, tc.prompt, "", nil)
 			}
 			record := map[string]any{"task": tc.name, "session": tc.session}
+			if db, release, e := app.database(); e == nil {
+				var events []string
+				rows, e := db.Conn().Query("SELECT kind FROM next_harness_events WHERE session=? ORDER BY seq", tc.session)
+				if e == nil {
+					for rows.Next() {
+						var kind string
+						if rows.Scan(&kind) == nil {
+							events = append(events, kind)
+						}
+					}
+					rows.Close()
+				}
+				release()
+				record["next_harness_events"] = events
+			}
 			if tc.name == "vibe-checkpoint-resume" && errors.Is(runErr, context.Canceled) && !taskGuard.hasUnknown {
 				app.agentRuntime.SetAfterTurnCheckpointHook(nil)
 				tasks, readErr := app.ListResumableTasks()

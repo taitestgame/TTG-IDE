@@ -67,14 +67,16 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			rows.Close()
 			return "", err
 		}
-		history = append(history, p)
+		if last != "interrupted" {
+			history = append(history, p)
+		}
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
 		return "", err
 	}
 	rows.Close()
-	if seq > 0 && last != "final" {
+	if seq > 0 && last != "final" && last != "interrupted" {
 		return "", errors.New("previous turn requires reconciliation")
 	}
 	record := func(writeCtx context.Context, k string, p Message) error {
@@ -88,14 +90,19 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 	if err = record(ctx, "user", wire(map[string]string{"role": "user", "content": input})); err != nil {
 		return "", err
 	}
-	defs := host.Definitions()
+
 	for attempt := 0; attempt < maxRequests; attempt++ {
 		if err = ctx.Err(); err != nil {
 			return "", err
 		}
-		p, reason, err := model.Complete(ctx, history, defs)
+		p, reason, err := model.Complete(ctx, history, host.Definitions())
 		if err != nil {
-			return "", err
+			// The previous tool batch was fully recorded before contacting the model.
+			// A new user turn can continue even when this provider response was truncated.
+			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			markErr := c.append(save, session, seq+1, "interrupted", Message("null"))
+			cancel()
+			return "", errors.Join(err, markErr)
 		}
 		var answer struct {
 			Role    string
@@ -140,5 +147,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			}
 		}
 	}
-	return "", errors.New("model request budget exhausted")
+	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return "", errors.Join(errors.New("model request budget exhausted"), c.append(save, session, seq+1, "interrupted", Message("null")))
 }

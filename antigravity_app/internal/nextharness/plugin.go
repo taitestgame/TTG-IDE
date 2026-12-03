@@ -105,7 +105,10 @@ func (r *Registry) Definitions() []Message {
 }
 func (r *Registry) Execute(ctx context.Context, s string, c Call) (result string, err error) {
 	t, ok := r.tools[c.Function.Name]
-	if !ok || r.authorize == nil {
+	if !ok {
+		return "Tool unavailable in the current permission scope.", nil
+	}
+	if r.authorize == nil {
 		return "", errors.New("tool unavailable")
 	}
 	if err = r.authorize(ctx, s, c); err != nil {

@@ -51,3 +51,31 @@ func TestCancelAfterExecutionPreservesResult(t *testing.T) {
 		t.Fatal("retried interrupted operation")
 	}
 }
+func TestProviderFailureAllowsNextUserTurn(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	core, err := Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := new(cancelHost)
+	unavailable := functionModel(func(context.Context, []Message, []Message) (Message, string, error) {
+		return nil, "", context.DeadlineExceeded
+	})
+	if _, err = core.Turn(ctx, "s", "first", unavailable, host, 1); err == nil {
+		t.Fatal("missing provider failure")
+	}
+	reply := functionModel(func(_ context.Context, messages, defs []Message) (Message, string, error) {
+		if len(messages) != 2 {
+			t.Fatalf("unexpected projected history %s", messages)
+		}
+		return Message(`{"role":"assistant","content":"ok"}`), "stop", nil
+	})
+	if _, err = core.Turn(ctx, "s", "continue", reply, host, 1); err != nil {
+		t.Fatal(err)
+	}
+}

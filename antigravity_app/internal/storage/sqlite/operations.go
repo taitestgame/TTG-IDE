@@ -1156,8 +1156,18 @@ func (d *DB) DeleteMessagesFromId(sessionID, messageID string) error {
 // DeleteSessionMessages clears a transcript while keeping its session record.
 // [DB.DeleteSessionMessages] Tác dụng: Xóa dữ liệu phiên hội thoại (Session) danh sách tin nhắn | Gọi tới: Exec.
 func (d *DB) DeleteSessionMessages(sessionID string) error {
-	_, err := d.conn.Exec(`DELETE FROM messages WHERE session_id=?`, sessionID)
-	return err
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec("DELETE FROM next_harness_events WHERE session=?", sessionID); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("DELETE FROM messages WHERE session_id=?", sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // [DB.DeleteTelegramChatMessages] Tác dụng: Xóa dữ liệu cổng kết nối Telegram Bot chat danh sách tin nhắn | Gọi tới: Begin, tx.Rollback, tx.Exec, tx.Commit.
