@@ -22,3 +22,26 @@ func TestPrunesViewsWithoutBreakingCurrentToolBatch(t *testing.T) {
 		t.Fatal("raw history mutated")
 	}
 }
+func TestActiveBatchFitsAcrossMultipleLargeResults(t *testing.T) {
+	var h []json.RawMessage
+	h = append(h, json.RawMessage(`{"role":"user","content":"compare the results"}`))
+	for _, id := range []string{"one", "two", "three", "four", "five", "six", "seven", "eight"} {
+		call, _ := json.Marshal(map[string]any{"role": "assistant", "tool_calls": []map[string]string{{"id": id}}})
+		result, _ := json.Marshal(map[string]string{"role": "tool", "tool_call_id": id, "content": id + strings.Repeat("Ā", 450)})
+		h = append(h, call, result)
+	}
+	view, err := Window(h, 4200)
+	if err != nil || len(view) != len(h) {
+		t.Fatalf("batch lost: len=%d err=%v", len(view), err)
+	}
+	size := 0
+	for i, raw := range view {
+		size += len(raw)
+		if !json.Valid(raw) || i%2 == 1 && !bytes.Equal(raw, h[i]) {
+			t.Fatalf("damaged native frame %d", i)
+		}
+	}
+	if size > 4200 {
+		t.Fatalf("batch size %d", size)
+	}
+}
