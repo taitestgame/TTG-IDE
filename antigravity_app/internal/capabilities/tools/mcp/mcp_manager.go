@@ -55,6 +55,7 @@ type mcpConnectCall struct {
 
 // MCPReadbackResult is returned by an independent host readback verifier for external MCP mutations.
 type MCPReadbackResult struct {
+	NoEffectVerified bool // Explicit independent proof that this operation made no change.
 	Committed        bool
 	RemoteState      string // completed | accepted | pending | failed | unknown
 	OperationID      string
@@ -1007,6 +1008,10 @@ func RegisterMCPTools(cm *capabilities.Manager, workspaceRoot string) {
 			}
 			if rb.Committed && rb.RemoteState == capabilities.ExternalRemoteCompleted {
 				return true, rb.Payload, nil
+			}
+			if !rb.Committed && rb.NoEffectVerified && rb.RemoteState == capabilities.ExternalRemoteFailed &&
+				rb.OperationID == opID && rb.Tool == tName && strings.EqualFold(rb.Server, sName) {
+				return false, "", nil
 			}
 			if rb.RemoteState == capabilities.ExternalRemoteFailed {
 				// Proven failed with no committed external effect -> safe to clear intent as failed/no-effect ONLY if readback explicitly proves not committed.

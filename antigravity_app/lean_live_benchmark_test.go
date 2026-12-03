@@ -22,6 +22,7 @@ import (
 
 	"ttgide/internal/agent"
 	"ttgide/internal/capabilities"
+	"ttgide/internal/capabilities/tools/mcp"
 )
 
 const (
@@ -324,13 +325,24 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 	order := orderRecord{Status: "PARTIALLY_SHIPPED", Shipped: int(quantities[0]) + 1}
 	order.Ordered = order.Shipped + int(quantities[1]) + 1
 	remaining := order.Ordered - order.Shipped
-	mcpServer, mcpRecoveryCalls := startLocalMCPCatalog(t, map[string]orderRecord{"order_99": order})
+	var rejected sync.Map
+	mcpServer, mcpRecoveryCalls := startLocalMCPCatalog(t, map[string]orderRecord{"order_99": order}, &rejected)
 	defer mcpServer.Close()
 	if err := app.SaveMCPHTTPServer("live_readonly_catalog", mcpServer.URL, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := app.assistant().prepare(); err != nil {
 		t.Fatal(err)
+	}
+	verifyRejection := func(ctx context.Context, server, tool, id, uri string) (mcp.MCPReadbackResult, error) {
+		name, ok := rejected.Load(id)
+		if !ok || name != tool || server != "live_readonly_catalog" {
+			return mcp.MCPReadbackResult{}, errors.New("operation not in test server rejection journal")
+		}
+		return mcp.MCPReadbackResult{OperationID: id, Server: server, Tool: tool, RemoteState: capabilities.ExternalRemoteFailed, NoEffectVerified: true}, nil
+	}
+	for _, root := range []string{workspace, app.assistant().root} {
+		mcp.GetManager(root).SetReadbackVerifier("live_readonly_catalog", verifyRejection)
 	}
 	app.assistant().runtime.SetSessionReviewHandler(nil)
 	app.assistant().runtime.SetRuntimeHooks(agent.RuntimeHooks{BeforeTool: func(_ context.Context, id string, call agent.ToolCall) (bool, string, error) {

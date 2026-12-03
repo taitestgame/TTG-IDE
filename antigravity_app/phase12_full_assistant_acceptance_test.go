@@ -78,7 +78,7 @@ func helperMakeTestPNG(t *testing.T) []byte {
 // resources/list, and resources/read.
 func helperStartRealLocalMCPServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
-	return startLocalMCPCatalog(t, nil)
+	return startLocalMCPCatalog(t, nil, nil)
 }
 
 type orderRecord struct {
@@ -87,7 +87,7 @@ type orderRecord struct {
 	Shipped int    `json:"shipped"`
 }
 
-func startLocalMCPCatalog(t *testing.T, orders map[string]orderRecord) (*httptest.Server, *atomic.Int32) {
+func startLocalMCPCatalog(t *testing.T, orders map[string]orderRecord, rejected *sync.Map) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 	queryName := "flaky_query"
 	description := "Simulates a transient RPC error on first invocation and succeeds on retry"
@@ -196,6 +196,12 @@ func startLocalMCPCatalog(t *testing.T, orders map[string]orderRecord) (*httptes
 			case queryName:
 				n := flakyCalls.Add(1)
 				if n == 1 {
+					// Independent server-side journal written before order access.
+					if meta, ok := req.Params["_meta"].(map[string]any); ok && rejected != nil {
+						if id, ok := meta["ttgide/operationId"].(string); ok && id != "" {
+							rejected.Store(id, name)
+						}
+					}
 					sendErr(-32000, "TRANSIENT_BACKEND_TIMEOUT: please retry")
 					return
 				}

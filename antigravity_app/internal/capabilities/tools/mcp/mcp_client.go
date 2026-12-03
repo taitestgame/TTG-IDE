@@ -722,6 +722,9 @@ func (c *Client) callToolOnceDetailed(ctx context.Context, toolName string, args
 		"arguments": args,
 	}
 
+	if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && meta.OperationID != "" {
+		params["_meta"] = map[string]any{"ttgide/operationId": meta.OperationID}
+	}
 	resp, err := c.sendRequest(ctx, "tools/call", params)
 	if err != nil {
 		// Distinguish JSON-RPC protocol error (transport delivered an explicit RPC error frame)
