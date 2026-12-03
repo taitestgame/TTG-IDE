@@ -1486,7 +1486,7 @@ func newDiscoveredMCPToolCatalog(cm *capabilities.Manager, manager *Manager) *di
 	}
 	for _, server := range manager.ListServers() {
 		catalog.watch(server.Name)
-		if entry, ok := catalog.cache.Servers[server.Name]; ok && (entry.Fingerprint == mcpServerFingerprint(server) || (len(entry.Tools) > 0 && server.URL != "")) && !mcpSchemaCacheExpired(entry, time.Now()) {
+		if entry, ok := catalog.cache.Servers[server.Name]; ok && entry.Fingerprint == mcpServerFingerprint(server) && !mcpSchemaCacheExpired(entry, time.Now()) {
 			catalog.replace(server.Name, MCPToolList{Tools: entry.Tools}, false)
 		} else if ok {
 			delete(catalog.cache.Servers, server.Name)
