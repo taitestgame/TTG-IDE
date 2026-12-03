@@ -426,12 +426,34 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			if tc.name == "vibe-cancel" {
 				taskGuard.onData = cancel
 			}
+			var codingWriteApproved bool
 			switch tc.name {
 			case "assistant-mcp-recovery":
 				ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("single isolated MCP reader fixture", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil))
 			case "vibe-code":
 				ctx = capabilities.WithStrictExecutionBoundary(ctx, true)
-				ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("isolated coding acceptance", []agent.ActionCapability{agent.CapProjectRead, agent.CapProjectWrite, agent.CapCommandExec}, []string{"parcel.go"}))
+				ctx = agent.WithNativeInteractiveApproval(ctx)
+				app.agentRuntime.SetTaskAuthorizationHandler(func(_ context.Context, req agent.TaskAuthorizationRequest) (agent.HostTaskGrant, bool, error) {
+					if req.SessionID != tc.session || !sameWorkspace(req.WorkspaceRoot, workspace) || len(req.RequestedCapabilities) != 1 {
+						return agent.HostTaskGrant{}, false, nil
+					}
+					capability := req.RequestedCapabilities[0]
+					if capability == agent.CapProjectWrite && len(req.RequestedTargets) == 1 {
+						target := req.RequestedTargets[0]
+						if !filepath.IsAbs(target) {
+							target = filepath.Join(workspace, target)
+						}
+						if sameWorkspace(target, filepath.Join(workspace, "parcel.go")) {
+							codingWriteApproved = true
+							return agent.NewHostTaskGrant("isolated live coding approval", req.RequestedCapabilities, []string{"parcel.go"}), true, nil
+						}
+					}
+					if capability == agent.CapCommandExec && len(req.RequestedTargets) == 0 {
+						return agent.NewHostTaskGrant("isolated live test approval", req.RequestedCapabilities, nil), true, nil
+					}
+					return agent.HostTaskGrant{}, false, nil
+				})
+				defer app.agentRuntime.SetTaskAuthorizationHandler(nil)
 			case "vibe-checkpoint-resume":
 				t.Setenv("TTG_CONTROLLED_RESUME_TEST_SCOPE", "1")
 				app.agentRuntime.SetResumableBudgetLimits(0, 8, 0)
@@ -521,7 +543,8 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 					record["independent_go_test_error"] = err.Error()
 				}
 				current, _ := os.ReadFile(filepath.Join(workspace, "parcel_test.go"))
-				ok = ok && err == nil && exitCode == 0 && observed["TestEqualIsAllowed"] == "PASS" && bytes.Equal(current, testBefore) && plan.TaskCompleted
+				record["operator_approved_write"] = codingWriteApproved
+				ok = ok && codingWriteApproved && err == nil && exitCode == 0 && observed["TestEqualIsAllowed"] == "PASS" && bytes.Equal(current, testBefore) && plan.TaskCompleted
 			}
 			if tc.name == "vibe-denied-edit" {
 				current, _ := os.ReadFile(filepath.Join(workspace, "permission.go"))

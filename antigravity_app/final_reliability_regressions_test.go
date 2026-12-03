@@ -254,3 +254,55 @@ func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {
 		t.Fatal("resume lost the original WAL request identity")
 	}
 }
+
+func TestNativeVibeBindingUsesExistingTaskApproval(t *testing.T) {
+	for _, allow := range []bool{true, false} {
+		name := "denied"
+		if allow {
+			name = "approved"
+		}
+		t.Run(name, func(t *testing.T) {
+			ws := t.TempDir()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch requests.Add(1) {
+				case 1:
+					writeSSENativeToolCall(w, "describe", "tool_describe", map[string]any{"names": []string{"write_file"}})
+				case 2:
+					writeSSENativeToolCall(w, "target", "write_file", map[string]any{"path": "chosen.txt", "content": "fixture result\n"})
+				case 3:
+					if allow {
+						writeSSENativeToolCall(w, "unrelated", "write_file", map[string]any{"path": "unrelated.txt", "content": "out of scope"})
+					} else {
+						writeSSEChunks(w, []string{"Permission denied."})
+					}
+				default:
+					writeSSEChunks(w, []string{"The approved file was written."})
+				}
+			}))
+			defer srv.Close()
+			app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+			defer app.shutdown(context.Background())
+			var approvals int
+			app.agentRuntime.SetTaskAuthorizationHandler(func(_ context.Context, req agent.TaskAuthorizationRequest) (agent.HostTaskGrant, bool, error) {
+				approvals++
+				if len(req.RequestedTargets) != 1 || req.RequestedTargets[0] != "chosen.txt" {
+					t.Errorf("unexpected approval targets: %v", req.RequestedTargets)
+					return agent.HostTaskGrant{}, false, nil
+				}
+				return agent.NewHostTaskGrant("fixture operator approval", req.RequestedCapabilities, req.RequestedTargets), allow, nil
+			})
+			plan, err := app.TriggerAgent("sess_native_interactive", "Write the approved result to chosen.txt.", "", nil)
+			if err != nil || plan == nil || approvals != 1 {
+				t.Fatalf("expected one task approval on the Vibe binding: approvals=%d err=%v", approvals, err)
+			}
+			chosen, err := os.ReadFile(filepath.Join(ws, "chosen.txt"))
+			if allow && (err != nil || string(chosen) != "fixture result\n") || !allow && !os.IsNotExist(err) {
+				t.Fatalf("storage outcome did not follow the operator's decision: contents=%q err=%v", chosen, err)
+			}
+			if _, err := os.Stat(filepath.Join(ws, "unrelated.txt")); !os.IsNotExist(err) {
+				t.Fatalf("approval widened the target boundary: %v", err)
+			}
+		})
+	}
+}

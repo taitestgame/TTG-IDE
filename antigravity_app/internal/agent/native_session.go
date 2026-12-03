@@ -21,7 +21,8 @@ type sessionTools struct {
 	*nh.Registry
 	host  *AgentRuntime
 	id    string
-	scope ActionScope
+	scope *ActionScope
+	auth  *TaskAuthorization
 	base  []map[string]any
 	plan  *Plan
 }
@@ -37,7 +38,7 @@ func (t sessionTools) Execute(ctx context.Context, session string, c nh.Call) (s
 }
 
 func (t sessionTools) Definitions() []nh.Message {
-	schemas := t.host.filterToolSchemasByActionScope(t.host.appendSessionDescribedTools(t.id, t.base), t.scope, true)
+	schemas := t.host.filterToolSchemasForActiveTurn(t.id, t.host.appendSessionDescribedTools(t.id, t.base), *t.scope, t.auth.HostCeiling, t.auth.AllowInteractiveUpgrade)
 	defs := make([]nh.Message, 0, len(schemas))
 	for _, schema := range schemas {
 		fn, _ := schema["function"].(map[string]any)
@@ -53,6 +54,15 @@ func (t sessionTools) Definitions() []nh.Message {
 }
 
 type nativeStoreKey struct{}
+type nativeInteractiveApprovalKey struct{}
+
+// WithNativeInteractiveApproval enables the existing operator prompt for an IDE turn.
+func WithNativeInteractiveApproval(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, nativeInteractiveApprovalKey{}, true)
+}
 
 type nativeProviderFailure struct{ cause error }
 
@@ -248,11 +258,14 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		return nil, errors.New("approved plan required")
 	}
 	auth := ResolveTaskAuthorization(ctx, mode, ceiling, mode == "plan" && !executePlan, executePlan, approved, nil, verify, nil, root)
+	promptAllowed, _ := ctx.Value(nativeInteractiveApprovalKey{}).(bool)
+	auth.AllowInteractiveUpgrade = auth.AllowInteractiveUpgrade && (promptAllowed || HasQuestionResponder(ctx)) && h.taskAuthorizationHandlerSnapshot() != nil
 	scope := auth.TrustedTaskScope
 	scope.SessionID = id
 	scope.RequestID = request
 	resumed, _ := ctx.Value(resumedTaskContextKey{}).(*ResumableTask)
 	if resumed != nil {
+		auth.AllowInteractiveUpgrade = false
 		pinned := resumed.PermissionScope
 		if pinned == nil || resumed.ContextSnapshot == nil || resumed.Budget == nil {
 			return nil, errors.New("incomplete resume checkpoint")
@@ -382,6 +395,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}()
 	}
 	bindings := map[string]capabilities.RegistryBinding{}
+	negotiator := newPermissionNegotiator()
 	run := func(ctx context.Context, session string, c nh.Call) (string, error) {
 		call := ToolCall{ID: c.ID, Name: c.Function.Name}
 		if err := json.Unmarshal([]byte(c.Function.Arguments), &call.Arguments); err != nil {
@@ -397,6 +411,27 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			if e := resumed.PermissionScope.AuthorizeStep(h.capManager, root, TaskStep{ID: c.ID, Tool: call.Name, Arguments: call.Arguments, Idempotent: true}); e != nil {
 				return reject("Permission denied: " + e.Error())
 			}
+		}
+		if auth.AllowInteractiveUpgrade {
+			missing, targets := h.MissingCapabilitiesForToolBatch(session, []ToolCall{call}, scope, auth.HostCeiling)
+			if len(missing) > 0 {
+				code, reason := AuthorizeCall(auth.HostCeiling, call.Name, capabilities.ResolveToolCallEffects(h.capManager, call.Name, call.Arguments), call)
+				if code == "ACTION_OUT_OF_SCOPE" {
+					return reject(fmt.Sprintf("%s: %v", code, reason))
+				}
+				granted, _, approvalErr := negotiator.NegotiateCapabilities(ctx, h, &auth, TaskAuthorizationRequest{
+					SessionID: session, RequestID: request, PermissionMode: mode, WorkspaceRoot: root,
+					ProposedExpectation: ExpectationStateChange, RequestedCapabilities: missing, RequestedTargets: targets,
+				})
+				if approvalErr != nil && ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				if !granted || approvalErr != nil {
+					return reject("ACTION_OUT_OF_SCOPE: permission for this operation was not granted.")
+				}
+				scope = auth.TrustedTaskScope
+			}
+			ctx = WithActionScope(ctx, scope)
 		}
 		op, err := h.PrepareOperation(ctx, session, call, h.capManager)
 		if err != nil {
@@ -431,7 +466,11 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	groups := map[string][]nh.Tool{}
 	members := map[string][]string{}
 	var plugins []nh.Plugin
-	for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), scope, true) {
+	registryScope := scope
+	if auth.AllowInteractiveUpgrade {
+		registryScope = auth.HostCeiling
+	}
+	for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), registryScope, true) {
 		fn := schema["function"].(map[string]any)
 		name := fn["name"].(string)
 		if !profile.allowsTool(h.capManager.CanonicalToolName(name)) || resumed != nil && !resumed.PermissionScope.AllowsTool(name) {
@@ -499,7 +538,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		h.discloseToolForSession(id, "list_mcp_tools")
 		h.discloseToolForSession(id, "call_mcp_tool")
 	}
-	tools := sessionTools{Registry: registry, plan: plan, host: h, id: id, scope: scope, base: h.buildOpenAIToolSchemas()}
+	tools := sessionTools{Registry: registry, plan: plan, host: h, id: id, scope: &scope, auth: &auth, base: h.buildOpenAIToolSchemas()}
 	h.emit("run_started", id, map[string]any{"engine": "nextharness", "model": cfg.Model})
 	if contextFiles := readOnlyContextFilesFromContext(ctx); len(contextFiles) > 0 {
 		input += fmt.Sprintf("\nContext files: %q", contextFiles)
@@ -511,6 +550,9 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		system = "Inspect relevant workspace files before editing. Use the smallest justified change and verify it with the available tools. For an isolated test command use a direct command without shell chaining or redirection."
 	}
 	system += "\nUse tools only when needed. Respect permission denials. When the available evidence answers the request, finish without repeating checks. Report verified results and remaining uncertainty concisely."
+	if auth.AllowInteractiveUpgrade {
+		system += "\nUse tool_describe for additional tools. The IDE asks the operator before granting capabilities for an operation."
+	}
 	if resumed != nil {
 		cfg.FallbackModels = nil
 	}

@@ -2007,7 +2007,7 @@ func (a *App) nativeSession(ctx context.Context, gen uint64, workspace string, r
 }
 
 func (a *App) TriggerAgent(sessionID, prompt, verifyCmd string, files []string) (*agent.Plan, error) {
-	return a.triggerAgent(a.ctx, sessionID, prompt, verifyCmd, files)
+	return a.triggerAgent(agent.WithNativeInteractiveApproval(a.ctx), sessionID, prompt, verifyCmd, files)
 }
 
 func (a *App) triggerAgent(ctx context.Context, sessionID, prompt, verifyCmd string, files []string) (*agent.Plan, error) {
