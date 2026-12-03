@@ -1104,7 +1104,7 @@ func ScoreBatch(rules []Rule, paths []string) int {
 	// P13-04: Explicit controlled test scope for canonical production AgentRuntime resume (never unrestricted production resume!)
 	t.Setenv("TTG_CONTROLLED_RESUME_TEST_SCOPE", "1")
 	const researchSess = "p13_j6_resumable_research"
-	const resTaskID = "res_" + researchSess
+	var resTaskID string
 
 	// ---- PHASE 1: Boot App #1, start ONE single autonomous research objective, let production AgentRuntime
 	// auto-checkpoint every turn, interrupt mid-execution right after Turn 5 checkpoint commits, and shut down App #1! ----
@@ -1128,15 +1128,16 @@ func ScoreBatch(rules []Rule, paths []string) int {
 	var interruptedMidRun atomic.Bool
 	app1.agentRuntime.SetAfterTurnCheckpointHook(func(turn int, tid string) {
 		if turn >= 5 && expH1ID != "" && interruptedMidRun.CompareAndSwap(false, true) {
+			resTaskID = tid
 			cancel1()
 		}
 	})
 
-	_, run1Err := app1.agentRuntime.ExecuteWithSystemAndConfig(
-		ctx1, researchSess,
+	_, run1Err := app1.nativeSession(
+		ctx1, app1.currentWorkspaceGeneration(), ws, app1.agentRuntime, researchSess,
 		"You are TTG Autonomous Software Research Agent.",
 		"Investigate and optimize ScoreBatch in matcher.go without breaking any prefix matching or tie-breaking rules.",
-		nil, cfg1,
+		"", nil, cfg1,
 	)
 	if !interruptedMidRun.Load() || run1Err == nil || expH1ID == "" {
 		t.Fatalf("P13-04 expected real mid-execution interruption after H1 checkpoint, got interrupted=%v err=%v expH1ID=%q", interruptedMidRun.Load(), run1Err, expH1ID)
@@ -1165,7 +1166,7 @@ func ScoreBatch(rules []Rule, paths []string) int {
 	if !planR1.SourceMatches || !planR1.BudgetValid || !planR1.PermissionsValid || !planR1.AuthorityValid {
 		t.Fatalf("P13-04 recovery plan invalid after restart: %+v", planR1)
 	}
-	if planR1.RestoredContext == nil || len(planR1.RestoredContext.ConversationMessages) < 5 {
+	if planR1.RestoredContext == nil || planR1.RestoredContext.NativeSeq < 5 {
 		t.Fatalf("P13-04 production runtime did not persist conversation state across restart: %+v", planR1.RestoredContext)
 	}
 	if planR1.BudgetSnapshot == nil || planR1.BudgetSnapshot.UsedTokens <= 0 || planR1.BudgetSnapshot.UsedRequests < 5 {
@@ -1182,7 +1183,7 @@ func ScoreBatch(rules []Rule, paths []string) int {
 	// Resume the EXACT SAME taskID through canonical AgentRuntime.ResumeTaskWithGrant (NO manual budget updates!)
 	ctx2 := agent.WithHostTaskGrant(agent.WithActionRequired(context.Background(), true), phase13ResearchGrant())
 	resumedPlan, resumedTask, resumeErr := app2.ResumeAutonomousTaskControlled(ctx2, resTaskID, wsSourceFP, planR1.FencingToken, true)
-	if resumeErr != nil || resumedPlan == nil || !resumedPlan.TaskCompleted || expH2ID == "" {
+	if resumeErr != nil || resumedPlan == nil || resumedPlan.StopReason != "" || expH2ID == "" || !strings.Contains(resumedPlan.Answer, expH2ID) {
 		t.Fatalf("P13-04 canonical ResumeAutonomousTaskControlled failed: err=%v plan=%+v taskStatus=%s expH2ID=%q", resumeErr, resumedPlan, resumedTask.Status, expH2ID)
 	}
 	if resumedTask.Status != agent.TaskStateCompleted {

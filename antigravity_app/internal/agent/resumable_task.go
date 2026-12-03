@@ -109,6 +109,17 @@ func (h *AgentRuntime) resumeNativeCheckpoint(ctx context.Context, rm *Resumable
 	if prior.ContextSnapshot == nil || prior.ContextSnapshot.NativeSeq < 1 {
 		return nil, prior, errors.New("checkpoint has no native sequence; reconcile before migration")
 	}
+	if prior.PermissionScope == nil || prior.PermissionScope.PermissionMode != "read-only" && (grant == nil || !grant.allowNonIdempotent) {
+		return nil, prior, errors.New("AWAITING_APPROVAL: native continuation requires explicit approval for a mutating scope")
+	}
+	requestID := prior.ContextSnapshot.RequestID
+	if requestID == "" {
+		// The first native checkpoints encoded the request in the task identity.
+		requestID, _ = strings.CutPrefix(prior.TaskID, "res_"+prior.SessionID+"_")
+		if requestID == prior.TaskID || requestID == "" {
+			return nil, prior, errors.New("native checkpoint has no durable request identity")
+		}
+	}
 	if prior.ModelID != "" && cfg.Model != prior.ModelID {
 		return nil, prior, errors.New("resume model differs from checkpoint")
 	}
@@ -137,7 +148,7 @@ func (h *AgentRuntime) resumeNativeCheckpoint(ctx context.Context, rm *Resumable
 	if leasedTask.ModelID != "" && strings.TrimSpace(cfg.Model) == "" {
 		cfg.Model = leasedTask.ModelID
 	}
-	resumeCtx := context.WithValue(ctx, resumedTaskContextKey{}, &leasedTask)
+	resumeCtx := context.WithValue(WithRequestID(ctx, requestID), resumedTaskContextKey{}, &leasedTask)
 	if strings.TrimSpace(sysPrompt) != "" {
 		resumeCtx = context.WithValue(resumeCtx, systemPromptContextKey{}, sysPrompt)
 	}
@@ -213,6 +224,7 @@ type runtimeCheckpointSnapshot struct {
 	ExactToolScope       bool
 	LeaseInstanceID      string
 	NativeSeq            int
+	RequestID            string
 	SessionID            string
 	TaskID               string
 	WorkspaceRoot        string
@@ -347,6 +359,9 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 			canonical = h.capManager.CanonicalToolName(tc.Name)
 		}
 		opID := tc.ID
+		if snap.NativeSeq > 0 && tc.Receipt != nil && tc.Receipt.OperationID != "" {
+			opID = tc.Receipt.OperationID
+		}
 		if opID == "" {
 			opID = fmt.Sprintf("%s_op_%d", snap.SessionID, i+1)
 		}
@@ -380,7 +395,9 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 				stage = WALStageCommitted
 				stepStatus = "COMPLETED"
 			} else {
-				outcome = capabilities.OutcomeFailed
+				if tc.Receipt.Outcome == capabilities.OutcomeNoEffect {
+					outcome = capabilities.OutcomeNoEffect
+				}
 				stage = WALStageFailed
 				stepStatus = "FAILED"
 			}
@@ -523,7 +540,7 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 	if len(completedSteps) > 0 {
 		lastStepID = completedSteps[len(completedSteps)-1].ID
 	}
-	ctxSnap := &TaskContextSnapshot{NativeSeq: snap.NativeSeq,
+	ctxSnap := &TaskContextSnapshot{NativeSeq: snap.NativeSeq, RequestID: snap.RequestID,
 		Summary:              fmt.Sprintf("Objective=%q turn=%d/%d completed=%d pending=%d used_tokens=%d used_reqs=%d", snap.UserGoal, snap.Turn, snap.MaxTurns, len(completedSteps), len(pendingSteps), budget.UsedTokens, budget.UsedRequests),
 		SystemPrompt:         snap.SystemPrompt,
 		ConversationMessages: cloneBoundedConversationMessages(snap.ConversationMessages),
@@ -578,8 +595,12 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 					task.WALRefs = append(task.WALRefs, ref)
 				}
 			}
+			callIDs := make(map[string]bool, len(task.Receipts))
+			for _, r := range task.Receipts {
+				callIDs[r.CallID] = true
+			}
 			for _, r := range existing.Receipts {
-				if !seen[r.CallID] {
+				if !callIDs[r.CallID] {
 					task.Receipts = append(task.Receipts, r)
 				}
 			}
@@ -747,6 +768,7 @@ type ApprovalBinding struct {
 // TaskContextSnapshot persists bounded task context restored across pause/crash/restart boundaries.
 type TaskContextSnapshot struct {
 	NativeSeq            int              `json:"nativeSeq,omitempty"`
+	RequestID            string           `json:"requestId,omitempty"`
 	Summary              string           `json:"summary"`
 	SystemPrompt         string           `json:"systemPrompt,omitempty"`
 	ConversationMessages []map[string]any `json:"conversationMessages,omitempty"`
@@ -1379,6 +1401,11 @@ func (rm *ResumableManager) PlanRecovery(taskID, currentSourceFingerprint string
 		plan.Eligibility = EligibilityBlockedExpiredApproval
 		plan.CanResumeAutomatically = false
 	case len(plan.NonIdempotentPendingSteps) > 0:
+		plan.Eligibility = EligibilitySafe
+		plan.CanResumeAutomatically = false
+		plan.RequiresHumanApproval = true
+	case hasAutonomousContinuation && task.ContextSnapshot.NativeSeq > 0 && task.PermissionScope.PermissionMode != "read-only":
+		// A prior committed receipt cannot authorize future native model calls.
 		plan.Eligibility = EligibilitySafe
 		plan.CanResumeAutomatically = false
 		plan.RequiresHumanApproval = true

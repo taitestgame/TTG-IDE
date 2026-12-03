@@ -260,6 +260,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	ctx = WithActionScope(WithRequestID(ctx, request), scope)
 	cfg.ERTBCanaryEnabled = false
 	cfg.ERTBToolTransport = "native"
+	ctx = context.WithValue(ctx, cronRuntimeConfigContextKey{}, cloneRuntimeConfig(cfg))
 	if cfg.MaxTurns <= 0 {
 		cfg.MaxTurns = DefaultAgentRuntimeConfig().MaxTurns
 	}
@@ -293,7 +294,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		if resumed != nil {
 			taskID = resumed.TaskID
 		}
-		snap := runtimeCheckpointSnapshot{LeaseInstanceID: newLeaseInstanceID(osGetpid()), TaskID: taskID, ExactToolScope: true, SessionID: id, WorkspaceRoot: root, UserGoal: input, SystemPrompt: system, ModelID: cfg.Model, ProviderID: cfg.ProviderID, PermissionMode: mode, MaxRequests: reqLimit, MaxTokens: tokLimit, MaxTurns: cfg.MaxTurns + turnOffset, TargetFiles: scope.AllowedTargets, VerifyCmd: verify}
+		snap := runtimeCheckpointSnapshot{LeaseInstanceID: newLeaseInstanceID(osGetpid()), TaskID: taskID, ExactToolScope: true, SessionID: id, RequestID: request, WorkspaceRoot: root, UserGoal: input, SystemPrompt: system, ModelID: cfg.Model, ProviderID: cfg.ProviderID, PermissionMode: mode, MaxRequests: reqLimit, MaxTokens: tokLimit, MaxTurns: cfg.MaxTurns + turnOffset, TargetFiles: scope.AllowedTargets, VerifyCmd: verify}
 		for effect, allowed := range scope.AllowedEffects {
 			if allowed {
 				snap.AllowedEffects = append(snap.AllowedEffects, effect)
