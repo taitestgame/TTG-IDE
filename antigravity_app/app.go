@@ -3713,7 +3713,11 @@ func (a *App) TriggerMultiAIAgent(sessionID, prompt, verifyCmd string, models []
 	if ctx == nil {
 		ctx = a.ctx
 	}
-	return a.multiAIArena.RunArena(ctx, sessionID, prompt, verifyCmd, models)
+	db, release, err := a.databaseForGeneration(a.currentWorkspaceGeneration(), a.activeWorkspace())
+	if err != nil { return nil, err }
+	conn := db.Conn()
+	release()
+	return a.multiAIArena.RunArena(ctx, conn, sessionID, prompt, verifyCmd, models)
 }
 
 // SelectMultiAISolution ap dung ma nguon tu Sandbox cua AI duoc nguoi dung chon vao project chinh

@@ -10,6 +10,7 @@ package agent
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
 	"io"
 	"io/fs"
@@ -655,6 +656,7 @@ func (a *MultiAIArena) CancelSession(sessionID string) {
 // [MultiAIArena.RunArena] Tác dụng: Chạy luồng xử lý arena | Gọi tới: context.Background, context.WithCancel, previous, cancel, a.emit, os.MkdirAll, wg.Wait.
 func (a *MultiAIArena) RunArena(
 	ctx context.Context,
+	db *sql.DB,
 	sessionID string,
 	prompt string,
 	verifyCmd string,
@@ -700,9 +702,13 @@ func (a *MultiAIArena) RunArena(
 	a.activeSessions[sessionID] = arenaSession
 	a.mu.Unlock()
 
+	publicModels := append([]MultiAIConfig(nil), models...)
+	for i := range publicModels {
+		publicModels[i].APIKey = ""
+	}
 	a.emit("multi_ai:start", sessionID, map[string]any{
 		"modelCount": len(models),
-		"models":     models,
+		"models":     publicModels,
 		"prompt":     prompt,
 	})
 
@@ -829,7 +835,7 @@ func (a *MultiAIArena) RunArena(
 				case <-taskDone:
 				}
 			}()
-			plan, err := subAgentRuntime.Execute(ctx, subSessID, prompt, verifyCmd, nil)
+			plan, err := RunNativeSession(ctx, db, subAgentRuntime, subSessID, "", prompt, verifyCmd, nil, hCfg)
 			close(taskDone)
 			termTool.CancelSessionTasksWithPrefix(subSessID)
 
