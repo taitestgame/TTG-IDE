@@ -174,7 +174,7 @@ func (h *AgentRuntime) prepareOperation(ctx context.Context, session string, cal
 	effective.Arguments = frozenDispatch
 	authCode, err := AuthorizeCall(scope, p.contract.Tool, p.contract.Effects, effective)
 	if err != nil && authCode != "APPROVAL_REQUIRED" {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", authCode, err)
 	}
 	if deadline, ok := ctx.Deadline(); ok {
 		p.contract.Deadline = &deadline

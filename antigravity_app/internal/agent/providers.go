@@ -397,12 +397,14 @@ func estimateWireReasoningAllowance(cfg AgentRuntimeConfig, payload []byte) int6
 	return 0
 }
 
+const wireImageTokenEstimate = 1024
+
 func estimateWireAttemptBudget(cfg AgentRuntimeConfig, payload []byte, imageCount int, outputLimit int) (estInput, estOutput, estReasoning, reserveTotal int64) {
 	textBytes, wireImages := measureWirePayloadMedia(payload)
 	if wireImages > imageCount {
 		imageCount = wireImages
 	}
-	estInput = int64((textBytes+3)/4) + 32 + int64(imageCount)*1024
+	estInput = int64((textBytes+3)/4) + 32 + int64(imageCount)*wireImageTokenEstimate
 	if estInput < 32 {
 		estInput = 32
 	}

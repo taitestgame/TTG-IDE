@@ -18,11 +18,36 @@ import (
 	"ttgide/internal/capabilities"
 	webtools "ttgide/internal/capabilities/tools/web"
 	tfContext "ttgide/internal/context"
+	"ttgide/internal/nextharness/projection"
 )
 
 // =============================================================================
 // 1. ERTB DISABLED BY DEFAULT & LEGACY CONFIG / CHECKPOINT PROTECTION
 // =============================================================================
+
+func TestNativeVisionUsesMultimodalPayloadAndWindowBudget(t *testing.T) {
+	text := "Describe the image."
+	image := "data:image/png;base64," + strings.Repeat("A", 24000)
+	raw, err := json.Marshal(map[string]string{"role": "user", "content": text + "\n[IMAGE_BASE64:" + image + "]"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := (nativePrivacyView{}).history([]json.RawMessage{raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visible, err := projection.MeasuredWindow(history, 4*1024, nativeHistorySize)
+	if err != nil || len(visible) != 1 {
+		t.Fatalf("image bytes consumed the text window: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(visible[0], &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if imageBlockCount([]map[string]any{decoded}) != 1 || contentText(decoded["content"]) != text {
+		t.Fatal("native history did not preserve the text and one typed image")
+	}
+}
 
 func TestNativeSynthesisReservesTimeAfterSlowInference(t *testing.T) {
 	model := &nativeSessionModel{

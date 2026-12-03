@@ -200,7 +200,7 @@ func BenchmarkAggregate(b *testing.B) {
 		DataJSON:                `{"oracle":"logagg-v1"}`,
 		RequiredTests:           []string{"TestCorrectness", "TestDeterminismAndEdgeCases"},
 		BenchmarkName:           "BenchmarkAggregate",
-		BenchTime:               "40ms",
+		BenchTime:               "300ms",
 		Repetitions:             3,
 		ImprovementThreshold:    0.20,
 		EquivalenceTolerance:    0.05,
@@ -584,13 +584,13 @@ func AggregateEvents(events []Event) []Summary {
 	app.agentRuntime.SetConfig(cfg)
 
 	ctx := agent.WithHostTaskGrant(agent.WithActionRequired(context.Background(), true), phase13ResearchGrant())
-	plan, err := app.agentRuntime.ExecuteWithSystemAndConfig(
-		ctx,
+	mustNoErr(t, "save research session", app.SaveSession("p13_j1_j5_sess", "Research oracle"))
+	plan, err := app.nativeSession(
+		ctx, app.currentWorkspaceGeneration(), ws, app.agentRuntime,
 		"p13_j1_j5_sess",
 		"You are TTG Autonomous Software Research Agent. Formulate hypotheses, run isolated experiments, analyze failures honestly, and record verified learnings.",
 		"Research and optimize AggregateEvents in engine.go for latency while preserving all correctness and determinism guarantees.",
-		nil,
-		cfg,
+		"", nil, cfg,
 	)
 	if err != nil || plan == nil {
 		if plan != nil {

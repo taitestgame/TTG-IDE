@@ -10,6 +10,7 @@ package agent
 
 import (
 	"fmt"
+	"maps"
 	"runtime"
 	"sort"
 	"strings"
@@ -880,6 +881,12 @@ func (h *AgentRuntime) filterToolSchemasByActionScope(schemas []map[string]any, 
 		if h != nil && h.capManager != nil {
 			canonical = h.capManager.CanonicalToolName(name)
 		}
+		if scoped, handled := h.scopeToolActionSchema(scope, canonical, schema); handled {
+			if scoped != nil {
+				out = append(out, scoped)
+			}
+			continue
+		}
 		effects := capabilities.ResolveToolCallEffects(h.capManager, canonical, nil)
 		code, _ := AuthorizeCall(scope, canonical, effects, ToolCall{Name: canonical})
 		if code == "ACTION_OUT_OF_SCOPE" {
@@ -895,6 +902,55 @@ func (h *AgentRuntime) filterToolSchemasByActionScope(schemas []map[string]any, 
 		out = append(out, schema)
 	}
 	return out
+}
+
+// An action-dispatching tool can expose its authorized subset even when its
+// default action mutates state. Execution still authorizes the actual call.
+func (h *AgentRuntime) scopeToolActionSchema(scope ActionScope, name string, schema map[string]any) (map[string]any, bool) {
+	fn, _ := schema["function"].(map[string]any)
+	params, _ := fn["parameters"].(map[string]any)
+	props, _ := params["properties"].(map[string]any)
+	field := "action"
+	action, ok := props[field].(map[string]any)
+	if !ok {
+		field = "Action"
+		action, _ = props[field].(map[string]any)
+	}
+	options, _ := action["enum"].([]string)
+	if len(options) == 0 {
+		return nil, false
+	}
+	var allowed []string
+	for _, option := range options {
+		args := map[string]any{field: option}
+		effects := capabilities.ResolveToolCallEffects(h.capManager, name, args)
+		code, _ := AuthorizeCall(scope, name, effects, ToolCall{Name: name, Arguments: args})
+		if code != "ACTION_OUT_OF_SCOPE" && code != "ACTION_SCOPE_EXPIRED" {
+			allowed = append(allowed, option)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, true
+	}
+	if len(allowed) == len(options) {
+		return schema, true
+	}
+	out := maps.Clone(schema)
+	fn = maps.Clone(fn)
+	params = maps.Clone(params)
+	props = maps.Clone(props)
+	action = maps.Clone(action)
+	action["enum"] = allowed
+	delete(action, "default")
+	action["description"] = "Available operation."
+	props[field] = action
+	params["properties"] = props
+	required, _ := params["required"].([]string)
+	params["required"] = appendUniqueString(append([]string(nil), required...), field)
+	fn["parameters"] = params
+	fn["description"] = "Available actions in this session: " + strings.Join(allowed, ", ") + "."
+	out["function"] = fn
+	return out, true
 }
 
 func narrowExecuteCodeSchemaToPureComputation(schema map[string]any) map[string]any {

@@ -79,10 +79,19 @@ type nativeSessionModel struct {
 	query           string
 	lastLatency     time.Duration
 	proposal        *TurnExecutionProposal
+	attempts        int
+	scaledOutput    bool
+	escalated       bool
 }
 
 func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 	requests, _, _ := collectRemainingStreamRepairBudgets(ctx, m.session, m.cfg, nil)
+	if m.cfg.MaxTurns > 0 {
+		remaining := max(0, m.cfg.MaxTurns-m.attempts)
+		if requests < 0 || remaining < requests {
+			requests = remaining
+		}
+	}
 	if deadline, ok := ctx.Deadline(); ok && requests != 0 {
 		task := timeoutSeconds(m.cfg.Timeouts.TaskSeconds, 300)
 		reserve := min(task/5, max(researchSynthesisReserve(m.cfg.Timeouts), m.lastLatency))
@@ -94,8 +103,40 @@ func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 }
 
 func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
+	var continuation []nh.Message
+	var partial []string
 	for {
 		payload, reason, err := m.completeRoute(ctx, history, tools)
+		if err == nil && reason == "length" {
+			var message struct{ Content string }
+			_ = json.Unmarshal(payload, &message)
+			if strings.TrimSpace(message.Content) == "" || m.RemainingRequests(ctx) == 0 || !m.extendOutputBudget() {
+				return nil, "", nh.ErrBudget
+			}
+			if continuation == nil {
+				continuation = append([]nh.Message(nil), history...)
+			}
+			partial = append(partial, message.Content)
+			prompt, _ := json.Marshal(map[string]string{"role": "user", "content": "Continue the partial final answer from where it stopped. Avoid repetition and state any remaining checks."})
+			continuation = append(continuation, payload, prompt)
+			history = continuation
+			tools = nil
+			continue
+		}
+		if err == nil && len(partial) > 0 {
+			var message map[string]any
+			if err := json.Unmarshal(payload, &message); err != nil {
+				return nil, "", err
+			}
+			calls, _ := message["tool_calls"].([]any)
+			if reason != "stop" || len(calls) > 0 {
+				return nil, "", nh.ErrBudget
+			}
+			if last, _ := message["content"].(string); strings.TrimSpace(last) != "" {
+				message["content"] = strings.Join(append(partial, last), "\n")
+				payload, err = json.Marshal(message)
+			}
+		}
 		if err == nil || ctx.Err() != nil || m.cfg.LocalOnly || len(m.cfg.FallbackModels) == 0 {
 			return payload, reason, err
 		}
@@ -125,6 +166,32 @@ func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.M
 			return nil, "", err
 		}
 	}
+}
+
+// Respect the configured output ceiling and optional escalation route once
+// each. Continuations use the same request and token budget as the turn.
+func (m *nativeSessionModel) extendOutputBudget() bool {
+	if !m.scaledOutput && m.cfg.MaxOutputTokens > 0 && m.cfg.AdaptiveMaxOutputCeiling > m.cfg.MaxOutputTokens {
+		m.cfg.MaxOutputTokens = min(2*m.cfg.MaxOutputTokens, m.cfg.AdaptiveMaxOutputCeiling)
+		m.scaledOutput = true
+		return true
+	}
+	next := m.cfg.EscalationModel
+	if m.escalated || next == nil || next.Model == "" || next.BaseURL == "" ||
+		(m.cfg.LocalOnly || isLocalEndpointURL(m.cfg.BaseURL)) && !isLocalEndpointURL(next.BaseURL) {
+		return false
+	}
+	prev := m.cfg
+	m.cfg = runtimeConfigForFallback(prev, *next, nil)
+	m.cfg.LocalOnly = prev.LocalOnly || m.cfg.LocalOnly
+	if prev.AdaptiveMaxOutputCeiling > 0 {
+		m.cfg.MaxOutputTokens = min(m.cfg.MaxOutputTokens, prev.AdaptiveMaxOutputCeiling)
+	}
+	m.escalated = true
+	m.host.emit("model_escalation", m.session, map[string]string{
+		"from_model": prev.Model, "to_model": m.cfg.Model, "reason": "output_limit",
+	})
+	return true
 }
 
 func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
@@ -164,7 +231,7 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 	if system != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": system})
 	}
-	projected, err := projection.Window(history, room)
+	projected, err := projection.MeasuredWindow(history, room, nativeHistorySize)
 	if err != nil {
 		return nil, "", err
 	}
@@ -210,6 +277,7 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 	if len(tools) > 0 {
 		ctx = reserveSynthesisRequest(ctx)
 	}
+	m.attempts++
 	start := time.Now()
 	out, err := m.host.callModelOrFallbackWithConfig(ctx, m.session, m.cfg, messages, defs)
 	if err == nil {
@@ -621,7 +689,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if system == "" {
 		system = "Inspect relevant workspace files before editing. Use the smallest justified change and verify it with the available tools. For an isolated test command use a direct command without shell chaining or redirection."
 	}
-	system += "\nUse tools only when needed. Respect permission denials. When the available evidence answers the request, finish without repeating checks. Report verified results and remaining uncertainty concisely."
+	system += "\nUse tools only when needed. Respect permission denials. When the available evidence answers the request, finish without repeating checks. Report verified results and remaining uncertainty concisely. Copy user-provided names, identifiers, file paths, and reference codes exactly."
 	if auth.AllowInteractiveUpgrade {
 		system += "\nUse tool_describe for additional tools. The IDE asks the operator before granting capabilities for an operation."
 	}
@@ -639,6 +707,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	}
 	if resumed != nil {
 		cfg.FallbackModels = nil
+		cfg.EscalationModel = nil
 	}
 	model = &nativeSessionModel{host: h, cfg: cfg, session: id, system: system, query: input}
 	answer, err := core.Turn(ctx, id, input, model, tools, cfg.MaxTurns)
@@ -724,6 +793,9 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			contract.GateCommand = verify
 		}
 		inspection := contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
+		if contract.Expectation == ExpectationDirectAnswer && !contract.RequiresAction && len(plan.ToolCalls) == 0 {
+			plan.TaskCompleted = true
+		}
 		if inherited || model.proposal != nil || contract.RequiresAction {
 			plan.CompletionContract = &contract
 		}
@@ -764,6 +836,19 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	}
 	if plan.TaskCompleted {
 		plan.TaskStatus = "COMPLETED"
+	} else if err == nil && plan.TaskStatus == "" && strings.TrimSpace(answer) != "" {
+		plan.TaskStatus = "ANSWERED"
+	}
+	if err == nil && len(plan.ToolCalls) == 0 && plan.StopReason == "" {
+		attribution := "model_direct"
+		if model.escalated {
+			attribution = "harness_model_escalation"
+		}
+		plan.ReasoningTelemetry = map[string]any{
+			"effectiveness_attribution": attribution,
+			"adaptive_token_scaled":     model.scaledOutput,
+			"model_escalated":           model.escalated,
+		}
 	}
 	plan.Answer = answer
 	if err == nil {
@@ -856,8 +941,9 @@ func verifiedNativeStateChange(contract CompletionContract, scope ActionScope, c
 		}
 		if receipt.Metadata["delegated_task_state"] == "completed" && receipt.Metadata["delegated_artifacts"] != "" {
 			var files map[string]string
-			if json.Unmarshal([]byte(receipt.Metadata["delegated_artifacts"]), &files) == nil {
-				root := ownerProjectRootForScope(scope.WorkspaceRoot)
+			root := ownerProjectRootForScope(scope.WorkspaceRoot)
+			if root != "" && capabilities.CanonicalFileTarget(root) == capabilities.CanonicalFileTarget(receipt.Metadata["delegated_workspace"]) &&
+				json.Unmarshal([]byte(receipt.Metadata["delegated_artifacts"]), &files) == nil {
 				for path := range files {
 					targets[capabilities.CanonicalFileTarget(scopeTargetPath(root, path))] = true
 					changed = true

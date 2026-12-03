@@ -899,7 +899,8 @@ func TestPhase3_1_ChildActionScopeIntersectionAndSharedQuota(t *testing.T) {
 			}
 			switch atomic.AddInt32(&parentStep, 1) {
 			case 1:
-				writeSSENativeToolCall(w, "sp_td", "tool_describe", map[string]any{"names": []string{"spawn_subagent"}})
+				writeSSENativeToolCallWithContract(w, `{"expectation":"state_change","capabilities":["project_read","project_write","agent_delegation"]}`,
+					"sp_td", "tool_describe", map[string]any{"names": []string{"spawn_subagent"}})
 			case 2:
 				writeSSENativeToolCall(w, "sp_1", "spawn_subagent", map[string]any{
 					"task":         "TASK_CHILD_ONE",
@@ -926,7 +927,11 @@ func TestPhase3_1_ChildActionScopeIntersectionAndSharedQuota(t *testing.T) {
 		ctx, cancel := context.WithTimeout(agent.WithActionScope(context.Background(), parentScope), 40*time.Second)
 		defer cancel()
 
-		plan, err := app.currentAgentRuntime().Execute(ctx, "p3_1_shared_quota", "Chạy hai subagent kiểm tra hạn mức ghi dùng chung.", "", nil)
+		rt := app.currentAgentRuntime()
+		if err := app.SaveSession("p3_1_shared_quota", "p3_1_shared_quota"); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := app.nativeSession(ctx, app.currentWorkspaceGeneration(), ws, rt, "p3_1_shared_quota", "", "Chạy hai subagent kiểm tra hạn mức ghi dùng chung.", "", nil, rt.GetConfig())
 		if err != nil {
 			t.Fatalf("I03 failed: %v", err)
 		}

@@ -2257,7 +2257,7 @@ func isReceiptArtifactFresh(rec ExecutionReceipt, laterReceipts []ExecutionRecei
 	if !rec.Success || !rec.Verified {
 		return false
 	}
-	if raw := rec.Metadata["delegated_artifacts"]; raw != "" && rec.CanonicalID == "ide_control" {
+	if raw := rec.Metadata["delegated_artifacts"]; raw != "" && (rec.CanonicalID == "ide_control" || rec.CanonicalID == "spawn_subagent") {
 		var files map[string]string
 		if json.Unmarshal([]byte(raw), &files) != nil || len(files) == 0 {
 			return false

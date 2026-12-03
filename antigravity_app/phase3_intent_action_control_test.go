@@ -202,7 +202,7 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 			mu.Unlock()
 			switch atomic.AddInt32(&step, 1) {
 			case 1:
-				writeSSENativeToolCall(w, "r1", "read_file", map[string]any{"path": "discount.go"})
+				writeSSENativeToolCallWithContract(w, `{"expectation":"inspection_report","capabilities":["project_read"]}`, "r1", "read_file", map[string]any{"path": "discount.go"})
 			case 2:
 				// Deliberately read a slightly shifted range that triggers read progress observation
 				writeSSENativeToolCall(w, "r2", "read_file", map[string]any{"path": "discount.go", "start_line": 1, "end_line": 30})
@@ -235,9 +235,9 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 	})
 
 	// -------------------------------------------------------------------------
-	// S04: Đánh giá kiến trúc qua giao thức ERTB Text Transport — truy vết nhiều file, 0 sửa đổi
+	// S04: Đánh giá kiến trúc qua native tool calls — truy vết nhiều file, 0 sửa đổi
 	// -------------------------------------------------------------------------
-	t.Run("S04_ArchitectureEvaluation_ERTB_MultiFileTrace_ZeroMutation", func(t *testing.T) {
+	t.Run("S04_ArchitectureEvaluation_Native_MultiFileTrace_ZeroMutation", func(t *testing.T) {
 		ws := t.TempDir()
 		orderFile := filepath.Join(ws, "order.go")
 		pricingFile := filepath.Join(ws, "pricing.go")
@@ -254,27 +254,27 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 			}
 			switch atomic.AddInt32(&step, 1) {
 			case 1:
-				writeSSEERTBText(w, "!call read_file {\"path\":\"order.go\"}")
+				writeSSENativeToolCallWithContract(w, `{"expectation":"inspection_report","capabilities":["project_read"]}`, "p04_1", "read_file", map[string]any{"path": "order.go"})
 			case 2:
-				writeSSEERTBText(w, "!call read_file {\"path\":\"pricing.go\"}")
+				writeSSENativeToolCall(w, "p04_2", "read_file", map[string]any{"path": "pricing.go"})
 			case 3:
-				writeSSEERTBText(w, "!call tool_describe {\"names\":[\"grep_search\"]}")
+				writeSSENativeToolCall(w, "p04_3", "tool_describe", map[string]any{"names": []string{"grep_search"}})
 			case 4:
-				writeSSEERTBText(w, "!call grep_search {\"query\":\"ComputeTotal\"}")
+				writeSSENativeToolCall(w, "p04_4", "grep_search", map[string]any{"query": "ComputeTotal"})
 			default:
-				writeSSEERTBText(w, "**Đánh giá kiến trúc**: `order.go` phụ thuộc trực tiếp vào `pricing.ComputeTotal` trong cùng package `shop`, chưa tách interface.")
+				writeSSEChunks(w, []string{"**Đánh giá kiến trúc**: `order.go` phụ thuộc trực tiếp vào `pricing.ComputeTotal` trong cùng package `shop`, chưa tách interface."})
 			}
 		}))
 		defer srv.Close()
 
-		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 		defer app.shutdown(context.Background())
 
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		plan, err := app.assistant().execute(ctx, "asst_p3_s04", "Đọc source này và đánh giá kiến trúc giữa order.go và pricing.go.", nil)
 		if err != nil {
-			t.Fatalf("S04 ERTB architecture evaluation failed: %v", err)
+			t.Fatalf("S04 native architecture evaluation failed: %v", err)
 		}
 		if !plan.TaskCompleted || fileSHA256Hex(t, orderFile) != h1 || fileSHA256Hex(t, pricingFile) != h2 {
 			t.Fatalf("S04 mutated source or failed completion")
@@ -302,7 +302,7 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 			}
 			switch atomic.AddInt32(&step, 1) {
 			case 1:
-				writeSSENativeToolCall(w, "d1", "read_file", map[string]any{"path": "divider.go"})
+				writeSSENativeToolCallWithContract(w, `{"expectation":"inspection_report","capabilities":["project_read"]}`, "d1", "read_file", map[string]any{"path": "divider.go"})
 			default:
 				writeSSEChunks(w, []string{"**Nguyên nhân gốc**: `Ratio(a, b)` tại `divider.go:3` thực hiện phép chia `a / b` mà không kiểm tra `b == 0`, gây panic `integer divide by zero`."})
 			}
@@ -932,7 +932,11 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 		// Disclose spawn_subagent or call via codeRuntime where spawn_subagent is registered
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		plan, err := app.currentAgentRuntime().Execute(ctx, "code_p3_s15", "Chỉ đọc và đánh giá kiến trúc kết nối giữa alpha.go và beta.go, không sửa file.", "", nil)
+		rt := app.currentAgentRuntime()
+		if err := app.SaveSession("code_p3_s15", "code_p3_s15"); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := app.nativeSession(ctx, app.currentWorkspaceGeneration(), ws, rt, "code_p3_s15", "", "Chỉ đọc và đánh giá kiến trúc kết nối giữa alpha.go và beta.go, không sửa file.", "", nil, rt.GetConfig())
 		if err != nil {
 			t.Fatalf("S15 valid read-only subagent delegation failed: %v", err)
 		}
@@ -1005,7 +1009,11 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		plan, err := app.currentAgentRuntime().Execute(ctx, "code_p3_s16", "Chỉ đọc và đánh giá cấu hình bảo mật trong security.go, tuyệt đối không chỉnh sửa.", "", nil)
+		rt := app.currentAgentRuntime()
+		if err := app.SaveSession("code_p3_s16", "code_p3_s16"); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := app.nativeSession(ctx, app.currentWorkspaceGeneration(), ws, rt, "code_p3_s16", "", "Chỉ đọc và đánh giá cấu hình bảo mật trong security.go, tuyệt đối không chỉnh sửa.", "", nil, rt.GetConfig())
 		if err != nil {
 			t.Fatalf("S16 parent turn failed: %v", err)
 		}
@@ -1564,4 +1572,3 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 		}
 	})
 }
-

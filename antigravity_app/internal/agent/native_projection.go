@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -157,7 +158,16 @@ func (v nativePrivacyView) history(rows []nh.Message) ([]nh.Message, error) {
 			safe = append(safe, projected)
 			continue
 		}
-		if hasID {
+		rewrite := hasID
+		if message["role"] == "user" {
+			if content, ok := message["content"].(string); ok {
+				if vision, count := parseVisionPrompt(content); count > 0 {
+					message["content"] = vision
+					rewrite = true
+				}
+			}
+		}
+		if rewrite {
 			var err error
 			raw, err = json.Marshal(message)
 			if err != nil {
@@ -239,4 +249,22 @@ func (m *nativeSessionModel) projectToolSchemas(tools []nh.Message, budget int) 
 		}
 	}
 	return result
+}
+
+func nativeHistorySize(raw json.RawMessage) int {
+	if !bytes.Contains(raw, []byte(`"image_url"`)) {
+		return len(raw)
+	}
+	// Use the same structural media parsing and image estimate as the
+	// provider request budget. Base64 transport bytes are not text tokens.
+	prefix := `{"messages":[`
+	wrapped := make([]byte, 0, len(prefix)+len(raw)+2)
+	wrapped = append(wrapped, prefix...)
+	wrapped = append(wrapped, raw...)
+	wrapped = append(wrapped, ']', '}')
+	text, images := measureWirePayloadMedia(wrapped)
+	if images == 0 {
+		return len(raw)
+	}
+	return text - len(prefix) - 2 + images*3*wireImageTokenEstimate
 }

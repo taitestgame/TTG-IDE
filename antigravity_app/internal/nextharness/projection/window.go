@@ -23,6 +23,11 @@ func shorten(fields map[string]json.RawMessage, body string, keep int) json.RawM
 }
 
 func Window(history []json.RawMessage, limit int) ([]json.RawMessage, error) {
+	return MeasuredWindow(history, limit, func(raw json.RawMessage) int { return len(raw) })
+}
+
+// MeasuredWindow uses the provider's size estimate for messages with media.
+func MeasuredWindow(history []json.RawMessage, limit int, size func(json.RawMessage) int) ([]json.RawMessage, error) {
 	if limit <= 0 {
 		return nil, errors.New("context window exhausted")
 	}
@@ -63,7 +68,7 @@ func Window(history []json.RawMessage, limit int) ([]json.RawMessage, error) {
 			}
 		}
 		view = append(view, raw)
-		total += len(raw)
+		total += size(raw)
 	}
 	start := 0
 	for _, next := range starts {
@@ -71,7 +76,7 @@ func Window(history []json.RawMessage, limit int) ([]json.RawMessage, error) {
 			break
 		}
 		for _, raw := range view[start:next] {
-			total -= len(raw)
+			total -= size(raw)
 		}
 		start = next
 	}
@@ -82,7 +87,7 @@ func Window(history []json.RawMessage, limit int) ([]json.RawMessage, error) {
 		var first struct{ Role string }
 		_ = json.Unmarshal(history[0], &first)
 		if first.Role == "system" {
-			reserved = len(history[0])
+			reserved = size(history[0])
 		}
 	}
 	for total+reserved > limit {
@@ -115,7 +120,7 @@ func Window(history []json.RawMessage, limit int) ([]json.RawMessage, error) {
 		var first struct{ Role string }
 		_ = json.Unmarshal(history[0], &first)
 		if first.Role == "system" {
-			if total+len(history[0]) > limit {
+			if total+reserved > limit {
 				return nil, errors.New("context capacity exceeded")
 			}
 			return append([]json.RawMessage{history[0]}, view[start:]...), nil

@@ -636,7 +636,23 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 		return "", err
 	}
 	subHistory.Add(map[string]any{"role": "assistant", "content": answer})
-	capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{TaskID: subSessionID, TaskState: "completed", WorkspaceRoot: effectiveWorkerScope.WorkspaceRoot})
+	workerRoot := effectiveWorkerScope.WorkspaceRoot
+	files := make(map[string]string)
+	for _, receipt := range BuildExecutionReceipts(workerCalls, workerCapManager) {
+		if receipt.Outcome != capabilities.OutcomeCommitted || !receipt.Success || !receipt.Verified ||
+			receipt.PostimageSHA256 == "" || receipt.PostimageSHA256 == "MISSING" ||
+			!isPathContainedInWorkspace(workerRoot, receipt.CanonicalTarget) {
+			continue
+		}
+		if hash, err := capabilities.FileVersion(receipt.CanonicalTarget); err == nil && hash == receipt.PostimageSHA256 {
+			if rel, err := filepath.Rel(workerRoot, receipt.CanonicalTarget); err == nil {
+				files[filepath.ToSlash(rel)] = hash
+			}
+		}
+	}
+	capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+		TaskID: subSessionID, AttemptID: subSessionID, TaskState: "completed", WorkspaceRoot: workerRoot, Files: files,
+	})
 	status = "completed"
 	return fmt.Sprintf("[SUBAGENT EXECUTION RESULT]:\n%s\n\n[Subagent tool trace JSON: %s]\n%s", answer, usage.toolTraceJSON(), usage.summary()), nil
 }

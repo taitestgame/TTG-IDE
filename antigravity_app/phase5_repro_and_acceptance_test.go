@@ -820,8 +820,8 @@ func TestPhase5_1_Task3_CapabilityTruthNoFakeReady(t *testing.T) {
 	}
 }
 
-// Task 4: Real HTTP Wire Payload Capture through production AgentRuntime + Provider Adapter
-// across all 12 combinations: {assistant, coding_agent, subagent} x {full, compact} x {native, ertb}.
+// Capture the native IDE wire for each role and profile, including installations
+// that still have a stored ERTB transport preference.
 func TestPhase5_1_Task4_RealHTTPWirePayloadCapture_12Combinations(t *testing.T) {
 	captureDir := strings.TrimSpace(os.Getenv("TTG_PHASE5_1_CAPTURE_DIR"))
 	roles := []string{"assistant", "coding_agent", "subagent"}
@@ -837,17 +837,33 @@ func TestPhase5_1_Task4_RealHTTPWirePayloadCapture_12Combinations(t *testing.T) 
 
 				var mu sync.Mutex
 				var rawBody []byte
+				var parentRequests int
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					body, _ := io.ReadAll(r.Body)
 					if isBackgroundReviewReq(string(body)) {
 						replyEmptyReviewSSE(w)
 						return
 					}
+					worker := strings.Contains(string(body), "specialized subagent of TTG IDE")
 					mu.Lock()
-					if len(rawBody) == 0 {
+					step := 0
+					if role == "subagent" && !worker {
+						parentRequests++
+						step = parentRequests
+					}
+					if len(rawBody) == 0 && (role != "subagent" || worker) {
 						rawBody = body
 					}
 					mu.Unlock()
+					switch step {
+					case 1:
+						writeSSENativeToolCallWithContract(w, `{"expectation":"inspection_report","capabilities":["project_read"]}`,
+							"wire_describe", "tool_describe", map[string]any{"names": []string{"spawn_subagent"}})
+						return
+					case 2:
+						writeSSENativeToolCall(w, "wire_worker", "spawn_subagent", map[string]any{"task": "Explain mutex in Go"})
+						return
+					}
 					writeP4SSEText(w, `<turn_contract>{"expectation":"direct_answer","capabilities":["project_read"]}</turn_contract>`+"\nDirect answer from scripted local server.")
 				}))
 
@@ -864,20 +880,23 @@ func TestPhase5_1_Task4_RealHTTPWirePayloadCapture_12Combinations(t *testing.T) 
 				rt.SetConfig(cfg)
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 
+				var runErr error
+				id := role + "_wire_" + profile + "_" + transport
 				switch role {
 				case "assistant":
-					_, _ = app.assistant().execute(ctx, "asst_wire_"+profile+"_"+transport, "What is a mutex in Go?", nil)
-				case "coding_agent":
-					_, _ = rt.Execute(ctx, "code_wire_"+profile+"_"+transport, "What is a mutex in Go?", "", nil)
-				case "subagent":
-					subScope := agent.NewActionScope("subagent_ro", []agent.EffectKind{agent.EffectRead}, nil, ws)
-					subCtx := agent.WithActionScope(ctx, subScope)
-					_, _ = rt.RunSubAgent(subCtx, "parent_wire", "Explain mutex in Go", "Read-only research")
+					_, runErr = app.assistant().execute(ctx, "asst_"+id, "What is a mutex in Go?", nil)
+				default:
+					mustNoErr(t, "save wire session", app.SaveSession(id, "Native wire capture"))
+					_, runErr = app.nativeSession(ctx, app.currentWorkspaceGeneration(), ws, rt, id, "", "What is a mutex in Go?", "", nil, cfg)
 				}
 
 				cancel()
 				app.shutdown(context.Background())
 				srv.Close()
+				if runErr != nil {
+					t.Errorf("native request failed for %s/%s/%s: %v", role, profile, transport, runErr)
+					continue
+				}
 
 				mu.Lock()
 				captured := rawBody
@@ -899,11 +918,12 @@ func TestPhase5_1_Task4_RealHTTPWirePayloadCapture_12Combinations(t *testing.T) 
 				if captureDir != "" {
 					_ = os.MkdirAll(captureDir, 0755)
 					outObj := map[string]any{
-						"capture_kind": "REAL_HTTP_WIRE_CAPTURE",
-						"role":         role,
-						"profile":      profile,
-						"transport":    transport,
-						"http_request": parsed,
+						"capture_kind":      "REAL_HTTP_WIRE_CAPTURE",
+						"role":              role,
+						"profile":           profile,
+						"stored_preference": transport,
+						"transport":         "native",
+						"http_request":      parsed,
 					}
 					if pretty, err := json.MarshalIndent(outObj, "", "  "); err == nil {
 						_ = os.WriteFile(filepath.Join(captureDir, role+"_"+profile+"_"+transport+".json"), pretty, 0644)
