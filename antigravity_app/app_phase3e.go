@@ -255,6 +255,7 @@ func (a *App) ResumeTaskSafe(taskID, expectedSourceFingerprint string, expectedF
 	if err != nil {
 		return agent.ResumableTask{}, err
 	}
+	release = sync.OnceFunc(release)
 	defer release()
 	now := time.Now().UTC()
 	plan, existingTask, err := rm.PlanRecovery(taskID, actualSourceFP, now)
@@ -278,6 +279,20 @@ func (a *App) ResumeTaskSafe(taskID, expectedSourceFingerprint string, expectedF
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if existingTask.ContextSnapshot != nil && existingTask.ContextSnapshot.NativeSeq > 0 {
+		if pinnedScope == nil || pinnedScope.PermissionMode != "read-only" {
+			return existingTask, fmt.Errorf("native safe resume requires a read-only checkpoint")
+		}
+		rt := a.currentAgentRuntime()
+		if rt == nil || a.currentWorkspaceGeneration() != gen {
+			return existingTask, fmt.Errorf("workspace runtime unavailable for native resume")
+		}
+		release()
+		a.beginAgentRun(existingTask.SessionID)
+		defer a.endAgentRun(existingTask.SessionID)
+		_, resumed, err := rt.ResumeGrantedCheckpoint(ctx, taskID, actualSourceFP, grant, rt.GetConfig())
+		return resumed, err
 	}
 	safeRunner := func(runCtx context.Context, step agent.TaskStep) (agent.ExecutionReceipt, error) {
 		if a.currentWorkspaceGeneration() != gen {
@@ -406,6 +421,7 @@ func (a *App) ResumeAutonomousTaskControlled(ctx context.Context, taskID, expect
 	if err != nil {
 		return nil, agent.ResumableTask{}, err
 	}
+	release = sync.OnceFunc(release)
 	defer release()
 	now := time.Now().UTC()
 	plan, existingTask, err := rm.PlanRecovery(taskID, actualSourceFP, now)
@@ -437,9 +453,10 @@ func (a *App) ResumeAutonomousTaskControlled(ctx context.Context, taskID, expect
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// Ensure runtime uses the same SQLite resumable manager so lease ownership & CAS stay unified
-	rt.SetResumableManager(rm)
-	return rt.ResumeTaskWithGrant(ctx, taskID, actualSourceFP, grant, rt.GetConfig())
+	release()
+	a.beginAgentRun(existingTask.SessionID)
+	defer a.endAgentRun(existingTask.SessionID)
+	return rt.ResumeGrantedCheckpoint(ctx, taskID, actualSourceFP, grant, rt.GetConfig())
 }
 
 // ListVerifiedLearnings returns persisted learning records for the active workspace.

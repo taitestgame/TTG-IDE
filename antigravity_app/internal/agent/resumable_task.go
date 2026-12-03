@@ -82,6 +82,19 @@ func (h *AgentRuntime) ResumeTaskWithGrant(ctx context.Context, taskID, currentS
 	h.resumableMu.RLock()
 	rm := h.resumableMgr
 	h.resumableMu.RUnlock()
+	return h.resumeNativeCheckpoint(ctx, rm, taskID, currentSourceFingerprint, grant, cfg)
+}
+
+// ResumeGrantedCheckpoint uses the same SQLite manager that minted the one-time host grant.
+// This keeps simultaneous IDE sessions bound to their original workspace stores.
+func (h *AgentRuntime) ResumeGrantedCheckpoint(ctx context.Context, taskID, fingerprint string, grant *ResumeApprovalGrant, cfg AgentRuntimeConfig) (*Plan, ResumableTask, error) {
+	if h == nil || grant == nil {
+		return nil, ResumableTask{}, errors.New("host resume grant required")
+	}
+	return h.resumeNativeCheckpoint(ctx, grant.owner, taskID, fingerprint, grant, cfg)
+}
+
+func (h *AgentRuntime) resumeNativeCheckpoint(ctx context.Context, rm *ResumableManager, taskID, currentSourceFingerprint string, grant *ResumeApprovalGrant, cfg AgentRuntimeConfig) (*Plan, ResumableTask, error) {
 	if rm == nil {
 		return nil, ResumableTask{}, fmt.Errorf("RESUMABLE_MANAGER_UNAVAILABLE")
 	}
