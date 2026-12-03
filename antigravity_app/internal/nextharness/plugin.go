@@ -1,0 +1,127 @@
+package nextharness
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+)
+
+// Plugins contribute session-scoped handlers. Only the host supplies the authorization gate.
+type Tool struct {
+	Definition Message
+	Run        func(context.Context, string, Call) (string, error)
+}
+type Plugin struct {
+	Name     string
+	Requires []string
+	Start    func(context.Context) ([]Tool, func(), error)
+}
+type Registry struct {
+	tools     map[string]Tool
+	authorize func(context.Context, string, Call) error
+	close     []func()
+}
+
+func guard(f func() error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("plugin panic")
+		}
+	}()
+	return f()
+}
+
+// Activate takes enabled plugins in dependency order. Failed owners publish no tools.
+func Activate(ctx context.Context, authorize func(context.Context, string, Call) error, enabled []Plugin) (*Registry, map[string]error) {
+	r := &Registry{tools: map[string]Tool{}, authorize: authorize}
+	failed := map[string]error{}
+	active := map[string]bool{}
+	for _, p := range enabled {
+		err := guard(func() error {
+			if p.Name == "" || active[p.Name] || failed[p.Name] != nil {
+				return errors.New("invalid or duplicate plugin")
+			}
+			for _, d := range p.Requires {
+				if !active[d] {
+					return fmt.Errorf("missing dependency %s", d)
+				}
+			}
+			tools, close, err := p.Start(ctx)
+			committed := false
+			defer func() {
+				if !committed && close != nil {
+					close()
+				}
+			}()
+			if err != nil {
+				return err
+			}
+			staged := map[string]Tool{}
+			for _, t := range tools {
+				var def struct {
+					Type     string
+					Function struct{ Name string }
+				}
+				if json.Unmarshal(t.Definition, &def) != nil || def.Type != "function" || def.Function.Name == "" || t.Run == nil {
+					return errors.New("invalid function")
+				}
+				n := def.Function.Name
+				if staged[n].Run != nil || r.tools[n].Run != nil {
+					return fmt.Errorf("duplicate tool %s", n)
+				}
+				t.Definition = append(Message(nil), t.Definition...)
+				staged[n] = t
+			}
+			for n, t := range staged {
+				r.tools[n] = t
+			}
+			if close != nil {
+				r.close = append(r.close, close)
+			}
+			committed = true
+			return nil
+		})
+		if err != nil {
+			failed[p.Name] = err
+		} else {
+			active[p.Name] = true
+		}
+	}
+	return r, failed
+}
+func (r *Registry) Definitions() []Message {
+	names := make([]string, 0, len(r.tools))
+	for n := range r.tools {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var defs []Message
+	for _, n := range names {
+		defs = append(defs, append(Message(nil), r.tools[n].Definition...))
+	}
+	return defs
+}
+func (r *Registry) Execute(ctx context.Context, s string, c Call) (result string, err error) {
+	t, ok := r.tools[c.Function.Name]
+	if !ok || r.authorize == nil {
+		return "", errors.New("tool unavailable")
+	}
+	if err = r.authorize(ctx, s, c); err != nil {
+		return "", err
+	}
+	err = guard(func() error { var e error; result, e = t.Run(ctx, s, c); return e })
+	return
+}
+
+// Close releases session resources after Turn returns.
+func (r *Registry) Close() error {
+	var err error
+	r.tools = nil
+	for i := len(r.close) - 1; i >= 0; i-- {
+		err = errors.Join(err, guard(func() error { r.close[i](); return nil }))
+	}
+	r.close = nil
+	return err
+}

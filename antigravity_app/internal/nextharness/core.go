@@ -1,0 +1,144 @@
+// Package nextharness executes native chat turns against an append-only session log.
+package nextharness
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+type Message = json.RawMessage
+type Model interface {
+	// Complete returns the provider's assistant message and native finish reason.
+	Complete(context.Context, []Message, []Message) (Message, string, error)
+}
+type Call struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+// Host owns mandatory permission checks, registry bindings and durable operation receipts.
+// An error means execution cannot safely continue (including an unknown outcome).
+type Host interface {
+	Definitions() []Message
+	Execute(context.Context, string, Call) (string, error)
+}
+type Core struct{ db *sql.DB }
+
+func Open(ctx context.Context, db *sql.DB) (*Core, error) {
+	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS next_harness_events (
+ session TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, payload BLOB NOT NULL,
+ PRIMARY KEY(session,seq))`)
+	if err != nil {
+		return nil, err
+	}
+	return &Core{db}, nil
+}
+func (c *Core) append(ctx context.Context, s string, seq int, k string, p Message) error {
+	_, err := c.db.ExecContext(ctx, "INSERT INTO next_harness_events(session,seq,kind,payload) VALUES(?,?,?,?)", s, seq, k, []byte(p))
+	return err
+}
+func wire(v map[string]string) Message { b, _ := json.Marshal(v); return b }
+
+// Turn reserves a turn with a unique sequence number before contacting a model.
+// An interrupted turn stays open for receipt reconciliation; it is never blindly retried.
+func (c *Core) Turn(ctx context.Context, session, input string, model Model, host Host, maxRequests int) (string, error) {
+	if session == "" || maxRequests < 1 || model == nil || host == nil {
+		return "", errors.New("invalid turn configuration")
+	}
+	rows, err := c.db.QueryContext(ctx, "SELECT seq,kind,payload FROM next_harness_events WHERE session=? ORDER BY seq", session)
+	if err != nil {
+		return "", err
+	}
+	var history []Message
+	var seq int
+	last := ""
+	for rows.Next() {
+		var p []byte
+		if err = rows.Scan(&seq, &last, &p); err != nil {
+			rows.Close()
+			return "", err
+		}
+		history = append(history, p)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return "", err
+	}
+	rows.Close()
+	if seq > 0 && last != "final" {
+		return "", errors.New("previous turn requires reconciliation")
+	}
+	record := func(writeCtx context.Context, k string, p Message) error {
+		if err := c.append(writeCtx, session, seq+1, k, p); err != nil {
+			return err
+		}
+		seq++
+		history = append(history, p)
+		return nil
+	}
+	if err = record(ctx, "user", wire(map[string]string{"role": "user", "content": input})); err != nil {
+		return "", err
+	}
+	defs := host.Definitions()
+	for attempt := 0; attempt < maxRequests; attempt++ {
+		if err = ctx.Err(); err != nil {
+			return "", err
+		}
+		p, reason, err := model.Complete(ctx, history, defs)
+		if err != nil {
+			return "", err
+		}
+		var answer struct {
+			Role    string
+			Content string
+			Calls   []Call `json:"tool_calls"`
+		}
+		if json.Unmarshal(p, &answer) != nil || answer.Role != "assistant" {
+			return "", errors.New("invalid assistant message")
+		}
+		if reason == "stop" && len(answer.Calls) == 0 && strings.TrimSpace(answer.Content) != "" {
+			if err = record(ctx, "final", p); err != nil {
+				return "", err
+			}
+			return answer.Content, nil
+		}
+		if reason != "tool_calls" || len(answer.Calls) == 0 {
+			return "", fmt.Errorf("incomplete provider turn (%s)", reason)
+		}
+		ids := map[string]bool{}
+		for _, call := range answer.Calls {
+			if call.ID == "" || ids[call.ID] || call.Type != "function" || call.Function.Name == "" || !json.Valid([]byte(call.Function.Arguments)) {
+				return "", errors.New("invalid tool call batch")
+			}
+			ids[call.ID] = true
+		}
+		if err = record(ctx, "assistant", p); err != nil {
+			return "", err
+		}
+		for _, call := range answer.Calls {
+			if err = ctx.Err(); err != nil {
+				return "", err
+			}
+			result, err := host.Execute(ctx, session, call)
+			if err != nil {
+				return "", err
+			}
+			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			err = record(save, "tool", wire(map[string]string{"role": "tool", "tool_call_id": call.ID, "content": result}))
+			cancel()
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return "", errors.New("model request budget exhausted")
+}
