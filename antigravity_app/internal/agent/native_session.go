@@ -77,7 +77,7 @@ type nativeSessionModel struct {
 	session, system string
 	privacySession  string
 	query           string
-	lastLatency     time.Duration
+	peakLatency     time.Duration
 	proposal        *TurnExecutionProposal
 	attempts        int
 	scaledOutput    bool
@@ -94,7 +94,9 @@ func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 	}
 	if deadline, ok := ctx.Deadline(); ok && requests != 0 {
 		task := timeoutSeconds(m.cfg.Timeouts.TaskSeconds, 300)
-		reserve := min(task/5, max(researchSynthesisReserve(m.cfg.Timeouts), m.lastLatency))
+		// Continuing with tools requires time for both the next inference
+		// and the final answer. A fast response does not erase a slow sample.
+		reserve := max(researchSynthesisReserve(m.cfg.Timeouts), min(task/2, 2*m.peakLatency))
 		if time.Until(deadline) <= reserve {
 			return 1
 		}
@@ -281,7 +283,7 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 	start := time.Now()
 	out, err := m.host.callModelOrFallbackWithConfig(ctx, m.session, m.cfg, messages, defs)
 	if err == nil {
-		m.lastLatency = time.Since(start)
+		m.peakLatency = max(m.peakLatency, time.Since(start))
 	}
 	if errors.Is(err, errReservedSynthesisRequest) {
 		if len(tools) > 0 {
