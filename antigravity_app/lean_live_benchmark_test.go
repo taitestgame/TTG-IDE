@@ -419,7 +419,7 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 				app.agentRuntime.SetResumableBudgetLimits(0, 8, 0)
 				defer app.agentRuntime.SetResumableBudgetLimits(0, 0, 0)
 				app.agentRuntime.SetAfterTurnCheckpointHook(func(_ int, id string) {
-					if id == "res_"+tc.session {
+					if id != "" {
 						cancel()
 					}
 				})

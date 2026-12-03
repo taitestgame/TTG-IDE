@@ -197,6 +197,8 @@ func ComputeWorkspaceSourceFingerprint(workspaceRoot string) string {
 // runtimeCheckpointSnapshot carries complete production AgentRuntime execution state
 // persisted durably by saveResumableCheckpointWithSnapshot (P11-01).
 type runtimeCheckpointSnapshot struct {
+	ExactToolScope       bool
+	LeaseInstanceID      string
 	NativeSeq            int
 	SessionID            string
 	TaskID               string
@@ -303,6 +305,9 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 	if rm.store != nil {
 		if ex, gErr := rm.store.GetTask(taskID); gErr == nil {
 			existing = &ex
+			if snap.LeaseInstanceID != "" && (ex.LeaseInstanceID != snap.LeaseInstanceID || ex.Status != TaskStateResuming) {
+				return errors.New("native checkpoint lease no longer owns task")
+			}
 			if ex.Approval.Revoked || (ex.PermissionScope != nil && ex.PermissionScope.Revoked) {
 				err := fmt.Errorf("AUTHORITY_REVOKED_CHECKPOINT_WRITE_DENIED: task %s authority was revoked", taskID)
 				h.emit("error", snap.SessionID, err.Error())
@@ -432,7 +437,7 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 		permMode = "ask"
 	}
 	allowedTools := append([]string(nil), snap.AllowedTools...)
-	if len(allowedTools) == 0 && h.capManager != nil {
+	if !snap.ExactToolScope && len(allowedTools) == 0 && h.capManager != nil {
 		for _, def := range h.capManager.GetDefinitions() {
 			if strings.TrimSpace(def.Name) != "" {
 				allowedTools = append(allowedTools, def.Name)
@@ -440,7 +445,7 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 		}
 		sort.Strings(allowedTools)
 	}
-	explicitUnrestricted := snap.ExplicitUnrestricted || (permMode == "full" && len(allowedTools) == 0)
+	explicitUnrestricted := snap.ExplicitUnrestricted || (!snap.ExactToolScope && permMode == "full" && len(allowedTools) == 0)
 	permScope := &TaskPermissionScope{
 		PermissionMode:       permMode,
 		AllowedTools:         allowedTools,
@@ -593,6 +598,11 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 		}
 	} else {
 		task.FencingToken = 1
+		if task.Status == TaskStateResuming && snap.LeaseInstanceID != "" {
+			task.LeaseOwnerPID = osGetpid()
+			task.LeaseInstanceID = snap.LeaseInstanceID
+			task.LeaseAcquiredAt = now
+		}
 	}
 
 	task.AppendJournal("CHECKPOINT_SAVED", "", lastStepID, fmt.Sprintf("runtime_checkpoint status=%s turn=%d completed=%d pending=%d tokens=%d reqs=%d", state, snap.Turn, len(completedSteps), len(pendingSteps), budget.UsedTokens, budget.UsedRequests))

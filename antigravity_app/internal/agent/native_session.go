@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"ttgide/internal/capabilities"
 	nh "ttgide/internal/nextharness"
@@ -177,6 +178,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	plan := &Plan{Goal: input, CreatedAt: time.Now()}
 	resumed, _ := ctx.Value(resumedTaskContextKey{}).(*ResumableTask)
 	h.resumableMu.RLock()
+	managed := h.resumableMgr != nil
 	reqLimit, tokLimit, hook := h.resumableBudgetMaxRequests, h.resumableBudgetMaxTokens, h.afterTurnCheckpointHook
 	h.resumableMu.RUnlock()
 	usedReq, usedTok, turnOffset := 0, 0, 0
@@ -193,14 +195,21 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			return nil, nh.ErrBudget
 		}
 	}
-	if reqLimit > 0 || tokLimit > 0 || resumed != nil {
+	if managed && ModelCallBudgetFromContext(ctx) == nil || resumed != nil {
 		budget := ModelCallBudgetFromContext(ctx)
 		if budget != nil {
 			return nil, errors.New("cannot replace an existing request budget")
 		}
+		if reqLimit == 0 && resumed == nil {
+			reqLimit = cfg.MaxTurns
+		}
 		budget = NewModelCallBudget(reqLimit-usedReq, int64(tokLimit-usedTok))
 		ctx = WithModelCallBudget(ctx, budget)
-		snap := runtimeCheckpointSnapshot{SessionID: id, WorkspaceRoot: root, UserGoal: input, SystemPrompt: system, ModelID: cfg.Model, ProviderID: cfg.ProviderID, PermissionMode: mode, MaxRequests: reqLimit, MaxTokens: tokLimit, MaxTurns: cfg.MaxTurns + turnOffset, TargetFiles: scope.AllowedTargets, VerifyCmd: verify}
+		taskID := "res_" + id + "_" + request
+		if resumed != nil {
+			taskID = resumed.TaskID
+		}
+		snap := runtimeCheckpointSnapshot{LeaseInstanceID: newLeaseInstanceID(osGetpid()), TaskID: taskID, ExactToolScope: true, SessionID: id, WorkspaceRoot: root, UserGoal: input, SystemPrompt: system, ModelID: cfg.Model, ProviderID: cfg.ProviderID, PermissionMode: mode, MaxRequests: reqLimit, MaxTokens: tokLimit, MaxTurns: cfg.MaxTurns + turnOffset, TargetFiles: scope.AllowedTargets, VerifyCmd: verify}
 		for effect, allowed := range scope.AllowedEffects {
 			if allowed {
 				snap.AllowedEffects = append(snap.AllowedEffects, effect)
@@ -213,8 +222,28 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			fn := schema["function"].(map[string]any)
 			snap.AllowedTools = append(snap.AllowedTools, fn["name"].(string))
 		}
-		snapshot := func(state string) error {
+		var checkpointMu sync.Mutex
+		if resumed != nil {
+			snap.NativeSeq = resumed.ContextSnapshot.NativeSeq
+			snap.Turn = turnOffset
+			snap.LeaseInstanceID = resumed.LeaseInstanceID
+		}
+		budget.beforeDispatch = func(requests int, tokens int64, reservedRequests int, reservedTokens int64) error {
+			checkpointMu.Lock()
+			defer checkpointMu.Unlock()
+			before := snap
+			before.Status = TaskStateResuming
+			before.UsedRequests, before.UsedTokens = usedReq+requests, usedTok+int(tokens)
+			before.ReservedRequests, before.ReservedTokens = reservedRequests, int(reservedTokens)
+			return h.saveResumableCheckpointWithSnapshot(before)
+		}
+		snapshot := func(state string, seq, turn int) error {
 			r, t := budget.Snapshot()
+			checkpointMu.Lock()
+			defer checkpointMu.Unlock()
+			if seq > 0 {
+				snap.NativeSeq, snap.Turn = seq, turnOffset+turn
+			}
 			snap.UsedRequests = usedReq + r
 			snap.UsedTokens = usedTok + int(t)
 			snap.ExecutedToolCalls = plan.ToolCalls
@@ -222,16 +251,14 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			return h.saveResumableCheckpointWithSnapshot(snap)
 		}
 		core.Checkpoint.AfterBatch = func(seq, turn int) error {
-			snap.NativeSeq = seq
-			snap.Turn = turnOffset + turn
-			if err := snapshot(TaskStateResuming); err != nil {
+			if err := snapshot(TaskStateResuming, seq, turn); err != nil {
 				return err
 			}
 			if hook != nil {
-				hook(snap.Turn, "res_"+id)
+				hook(turnOffset+turn, taskID)
 			}
 			if ctx.Err() != nil {
-				if e := snapshot(TaskStateInterrupted); e != nil {
+				if e := snapshot(TaskStateInterrupted, seq, turn); e != nil {
 					return e
 				}
 				return ctx.Err()
@@ -246,7 +273,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			if resultPlan == nil || resultPlan.StopReason != "" {
 				state = TaskStateBudgetExhausted
 			}
-			if e := snapshot(state); e != nil {
+			if e := snapshot(state, 0, 0); e != nil {
 				runErr = e
 			}
 		}()
@@ -379,10 +406,19 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		plan.ExecutionEvidenceVerified = tested
 		plan.TaskCompleted = tested
-		if resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" && len(plan.ToolCalls) > 0 {
+		if resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {
 			// A read-only continuation completes when the model returns a final answer
 			// after successful, verified reads. The caller independently judges its contents.
-			reads := true
+			reads := len(plan.ToolCalls) > 0
+			if !reads && len(resumed.Receipts) > 0 && len(resumed.PendingSteps) == 0 {
+				reads = true
+				for _, r := range resumed.Receipts {
+					if !r.Verified || !r.Success || r.Outcome != capabilities.OutcomeNoEffect {
+						reads = false
+						break
+					}
+				}
+			}
 			for _, c := range plan.ToolCalls {
 				r := c.Receipt
 				if c.IsError || r == nil || !r.Verified || !r.Success || r.Outcome != capabilities.OutcomeNoEffect {

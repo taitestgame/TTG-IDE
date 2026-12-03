@@ -1892,6 +1892,7 @@ type ModelBudgetInspector interface {
 // ModelCallBudget enforces cumulative request and token ceilings across model calls,
 // repairs, and retries without ever resetting prior attempt usage.
 type ModelCallBudget struct {
+	beforeDispatch   func(usedRequests int, usedTokens int64, reservedRequests int, reservedTokens int64) error
 	mu               sync.Mutex
 	maxRequests      int
 	maxTokens        int64
@@ -1972,6 +1973,11 @@ func (b *ModelCallBudget) reserveAttempt(estTokens int64) error {
 	}
 	if b.maxTokens > 0 && (b.usedTokens+b.reservedTokens >= b.maxTokens || b.usedTokens+b.reservedTokens+estTokens > b.maxTokens) {
 		return fmt.Errorf("GLOBAL_TOKEN_BUDGET_EXCEEDED: used=%d reserved=%d requested=%d limit=%d", b.usedTokens, b.reservedTokens, estTokens, b.maxTokens)
+	}
+	if b.beforeDispatch != nil {
+		if err := b.beforeDispatch(b.usedRequests, b.usedTokens, b.inFlightRequests+1, b.reservedTokens+estTokens); err != nil {
+			return err
+		}
 	}
 	b.inFlightRequests++
 	b.reservedTokens += estTokens
