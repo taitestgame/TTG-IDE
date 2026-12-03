@@ -271,7 +271,10 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			}
 			state := TaskStateCompleted
 			if resultPlan == nil || resultPlan.StopReason != "" {
-				state = TaskStateBudgetExhausted
+				state = TaskStateInterrupted
+				if resultPlan != nil && resultPlan.StopReason == StopResearchBudget {
+					state = TaskStateBudgetExhausted
+				}
 			}
 			if e := snapshot(state, 0, 0); e != nil {
 				runErr = e
@@ -397,7 +400,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	}
 	system += "\nUse tools only when needed. Respect permission denials. Report verified results and remaining uncertainty concisely."
 	answer, err := core.Turn(ctx, id, input, nativeSessionModel{h, cfg, id, system}, tools, cfg.MaxTurns)
-	if errors.Is(err, nh.ErrBudget) {
+	var limited *providerRateLimitError
+	if errors.Is(err, nh.ErrBudget) || errors.As(err, &limited) {
 		var evidence []string
 		for _, call := range plan.ToolCalls {
 			if r := call.Receipt; r != nil && r.Verified && r.Success {
@@ -405,11 +409,15 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			}
 		}
 		answer = "Task incomplete: the model request budget was reached."
+		plan.StopReason = StopResearchBudget
+		if limited != nil {
+			answer = "Task incomplete: " + limited.Error()
+			plan.StopReason = "PROVIDER_RATE_LIMITED"
+		}
 		if len(evidence) > 0 {
 			answer += "\nVerified operations:\n" + strings.Join(evidence, "\n")
 		}
 		plan.TaskStatus = "PARTIAL"
-		plan.StopReason = StopResearchBudget
 		err = nil
 	}
 	// A verified edit followed by a successful, host-confined test provides
