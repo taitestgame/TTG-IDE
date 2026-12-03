@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var ErrSynthesisOnly = errors.New("provider requires a tool-free final request")
+
 var ErrBudget = errors.New("model request budget exhausted")
 
 type Message = json.RawMessage
@@ -116,13 +118,15 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		defer cancel()
 		return "", errors.Join(cause, c.append(save, session, seq+1, "interrupted", Message("null")))
 	}
+	completedBatch := c.Checkpoint.ResumeSeq > 0
+	finalOnly := false
 	for attempt := 0; attempt < maxRequests; attempt++ {
 		if err = ctx.Err(); err != nil {
 			return "", err
 		}
 		defs := host.Definitions()
 		outgoing := history
-		synthesis := attempt == maxRequests-1
+		synthesis := finalOnly || attempt == maxRequests-1
 		if budget, ok := model.(interface{ RemainingRequests(context.Context) int }); ok {
 			switch budget.RemainingRequests(ctx) {
 			case 0:
@@ -137,6 +141,13 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		}
 		p, reason, err := model.Complete(ctx, outgoing, defs)
 		if err != nil {
+			if completedBatch && errors.Is(err, ErrSynthesisOnly) {
+				if synthesis {
+					return interrupt(ErrBudget)
+				}
+				finalOnly = true
+				continue
+			}
 			// The previous tool batch was fully recorded before contacting the model.
 			// A new user turn can continue even when this provider response was truncated.
 			return interrupt(err)
@@ -186,6 +197,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 				return "", err
 			}
 		}
+		completedBatch = true
 		if save := c.Checkpoint.AfterBatch; save != nil {
 			if err = save(seq, attempt+1); err != nil {
 				return "", err

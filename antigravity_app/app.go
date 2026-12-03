@@ -8469,6 +8469,10 @@ func (s *assistantService) executeConfigured(ctx context.Context, id, prompt str
 			allTurnInputAttachments,
 		)
 		plan.Artifacts = verifiedArtifacts
+		if len(verifiedArtifacts) > 0 && artErr == nil && runErr == nil && !plan.UnknownOutcome && plan.StopReason == "" {
+			plan.ExecutionEvidenceVerified = true
+			plan.TaskCompleted = true
+		}
 		if artErr != nil && runErr == nil {
 			runErr = artErr
 		}

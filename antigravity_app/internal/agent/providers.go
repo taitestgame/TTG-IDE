@@ -1631,14 +1631,14 @@ func (h *AgentRuntime) callModelWithConfigRaw(ctx context.Context, sessionID str
 					}
 					output.ERTBWire = ""
 					if strings.TrimSpace(output.ContentText) == "" && !hasNativeCalls {
-						err = fmt.Errorf("NATIVE_TOOL_CALL_REQUIRED: textual directives were rejected by the selected transport")
+						err = fmt.Errorf("%w: textual directives were rejected by the selected transport", errNativeDirective)
 					} else {
 						output.ProtocolError = ""
 					}
 				} else if hasPureMalformedDirective {
 					output.ToolCalls = nil
 					output.ERTBWire = ""
-					err = fmt.Errorf("NATIVE_TOOL_CALL_REQUIRED: malformed textual directive rejected by native transport")
+					err = fmt.Errorf("%w: malformed textual directive rejected by native transport", errNativeDirective)
 				} else if output.ProtocolError != "" && len(output.ToolCalls) == 0 && strings.TrimSpace(output.ContentText) != "" {
 					output.ProtocolError = ""
 				}
@@ -4968,6 +4968,8 @@ type modelStreamActivity struct {
 }
 
 // [ProviderError] Cấu trúc lỗi có cấu trúc từ nhà cung cấp AI (giữ nguyên HTTPStatus, ProviderStatus, Message để phân loại chính xác, không phụ thuộc tìm chuỗi số lỏng lẻo).
+var errNativeDirective = errors.New("NATIVE_TOOL_CALL_REQUIRED")
+
 type ProviderError struct {
 	Provider       string
 	HTTPStatus     int

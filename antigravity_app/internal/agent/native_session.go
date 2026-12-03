@@ -97,6 +97,9 @@ func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Me
 		tracker.recordCall()
 	}
 	out, err := m.host.callModelOrFallbackWithConfig(ctx, m.session, m.cfg, messages, defs)
+	if errors.Is(err, errNativeDirective) {
+		return nil, "", errors.Join(err, nh.ErrSynthesisOnly)
+	}
 	if err != nil {
 		return nil, "", err
 	}
@@ -412,7 +415,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	system += "\nUse tools only when needed. Respect permission denials. When the available evidence answers the request, finish without repeating checks. Report verified results and remaining uncertainty concisely."
 	answer, err := core.Turn(ctx, id, input, nativeSessionModel{h, cfg, id, system}, tools, cfg.MaxTurns)
 	var limited *providerRateLimitError
-	if errors.Is(err, nh.ErrBudget) || errors.As(err, &limited) {
+	if errors.Is(err, nh.ErrBudget) || errors.As(err, &limited) && len(plan.ToolCalls) > 0 {
 		var evidence []string
 		for _, call := range plan.ToolCalls {
 			if r := call.Receipt; r != nil && r.Verified && r.Success {
@@ -451,11 +454,16 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		plan.ExecutionEvidenceVerified = tested
 		plan.TaskCompleted = tested
-		if resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {
+		contract, inherited := InheritedCompletionContractFromContext(ctx)
+		inspection := inherited && contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
+		if inherited {
+			plan.CompletionContract = &contract
+		}
+		if inspection || resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {
 			// A read-only continuation completes when the model returns a final answer
 			// after successful, verified reads. The caller independently judges its contents.
 			reads := len(plan.ToolCalls) > 0
-			if !reads && len(resumed.Receipts) > 0 && len(resumed.PendingSteps) == 0 {
+			if !reads && resumed != nil && len(resumed.Receipts) > 0 && len(resumed.PendingSteps) == 0 {
 				reads = true
 				for _, r := range resumed.Receipts {
 					if !r.Verified || !r.Success || r.Outcome != capabilities.OutcomeNoEffect {
