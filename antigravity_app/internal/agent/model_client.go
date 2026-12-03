@@ -1903,6 +1903,18 @@ type ModelCallBudget struct {
 }
 
 type modelCallBudgetKey struct{}
+type modelRequestFloorKey struct{}
+
+var errReservedSynthesisRequest = errors.New("remaining model requests reserved for synthesis")
+
+func modelRequestFloor(ctx context.Context) int {
+	floor, _ := ctx.Value(modelRequestFloorKey{}).(int)
+	return floor
+}
+
+func reserveSynthesisRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, modelRequestFloorKey{}, modelRequestFloor(ctx)+1)
+}
 
 // NewModelCallBudget creates a cumulative request/token budget (<= 0 means unlimited on that dimension).
 func NewModelCallBudget(maxRequests int, maxTokens int64) *ModelCallBudget {
@@ -1959,7 +1971,7 @@ func (b *ModelCallBudget) Snapshot() (usedRequests int, usedTokens int64) {
 	return b.usedRequests, b.usedTokens
 }
 
-func (b *ModelCallBudget) reserveAttempt(estTokens int64) error {
+func (b *ModelCallBudget) reserveAttempt(estTokens int64, requestFloor int) error {
 	if b == nil {
 		return nil
 	}
@@ -1968,7 +1980,10 @@ func (b *ModelCallBudget) reserveAttempt(estTokens int64) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.maxRequests > 0 && b.usedRequests+b.inFlightRequests+1 > b.maxRequests {
+	if b.maxRequests > 0 && b.usedRequests+b.inFlightRequests+1+requestFloor > b.maxRequests {
+		if requestFloor > 0 && b.usedRequests+b.inFlightRequests < b.maxRequests {
+			return errReservedSynthesisRequest
+		}
 		return fmt.Errorf("REQUEST_BUDGET_EXCEEDED: used=%d in_flight=%d max_requests=%d", b.usedRequests, b.inFlightRequests, b.maxRequests)
 	}
 	if b.maxTokens > 0 && (b.usedTokens+b.reservedTokens >= b.maxTokens || b.usedTokens+b.reservedTokens+estTokens > b.maxTokens) {
@@ -2088,6 +2103,12 @@ func collectRemainingStreamRepairBudgets(ctx context.Context, sessionID string, 
 	}
 	if remReqs == 0 {
 		return 0, remTokens, fmt.Errorf("STREAM_REPAIR_BUDGET_BLOCKED: REQUEST_BUDGET_EXCEEDED: zero remaining requests available for stream repair/retry")
+	}
+	if remReqs > 0 {
+		remReqs = max(0, remReqs-modelRequestFloor(ctx))
+		if remReqs == 0 {
+			return 0, remTokens, fmt.Errorf("STREAM_REPAIR_BUDGET_BLOCKED: requests reserved for final synthesis")
+		}
 	}
 	return remReqs, remTokens, nil
 }

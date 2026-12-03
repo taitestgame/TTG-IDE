@@ -275,126 +275,24 @@ func (a *App) ResumeTaskSafe(taskID, expectedSourceFingerprint string, expectedF
 	if err != nil {
 		return agent.ResumableTask{}, err
 	}
-	pinnedScope := existingTask.PermissionScope
+	if existingTask.ContextSnapshot == nil || existingTask.ContextSnapshot.NativeSeq == 0 {
+		return existingTask, fmt.Errorf("LEGACY_CHECKPOINT_REQUIRES_ROLLBACK: no native sequence for task %s", taskID)
+	}
+	if scope := existingTask.PermissionScope; scope == nil || scope.PermissionMode != "read-only" {
+		return existingTask, fmt.Errorf("native safe resume requires a read-only checkpoint")
+	}
+	rt := a.currentAgentRuntime()
+	if rt == nil || a.currentWorkspaceGeneration() != gen {
+		return existingTask, fmt.Errorf("workspace runtime unavailable for native resume")
+	}
 	ctx := a.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if existingTask.ContextSnapshot != nil && existingTask.ContextSnapshot.NativeSeq > 0 {
-		if pinnedScope == nil || pinnedScope.PermissionMode != "read-only" {
-			return existingTask, fmt.Errorf("native safe resume requires a read-only checkpoint")
-		}
-		rt := a.currentAgentRuntime()
-		if rt == nil || a.currentWorkspaceGeneration() != gen {
-			return existingTask, fmt.Errorf("workspace runtime unavailable for native resume")
-		}
-		release()
-		a.beginAgentRun(existingTask.SessionID)
-		defer a.endAgentRun(existingTask.SessionID)
-		_, resumed, err := rt.ResumeGrantedCheckpoint(ctx, taskID, actualSourceFP, grant, rt.GetConfig())
-		return resumed, err
-	}
-	safeRunner := func(runCtx context.Context, step agent.TaskStep) (agent.ExecutionReceipt, error) {
-		if a.currentWorkspaceGeneration() != gen {
-			return agent.ExecutionReceipt{
-				Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-				ToolID:    step.Tool,
-				Outcome:   capabilities.OutcomeFailed,
-				Error:     "WORKSPACE_GENERATION_CHANGED",
-			}, fmt.Errorf("WORKSPACE_GENERATION_CHANGED: workspace switched during resume of %s", step.ID)
-		}
-		if authErr := pinnedScope.AuthorizeStep(a.capManager, ws, step); authErr != nil {
-			return agent.ExecutionReceipt{
-				Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-				ToolID:    step.Tool,
-				Outcome:   capabilities.OutcomeFailed,
-				Error:     authErr.Error(),
-			}, authErr
-		}
-		if !step.Idempotent || step.HasExternalEffect {
-			return agent.ExecutionReceipt{
-				Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-				ToolID:    step.Tool,
-				Outcome:   capabilities.OutcomeFailed,
-				Error:     "NON_IDEMPOTENT_STEP_BLOCKED_IN_SAFE_RESUME",
-			}, fmt.Errorf("NON_IDEMPOTENT_STEP_BLOCKED_IN_SAFE_RESUME: %s", step.ID)
-		}
-		if a.capManager == nil || strings.TrimSpace(step.Tool) == "" {
-			return agent.ExecutionReceipt{
-				Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-				ToolID:    step.Tool,
-				Outcome:   capabilities.OutcomeFailed,
-				Error:     "RESUME_TOOL_EXECUTION_UNAVAILABLE",
-			}, fmt.Errorf("RESUME_TOOL_EXECUTION_UNAVAILABLE: %s", step.ID)
-		}
-		// BLK-03: Never pass fabricated empty map[string]any{} when validated step arguments are absent.
-		if step.Arguments == nil {
-			return agent.ExecutionReceipt{
-				Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-				ToolID:    step.Tool,
-				Outcome:   capabilities.OutcomeFailed,
-				Error:     "MISSING_VALIDATED_STEP_ARGUMENTS",
-			}, fmt.Errorf("MISSING_VALIDATED_STEP_ARGUMENTS: step %s (%s) lacks persisted validated arguments", step.ID, step.Tool)
-		}
-		evCtx, evSink := capabilities.WithToolEvidenceSink(runCtx)
-		_, execErr := a.capManager.Execute(evCtx, step.Tool, step.Arguments)
-		if execErr != nil {
-			return agent.ExecutionReceipt{
-				Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-				ToolID:    step.Tool,
-				Outcome:   capabilities.OutcomeFailed,
-				Error:     execErr.Error(),
-			}, execErr
-		}
-		// Task 2: Derive Verified strictly from real host ToolEvidence (or host-verified read target on disk for pure EffectRead tools) — NEVER from non-empty string output alone!
-		ev := evSink.Snapshot()
-		verified := len(ev.Files) > 0 ||
-			(ev.Process != nil && ev.Process.Done && ev.Process.ExitCode != nil && *ev.Process.ExitCode == 0) ||
-			ev.Schedule != nil ||
-			ev.MemoryCandidate != nil
-		if !verified {
-			effects := capabilities.ResolveToolCallEffects(a.capManager, step.Tool, step.Arguments)
-			pureRead := len(effects) > 0
-			for _, eff := range effects {
-				if eff != capabilities.EffectRead {
-					pureRead = false
-					break
-				}
-			}
-			if pureRead {
-				if rawPath, ok := step.Arguments["path"].(string); ok && strings.TrimSpace(rawPath) != "" {
-					target := rawPath
-					if !filepath.IsAbs(target) && ws != "" {
-						target = filepath.Join(ws, target)
-					}
-					if _, statErr := os.Stat(target); statErr == nil {
-						verified = true
-					}
-				} else {
-					verified = true
-				}
-			}
-		}
-		if !verified {
-			return agent.ExecutionReceipt{
-				Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-				ToolID:    step.Tool,
-				Outcome:   capabilities.OutcomeUnknown,
-				Success:   false,
-				Verified:  false,
-				Error:     "RESUME_STEP_UNVERIFIED_NO_HOST_EVIDENCE",
-			}, fmt.Errorf("RESUME_STEP_UNVERIFIED_NO_HOST_EVIDENCE: step %s produced no verifiable host ToolEvidence", step.ID)
-		}
-		return agent.ExecutionReceipt{
-			Operation: &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID},
-			ToolID:    step.Tool,
-			Outcome:   capabilities.OutcomeCommitted,
-			Success:   true,
-			Verified:  true,
-			Metadata:  map[string]string{"sourceFingerprint": actualSourceFP, "mode": "safe_idempotent_resume"},
-		}, nil
-	}
-	resumed, _, err := rm.ResumeWithGrant(ctx, taskID, actualSourceFP, now, grant, safeRunner)
+	release()
+	a.beginAgentRun(existingTask.SessionID)
+	defer a.endAgentRun(existingTask.SessionID)
+	_, resumed, err := rt.ResumeGrantedCheckpoint(ctx, taskID, actualSourceFP, grant, rt.GetConfig())
 	return resumed, err
 }
 

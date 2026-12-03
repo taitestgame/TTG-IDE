@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"ttgide/internal/agent"
 	"ttgide/internal/agent/billing"
 	"ttgide/internal/capabilities"
 	fsTools "ttgide/internal/capabilities/tools/fs"
@@ -545,23 +546,26 @@ func TestTask4_ReadDeduplication_PreservesDistinctLineRanges(t *testing.T) {
 		switch cur {
 		case 1:
 			// Read lines 1..40
-			writeMockChatCompletion(w, `!call read_file {"path":"big.go","start_line":1,"end_line":40}`, 200, 20)
+			writeSSENativeToolCall(w, "read_1", "read_file", map[string]any{"path": "big.go", "start_line": 1, "end_line": 40})
 		case 2:
 			// Read lines 50..80 (DIFFERENT section of same file -> MUST NOT be deduped!)
-			writeMockChatCompletion(w, `!call read_file {"path":"big.go","start_line":50,"end_line":80}`, 300, 20)
+			writeSSENativeToolCall(w, "read_2", "read_file", map[string]any{"path": "big.go", "start_line": 50, "end_line": 80})
 		case 3:
 			// Re-read lines 1..40 (EXACT repeat of chunk 1 even after chunk 2 -> MUST be deduped!)
-			writeMockChatCompletion(w, `!call read_file {"path":"big.go","start_line":1,"end_line":40}`, 350, 20)
+			writeSSENativeToolCall(w, "read_3", "read_file", map[string]any{"path": "big.go", "start_line": 1, "end_line": 40})
 		default:
 			writeMockChatCompletion(w, "Đã đọc cả hai đoạn 1..40 và 50..80 của big.go.", 250, 15)
 		}
 	}))
 	defer srv.Close()
 
-	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 	defer app.shutdown(context.Background())
 
-	plan, err := app.runAssistantTurn(context.Background(), "asst_dedup_ranges", "Đọc 2 đoạn khác nhau của big.go", nil)
+	ctx := agent.WithInheritedCompletionContract(context.Background(), agent.CompletionContract{Expectation: agent.ExpectationInspectionReport})
+	cfg := app.agentRuntime.GetConfig()
+	cfg.TokenLimit = 65536
+	plan, err := app.assistant().executeConfigured(ctx, "asst_dedup_ranges", "Đọc 2 đoạn khác nhau của big.go", nil, &cfg)
 	if err != nil || plan == nil || !plan.TaskCompleted {
 		t.Fatalf("read range test failed: err=%v", err)
 	}
@@ -570,6 +574,9 @@ func TestTask4_ReadDeduplication_PreservesDistinctLineRanges(t *testing.T) {
 	dedup := seenDedupHit
 	mu.Unlock()
 	if !r2 {
+		for _, call := range plan.ToolCalls {
+			t.Logf("%s %v contains requested text=%v result bytes=%d", call.Name, call.Arguments, strings.Contains(call.Result, "line_065 :="), len(call.Result))
+		}
 		t.Fatalf("second distinct line range (50..80) of big.go was wrongly dropped or missing in outgoing payload")
 	}
 	if !dedup {

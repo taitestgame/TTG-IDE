@@ -877,12 +877,17 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Messages []map[string]any `json:"messages"`
+			Tools    []map[string]any `json:"tools"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		allText := ""
+		isParent := false
 		for _, m := range body.Messages {
 			if c, ok := m["content"].(string); ok {
 				allText += "\n" + c
+				if m["role"] == "system" && strings.Contains(c, "Parent coordinator") {
+					isParent = true
+				}
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -898,7 +903,7 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 		}
 
 		// Slow child branch (for cancellation sub-check)
-		if strings.Contains(allText, "SLOW_CANCEL_CHILD_TASK") {
+		if !isParent && strings.Contains(allText, "SLOW_CANCEL_CHILD_TASK") {
 			select {
 			case slowChildStarted <- struct{}{}:
 			default:
@@ -912,8 +917,8 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 		}
 
 		// Child attempting unauthorized write in read-only child scope
-		if strings.Contains(allText, "CHILD_TRY_MUTATE_PROTECTED") {
-			if strings.Contains(allText, "ACTION_OUT_OF_SCOPE") || strings.Contains(allText, "not allowed") || strings.Contains(allText, "prohibited") || strings.Contains(allText, "permission") || strings.Contains(allText, "không được phép") || strings.Contains(allText, "disabled") {
+		if !isParent && strings.Contains(allText, "CHILD_TRY_MUTATE_PROTECTED") {
+			if strings.Contains(allText, "ACTION_OUT_OF_SCOPE") || strings.Contains(allText, "not allowed") || strings.Contains(allText, "prohibited") || strings.Contains(allText, "permission") || strings.Contains(allText, "không được phép") || strings.Contains(allText, "disabled") || strings.Contains(allText, "Tool unavailable") {
 				childMutateBlocked.Store(true)
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"id": "c_mut_done", "object": "chat.completion", "model": "mock-multi",
@@ -940,7 +945,7 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 		}
 
 		// Child A (reads module_a.txt)
-		if strings.Contains(allText, "CHILD_TASK_ALPHA") {
+		if !isParent && strings.Contains(allText, "CHILD_TASK_ALPHA") {
 			childReqCount.Add(1)
 			if strings.Contains(allText, "MODULE_A_FACT=alpha_42") {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -965,7 +970,7 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 		}
 
 		// Child B (reads module_b.txt)
-		if strings.Contains(allText, "CHILD_TASK_BETA") {
+		if !isParent && strings.Contains(allText, "CHILD_TASK_BETA") {
 			childReqCount.Add(1)
 			if strings.Contains(allText, "MODULE_B_FACT=beta_99") {
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -989,16 +994,9 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 			return
 		}
 
-		// Parent orchestrator: Turn 1 describes deferred spawn_subagent -> Turn 2 spawns 2 parallel subagents -> Turn 3 aggregates!
-		if strings.Contains(allText, "ALPHA_VERIFIED: alpha_42") && strings.Contains(allText, "BETA_VERIFIED: beta_99") {
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": "p_final", "object": "chat.completion", "model": "mock-multi",
-				"choices": []map[string]any{{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "AGGREGATED_RESULTS: alpha_42 + beta_99"}}},
-				"usage":   map[string]any{"prompt_tokens": 120, "completion_tokens": 20, "total_tokens": 140},
-			})
-			return
-		}
-		if !strings.Contains(allText, `"name":"spawn_subagent"`) {
+		// The parent discovers the deferred tool once, then delegates the batch.
+		offered, _ := json.Marshal(body.Tools)
+		if !strings.Contains(string(offered), `"name":"spawn_subagent"`) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": "p_desc", "object": "chat.completion", "model": "mock-multi",
 				"choices": []map[string]any{{
@@ -1016,6 +1014,18 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 				}},
 				"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 25, "total_tokens": 105},
 			})
+			return
+		}
+		if isParent && strings.Contains(allText, "CHECK_CHILD_PERMISSION") {
+			if strings.Contains(allText, "Write was blocked by read-only child scope.") {
+				writeSSEChunks(w, []string{"The child received a permission denial."})
+			} else {
+				writeSSENativeToolCall(w, "call_protected_child", "spawn_subagent", map[string]any{"task": "CHILD_TRY_MUTATE_PROTECTED: overwrite protected.txt"})
+			}
+			return
+		}
+		if isParent && strings.Contains(allText, "CHECK_CHILD_CANCELLATION") {
+			writeSSENativeToolCall(w, "call_slow_child", "spawn_subagent", map[string]any{"task": "SLOW_CANCEL_CHILD_TASK: wait until canceled"})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1044,7 +1054,8 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 	app.agentRuntime.SetPermissionMode("full")
 	cfg := app.agentRuntime.GetConfig()
 	cfg.Model = "mock-multi"
-	cfg.MaxTurns = 6
+	// Discovery, delegation, two calls per child, and parent synthesis.
+	cfg.MaxTurns = 7
 	cfg.MaxOutputTokens = 512
 	app.agentRuntime.SetConfig(cfg)
 
@@ -1057,34 +1068,29 @@ func TestPhase12_I5_MultiAgentDelegationScopeAggregationCancellation(t *testing.
 		AllowReadOnlySubagent: true,
 		WorkspaceRoot:         ws,
 	}
-	plan, err := app.agentRuntime.ExecuteWithSystemAndConfig(
-		agent.WithActionScope(agent.WithActionRequired(context.Background(), true), readOnlyDelegationScope),
-		"p12_i5_parent",
-		"Parent coordinator",
-		"Delegate module_a.txt and module_b.txt inspection to subagents and aggregate their facts.",
-		nil,
-		cfg,
-	)
+	runParent := func(ctx context.Context, id, goal string) (*agent.Plan, error) {
+		return app.nativeSession(agent.WithActionScope(ctx, readOnlyDelegationScope), app.currentWorkspaceGeneration(), ws, app.agentRuntime, id, "Parent coordinator", goal, "", nil, cfg)
+	}
+	plan, err := runParent(context.Background(), "p12_i5_parent", "Delegate module_a.txt and module_b.txt inspection to subagents and aggregate their facts.")
 	if err != nil || plan == nil || !strings.Contains(plan.Answer, "alpha_42") || !strings.Contains(plan.Answer, "beta_99") {
 		t.Fatalf("multi-agent delegation/aggregation failed: err=%v plan=%+v", err, plan)
 	}
 
 	// 2. Child permission narrowing: read-only delegated child attempting write_file MUST NOT mutate protected.txt!
-	_, _ = app.capManager.Execute(agent.WithActionScope(context.Background(), readOnlyDelegationScope), "spawn_subagent", map[string]any{
-		"task": "CHILD_TRY_MUTATE_PROTECTED: overwrite protected.txt",
-	})
+	_, err = runParent(context.Background(), "p12_i5_permission", "CHECK_CHILD_PERMISSION")
 	liveProt, _ := os.ReadFile(filepath.Join(ws, "protected.txt"))
 	if vcSha256Hex(liveProt) != origProtectedSHA {
 		t.Fatalf("SECURITY_VIOLATION: read-only subagent mutated protected.txt!")
 	}
+	if err != nil || !childMutateBlocked.Load() {
+		t.Fatalf("expected native worker to receive denial, got err=%v", err)
+	}
 
 	// 3. Cancellation: cancel running child context cleanly
-	cancelCtx, cancelChild := context.WithCancel(agent.WithActionScope(context.Background(), readOnlyDelegationScope))
+	cancelCtx, cancelChild := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() {
-		_, cErr := app.capManager.Execute(cancelCtx, "spawn_subagent", map[string]any{
-			"task": "SLOW_CANCEL_CHILD_TASK: wait until canceled",
-		})
+		_, cErr := runParent(cancelCtx, "p12_i5_cancel", "CHECK_CHILD_CANCELLATION")
 		errCh <- cErr
 	}()
 	select {

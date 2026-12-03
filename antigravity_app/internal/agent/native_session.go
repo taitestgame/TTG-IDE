@@ -32,7 +32,7 @@ func (t sessionTools) Execute(ctx context.Context, session string, c nh.Call) (s
 		t.plan.ToolCalls = append(t.plan.ToolCalls, denial)
 		return denial.Result, nil
 	}
-	return t.Registry.Execute(ctx, session, c)
+	return t.Registry.Execute(reserveSynthesisRequest(ctx), session, c)
 }
 
 func (t sessionTools) Definitions() []nh.Message {
@@ -64,7 +64,41 @@ func (m nativeSessionModel) RemainingRequests(ctx context.Context) int {
 	return requests
 }
 
-func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
+func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
+	for {
+		payload, reason, err := m.completeRoute(ctx, history, tools)
+		if err == nil || ctx.Err() != nil || m.cfg.LocalOnly || len(m.cfg.FallbackModels) == 0 {
+			return payload, reason, err
+		}
+		failure := classifyModelError(err)
+		if failure.permanent || !(failure.retryable || failure.quotaExhausted || failure.label == "rate limit" || failure.label == "provider configuration") {
+			return nil, "", err
+		}
+		if available := m.RemainingRequests(ctx); available == 0 || available == 1 && len(tools) > 0 {
+			return nil, "", err
+		}
+		previous := m.cfg
+		rotated := false
+		for i, next := range previous.FallbackModels {
+			if next.ID == "" || isLocalEndpointURL(previous.BaseURL) && !isLocalEndpointURL(next.BaseURL) ||
+				next.Model == previous.Model && next.BaseURL == previous.BaseURL && next.APIKey == previous.APIKey {
+				continue
+			}
+			m.cfg = runtimeConfigForFallback(previous, next, previous.FallbackModels[i+1:])
+			m.host.emit("model_rotated", m.session, map[string]string{
+				"fromModel": previous.Model, "fromProvider": previous.ProviderName,
+				"toModel": next.Model, "toModelId": next.ID, "toProvider": m.cfg.ProviderName, "reason": failure.label,
+			})
+			rotated = true
+			break
+		}
+		if !rotated {
+			return nil, "", err
+		}
+	}
+}
+
+func (m nativeSessionModel) completeRoute(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
 	var messages, defs []map[string]any
 	if m.system != "" {
 		messages = append(messages, map[string]any{"role": "system", "content": m.system})
@@ -107,7 +141,16 @@ func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Me
 	if tracker != nil {
 		tracker.recordCall()
 	}
+	if len(tools) > 0 {
+		ctx = reserveSynthesisRequest(ctx)
+	}
 	out, err := m.host.callModelOrFallbackWithConfig(ctx, m.session, m.cfg, messages, defs)
+	if errors.Is(err, errReservedSynthesisRequest) {
+		if len(tools) > 0 {
+			return nil, "", errors.Join(err, nh.ErrSynthesisOnly)
+		}
+		return nil, "", errors.Join(err, nh.ErrBudget)
+	}
 	if errors.Is(err, errNativeDirective) {
 		return nil, "", errors.Join(err, nh.ErrSynthesisOnly)
 	}
@@ -190,6 +233,24 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	scope := auth.TrustedTaskScope
 	scope.SessionID = id
 	scope.RequestID = request
+	resumed, _ := ctx.Value(resumedTaskContextKey{}).(*ResumableTask)
+	if resumed != nil {
+		pinned := resumed.PermissionScope
+		if pinned == nil || resumed.ContextSnapshot == nil || resumed.Budget == nil {
+			return nil, errors.New("incomplete resume checkpoint")
+		}
+		if pinned.PermissionMode == "read-only" {
+			scope.AllowedEffects = map[capabilities.EffectKind]bool{capabilities.EffectRead: scope.AllowedEffects[capabilities.EffectRead]}
+			scope.DisallowCommandExec = true
+			scope.DisallowIDEDelegation = true
+		} else if len(pinned.AllowedEffects) > 0 {
+			effects := make(map[capabilities.EffectKind]bool, len(pinned.AllowedEffects))
+			for _, effect := range pinned.AllowedEffects {
+				effects[effect] = scope.AllowedEffects[effect]
+			}
+			scope.AllowedEffects = effects
+		}
+	}
 	ctx = WithActionScope(WithRequestID(ctx, request), scope)
 	cfg.ERTBCanaryEnabled = false
 	cfg.ERTBToolTransport = "native"
@@ -197,16 +258,12 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		cfg.MaxTurns = DefaultAgentRuntimeConfig().MaxTurns
 	}
 	plan := &Plan{Goal: input, CreatedAt: time.Now()}
-	resumed, _ := ctx.Value(resumedTaskContextKey{}).(*ResumableTask)
 	h.resumableMu.RLock()
 	managed := h.resumableMgr != nil
 	reqLimit, tokLimit, hook := h.resumableBudgetMaxRequests, h.resumableBudgetMaxTokens, h.afterTurnCheckpointHook
 	h.resumableMu.RUnlock()
 	usedReq, usedTok, turnOffset := 0, 0, 0
 	if resumed != nil {
-		if resumed.PermissionScope == nil || resumed.ContextSnapshot == nil || resumed.Budget == nil {
-			return nil, errors.New("incomplete resume checkpoint")
-		}
 		core.Checkpoint.ResumeSeq = resumed.ContextSnapshot.NativeSeq
 		usedReq, usedTok = resumed.Budget.UsedRequests, resumed.Budget.UsedTokens
 		reqLimit, tokLimit = resumed.Budget.MaxRequests, resumed.Budget.MaxTokens
@@ -342,6 +399,9 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			return "", errors.New("operation outcome requires reconciliation")
 		}
 		if err != nil && result.Receipt != nil && (result.Receipt.Outcome == capabilities.OutcomeNoEffect || result.Receipt.Outcome == capabilities.OutcomeFailed) && ctx.Err() == nil {
+			if result.Receipt.Outcome == capabilities.OutcomeNoEffect && result.Receipt.Verified {
+				return result.Result + "\nHost receipt: verified no effect. If the error is transient, you may retry under the same permissions.", nil
+			}
 			return result.Result, nil
 		}
 		if err != nil {
@@ -355,7 +415,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), scope, true) {
 		fn := schema["function"].(map[string]any)
 		name := fn["name"].(string)
-		if !profile.allowsTool(h.capManager.CanonicalToolName(name)) {
+		if !profile.allowsTool(h.capManager.CanonicalToolName(name)) || resumed != nil && !resumed.PermissionScope.AllowsTool(name) {
 			continue
 		}
 		raw, err := json.Marshal(schema)
@@ -426,7 +486,10 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		system = "Inspect relevant workspace files before editing. Use the smallest justified change and verify it with the available tools. For an isolated test command use a direct command without shell chaining or redirection."
 	}
 	system += "\nUse tools only when needed. Respect permission denials. When the available evidence answers the request, finish without repeating checks. Report verified results and remaining uncertainty concisely."
-	answer, err := core.Turn(ctx, id, input, nativeSessionModel{h, cfg, id, system}, tools, cfg.MaxTurns)
+	if resumed != nil {
+		cfg.FallbackModels = nil
+	}
+	answer, err := core.Turn(ctx, id, input, &nativeSessionModel{h, cfg, id, system}, tools, cfg.MaxTurns)
 	var limited *providerRateLimitError
 	if errors.Is(err, nh.ErrBudget) || errors.As(err, &limited) && len(plan.ToolCalls) > 0 {
 		var evidence []string

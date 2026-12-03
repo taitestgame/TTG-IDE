@@ -1263,7 +1263,7 @@ func doTrackedModelAttempt(
 
 	callBudget := ModelCallBudgetFromContext(ctx)
 	if callBudget != nil {
-		if cbErr := callBudget.reserveAttempt(reserveTokens); cbErr != nil {
+		if cbErr := callBudget.reserveAttempt(reserveTokens, modelRequestFloor(ctx)); cbErr != nil {
 			return nil, nil, cbErr
 		}
 	}
