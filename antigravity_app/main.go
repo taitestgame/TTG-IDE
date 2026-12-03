@@ -87,6 +87,7 @@ func main() {
 		return
 	}
 	app := NewApp()
+	app.webviewBrowserPath = webviewBrowserPath
 
 	// Khởi chạy ứng dụng Wails Desktop với các tùy chọn giao diện
 	err = wails.Run(&options.App{

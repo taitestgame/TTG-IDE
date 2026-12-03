@@ -44,6 +44,7 @@ type Window struct {
 	WebReplies    []string
 	IDEChatHidden bool
 	Assets        fs.FS
+	BrowserPath   string
 	OnWebCall     func(method string, data json.RawMessage) (any, error)
 	// Tests use a distinct native window class so Start never closes a user's bar.
 	windowClass string

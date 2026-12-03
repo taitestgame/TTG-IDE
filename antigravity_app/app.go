@@ -219,6 +219,7 @@ func stopBackgroundProcesses() {
 // App là struct cầu nối chính giữa Go backend và giao diện React thông qua Wails
 // [App] Cấu trúc dữ liệu (struct) biểu diễn app (app.go).
 type App struct {
+	webviewBrowserPath   string
 	experimentMu         sync.Mutex
 	experimentLab        *controlledExperimentLab
 	editorBuffersMu      sync.Mutex
@@ -3714,7 +3715,9 @@ func (a *App) TriggerMultiAIAgent(sessionID, prompt, verifyCmd string, models []
 		ctx = a.ctx
 	}
 	db, release, err := a.databaseForGeneration(a.currentWorkspaceGeneration(), a.activeWorkspace())
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	conn := db.Conn()
 	release()
 	return a.multiAIArena.RunArena(ctx, conn, sessionID, prompt, verifyCmd, models)
@@ -7012,6 +7015,7 @@ func (a *App) ensureQuickAssistant() (*assistantQuickBar, error) {
 	if a.quickAssistant == nil {
 		q := &assistantQuickBar{app: a}
 		q.Window = asstQuickbar.NewWindow(a.GetNotchSettings(), assets, q.webCall)
+		q.Window.BrowserPath = a.webviewBrowserPath
 		if err := q.start(); err != nil {
 			return nil, err
 		}

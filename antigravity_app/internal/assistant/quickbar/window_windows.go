@@ -57,6 +57,7 @@ type quickWindowClass struct {
 
 // [quickUTF] Tác dụng: Xử lý nghiệp vụ quick utf | Gọi tới: windows.UTF16PtrFromString.
 func quickUTF(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
+
 // [quickCall] Tác dụng: Xử lý nghiệp vụ quick call | Gọi tới: Call, NewProc.
 func quickCall(name string, args ...uintptr) uintptr {
 	v, _, _ := hotkey.User32.NewProc(name).Call(args...)
@@ -126,6 +127,7 @@ func (q *Window) Close() {
 
 // [notchRect] Cấu trúc dữ liệu (struct) biểu diễn thanh trợ lý nổi (Notch) rect (internal/assistant/quickbar/window_windows.go).
 type notchRect struct{ Left, Top, Right, Bottom int32 }
+
 // [notchPaint] Cấu trúc dữ liệu (struct) biểu diễn thanh trợ lý nổi (Notch) paint (internal/assistant/quickbar/window_windows.go).
 type notchPaint struct {
 	DC              uintptr
@@ -134,6 +136,7 @@ type notchPaint struct {
 	Restore, Update int32
 	Reserved        [32]byte
 }
+
 // [notchMonitor] Cấu trúc dữ liệu (struct) biểu diễn thanh trợ lý nổi (Notch) monitor (internal/assistant/quickbar/window_windows.go).
 type notchMonitor struct {
 	Size          uint32
@@ -439,6 +442,7 @@ func (q *Window) Start() error {
 			}
 			webStarting = true
 			view = edge.NewChromium()
+			view.BrowserPath = q.BrowserPath
 			view.AdditionalBrowserArgs = []string{"--disable-features=msSmartScreenProtection"}
 			view.SetErrorCallback(func(err error) { fmt.Fprintln(os.Stderr, "Dynamic WebView2:", err) })
 			view.DataPath = filepath.Join(os.Getenv("APPDATA"), "TaitestgameIDE", "wv2_profiles", fmt.Sprintf("p_%d", os.Getpid()))
@@ -1002,4 +1006,3 @@ func (q *Window) Start() error {
 	}()
 	return <-started
 }
-
