@@ -281,16 +281,16 @@ func TestPhase09BRecovery_ExactOfflineB3WireReplay(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(captureDir, name), b, 0644)
 		}
 		writeJ("REPLAY_SUMMARY.json", map[string]any{
-			"replayType":               "EXACT_OFFLINE_WIRE_REPLAY_NOT_LIVE_AI",
-			"verbatimLiveTurnsReplayed": []string{"req_06_B3", "req_07_B3", "req_08_B3"},
-			"turn4FinalSynthesisSource": "SCRIPTED_OFFLINE_FIXTURE_NOT_LIVE_AI",
-			"repairTriggered":           sawRepairInstruction.Load(),
-			"totalHttpRequests":         turnCount.Load(),
-			"distinctReadFileCalls":     3,
-			"thoughtSignaturesPreserved": true,
+			"replayType":                     "EXACT_OFFLINE_WIRE_REPLAY_NOT_LIVE_AI",
+			"verbatimLiveTurnsReplayed":      []string{"req_06_B3", "req_07_B3", "req_08_B3"},
+			"turn4FinalSynthesisSource":      "SCRIPTED_OFFLINE_FIXTURE_NOT_LIVE_AI",
+			"repairTriggered":                sawRepairInstruction.Load(),
+			"totalHttpRequests":              turnCount.Load(),
+			"distinctReadFileCalls":          3,
+			"thoughtSignaturesPreserved":     true,
 			"allThreeFileResultsSentToTurn4": true,
-			"zeroWorkspaceMutations":    zeroMut,
-			"evaluationWithScriptedTurn4": evB3,
+			"zeroWorkspaceMutations":         zeroMut,
+			"evaluationWithScriptedTurn4":    evB3,
 		})
 		writeJ("REPLAY_TOOL_RECEIPTS.json", map[string]any{
 			"note":      "Turns 1-3 use verbatim SSE from Phase 09B req_06_B3..req_08_B3 against real production tools; Turn 4 final prose is SCRIPTED.",
@@ -377,5 +377,47 @@ func TestPhase09BRecovery_MultiCauseFailureAttributionAndTargetedPrep(t *testing
 	evProv := evaluatePhase09BTaskB2(nil, provErr, []phase9ALedgerEntry{{RequestIndex: 1, TaskID: "B2", HTTPStatus: 503, UsageStatus: "UNKNOWN"}}, b2Unique, true)
 	if evProv.Status != "BLOCKED" || !hasFailureCause(&evProv, phase9BCauseProviderFailure) {
 		t.Fatalf("expected BLOCKED + PROVIDER_FAILURE on HTTP 503, got status=%s causes=%v", evProv.Status, evProv.FailureAttributions)
+	}
+}
+
+func TestNativeFinalContinuationKeepsOutputCap(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"choices":[{"delta":{"role":"assistant","content":"First fact."},"finish_reason":"length"}]}`+"\n\ndata: [DONE]\n\n")
+		case 2:
+			var payload struct {
+				MaxTokens int              `json:"max_tokens"`
+				Tools     []map[string]any `json:"tools"`
+				Messages  []map[string]any `json:"messages"`
+			}
+			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+				t.Error(err)
+			}
+			prefix := false
+			for _, message := range payload.Messages {
+				if message["role"] == "assistant" && message["content"] == "First fact." {
+					prefix = true
+					break
+				}
+			}
+			if !prefix || len(payload.Tools) != 0 || payload.MaxTokens != 512 {
+				t.Errorf("continuation lost the prefix, added tools, or increased output cap: prefix=%t tools=%d cap=%d", prefix, len(payload.Tools), payload.MaxTokens)
+			}
+			writePhase9BMockSSEText(w, "local-continuation-model", "Second fact.", 90, 20)
+		default:
+			t.Error("unexpected extra model request")
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	app := bootPhase9BAssistantApp(t, t.TempDir(), server.URL, "local-continuation-model", 4, 512)
+	defer app.shutdown(context.Background())
+	plan, err := runPhase9BAssistantTurn(t, app, "asst_native_continuation", "Summarize both facts.", 4, 512)
+	if err != nil || plan == nil || plan.Answer != "First fact.\nSecond fact." || requests.Load() != 2 {
+		t.Fatalf("expected one bounded continuation, got plan=%+v err=%v requests=%d", plan, err, requests.Load())
 	}
 }

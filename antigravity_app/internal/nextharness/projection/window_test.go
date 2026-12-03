@@ -45,3 +45,29 @@ func TestActiveBatchFitsAcrossMultipleLargeResults(t *testing.T) {
 		t.Fatalf("batch size %d", size)
 	}
 }
+
+func TestLargeContextStillBoundsToolResult(t *testing.T) {
+	body := "first fact " + strings.Repeat("context ", 3500) + "last fact"
+	full, err := json.Marshal(map[string]string{"role": "tool", "tool_call_id": "read", "content": body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []json.RawMessage{
+		json.RawMessage(`{"role":"user","content":"read the report"}`),
+		json.RawMessage(`{"role":"assistant","tool_calls":[{"id":"read"}]}`),
+		full,
+	}
+	projected, err := Window(history, 100000)
+	if err != nil || len(projected) != len(history) {
+		t.Fatalf("lost native framing: %v", err)
+	}
+	var result map[string]string
+	if err := json.Unmarshal(projected[2], &result); err != nil {
+		t.Fatal(err)
+	}
+	content := result["content"]
+	if len(content) > 8192 || !strings.HasPrefix(content, "first fact") || !strings.HasSuffix(content, "last fact") ||
+		result["tool_call_id"] != "read" || !bytes.Equal(history[2], full) {
+		t.Fatalf("unexpected projected result: bytes=%d call=%q", len(content), result["tool_call_id"])
+	}
+}

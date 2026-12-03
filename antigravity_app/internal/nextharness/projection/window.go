@@ -61,8 +61,11 @@ func MeasuredWindow(history []json.RawMessage, limit int, size func(json.RawMess
 					raw, _ = json.Marshal(fields)
 				} else {
 					seen[key] = id
-					if len(body) > limit/4 {
-						raw = shorten(fields, body, limit/8)
+					// Bound large results even for models with a large context
+					// window. Full tool data stays in the event log and receipt UI.
+					const maxResultBytes = 8 << 10
+					if len(body) > min(limit/4, maxResultBytes) {
+						raw = shorten(fields, body, min(limit/8, maxResultBytes-64))
 					}
 				}
 			}

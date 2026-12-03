@@ -107,13 +107,20 @@ func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
 	var continuation []nh.Message
 	var partial []string
+	continuedAtSameLimit := false
 	for {
 		payload, reason, err := m.completeRoute(ctx, history, tools)
 		if err == nil && reason == "length" {
 			var message struct{ Content string }
 			_ = json.Unmarshal(payload, &message)
-			if strings.TrimSpace(message.Content) == "" || m.RemainingRequests(ctx) == 0 || !m.extendOutputBudget() {
+			if strings.TrimSpace(message.Content) == "" || m.RemainingRequests(ctx) == 0 {
 				return nil, "", nh.ErrBudget
+			}
+			if !m.extendOutputBudget() {
+				if continuedAtSameLimit {
+					return nil, "", nh.ErrBudget
+				}
+				continuedAtSameLimit = true
 			}
 			if continuation == nil {
 				continuation = append([]nh.Message(nil), history...)

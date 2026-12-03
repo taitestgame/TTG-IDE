@@ -1470,6 +1470,14 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 			streamFailed := scanErr != nil || (!sawDone && finishReason == "") || finishReason == "length" || finalizeErr != nil
 			syncSSECapture(accumulator, scanErr != nil || (!sawDone && finishReason == ""))
 			if !streamFailed {
+				if sawDone && finishReason == "" {
+					switch {
+					case len(toolCalls) > 0:
+						finishReason = "tool_calls"
+					case strings.TrimSpace(cleanText) != "":
+						finishReason = "stop"
+					}
+				}
 				break
 			}
 			logger.Log("WARN", "AI-Stream", fmt.Sprintf("model=%s attempt=%d stream incomplete: sawDone=%v finishReason=%q chunks=%d visible=%v toolCalls=%d scanErr=%v finalizeErr=%v",
