@@ -9459,7 +9459,9 @@ func (a *App) saveAssistantFailureForGeneration(expectedGen uint64, expectedWork
 	if plan != nil {
 		calls = append(calls, plan.ToolCalls...)
 		failure = plan.ProviderFailure
-		if strings.TrimSpace(plan.Answer) != "" {
+		if plan.UnknownOutcome {
+			text = "Chưa xác minh được kết quả của thao tác trước. Bạn vẫn có thể hỏi tiếp trong hội thoại này. Thao tác thay đổi dữ liệu cần được đối soát trước khi có thể chạy lại."
+		} else if strings.TrimSpace(plan.Answer) != "" {
 			text = plan.Answer
 		}
 	}

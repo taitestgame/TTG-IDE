@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,68 @@ import (
 	"time"
 	"ttgide/internal/agent"
 )
+
+func TestAssistantCanContinueWithUnresolvedMCPReceipt(t *testing.T) {
+	root := t.TempDir()
+	catalog, dispatches := startLocalMCPCatalog(t, nil, nil)
+	defer catalog.Close()
+	var modelRequests atomic.Int32
+	var followUpHasDanglingCall atomic.Bool
+	args := map[string]any{"server_name": "unknown_receipt", "tool_name": "flaky_query", "arguments": map[string]any{"key": "case"}}
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch modelRequests.Add(1) {
+		case 1:
+			writeSSENativeToolCall(w, "unconfirmed", "call_mcp_tool", args)
+		case 2:
+			var request struct {
+				Messages []json.RawMessage `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				followUpHasDanglingCall.Store(true)
+			}
+			for _, message := range request.Messages {
+				if strings.Contains(string(message), `"id":"unconfirmed"`) {
+					followUpHasDanglingCall.Store(true)
+				}
+			}
+			writeSSEChunks(w, []string{"I can continue. The previous tool result is unconfirmed."})
+		case 3:
+			writeSSENativeToolCall(w, "catalog-read", "list_mcp_tools", map[string]any{"server_name": "unknown_receipt"})
+		case 4:
+			writeSSEChunks(w, []string{"The read-only catalog is available."})
+		case 5:
+			writeSSENativeToolCall(w, "different-request", "call_mcp_tool", args)
+		default:
+			writeSSEChunks(w, []string{"The earlier operation needs reconciliation."})
+		}
+	}))
+	defer provider.Close()
+	app := bootScriptedHardeningApp(t, root, provider.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	if err := app.SaveMCPHTTPServer("unknown_receipt", catalog.URL, nil); err != nil {
+		t.Fatal(err)
+	}
+	const session = "asst_unresolved_mcp_followup"
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("isolated MCP receipt fixture", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil))
+	first, err := app.assistant().execute(agent.WithRequestID(ctx, "first"), session, "Run the MCP query", nil)
+	if err == nil || first == nil || !first.UnknownOutcome || dispatches.Load() != 1 {
+		t.Fatalf("expected one unresolved dispatch, got count=%d plan=%+v err=%v", dispatches.Load(), first, err)
+	}
+	next, err := app.assistant().execute(agent.WithRequestID(ctx, "followup"), session, "What happened?", nil)
+	if err != nil || next == nil || !strings.Contains(next.Answer, "I can continue") || followUpHasDanglingCall.Load() {
+		t.Fatalf("ordinary follow-up did not recover, plan=%+v err=%v", next, err)
+	}
+	read, err := app.assistant().execute(agent.WithRequestID(ctx, "readonly"), session, "List the available MCP tools", nil)
+	if err != nil || read == nil || len(read.ToolCalls) != 1 || read.ToolCalls[0].IsError || !strings.Contains(read.ToolCalls[0].Result, "flaky_query") {
+		t.Fatalf("read-only tool was unable to run, plan=%+v err=%v", read, err)
+	}
+	_, _ = app.assistant().execute(agent.WithRequestID(ctx, "retry"), session, "Run the query again", nil)
+	if modelRequests.Load() < 5 || dispatches.Load() != 1 {
+		t.Fatalf("unreconciled mutation escaped the WAL fence, requests=%d dispatches=%d", modelRequests.Load(), dispatches.Load())
+	}
+}
 
 // =============================================================================
 // TASK 2 REGRESSION: edit_file Reconciler (OutcomeNoEffect vs UNKNOWN_OUTCOME)

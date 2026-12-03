@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	_ "modernc.org/sqlite"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
 type functionModel func(context.Context, []Message, []Message) (Message, string, error)
@@ -48,8 +51,14 @@ func TestCancelAfterExecutionPreservesResult(t *testing.T) {
 	if err = db.QueryRow("select json_extract(payload,'$.content') from next_harness_events where seq=3").Scan(&content); err != nil || content != "receipt" {
 		t.Fatalf("stored result %q %v", content, err)
 	}
-	if _, err = core.Turn(context.Background(), "s", "retry", model, &host, 2); err == nil || host.calls != 1 {
-		t.Fatal("retried interrupted operation")
+	reply := functionModel(func(_ context.Context, history, _ []Message) (Message, string, error) {
+		if len(history) != 5 || !strings.Contains(string(history[3]), `"content":"receipt"`) {
+			t.Fatalf("missing complete tool result in %s", history)
+		}
+		return Message(`{"role":"assistant","content":"ok"}`), "stop", nil
+	})
+	if _, err = core.Turn(context.Background(), "s", "what happened?", reply, &host, 1); err != nil || host.calls != 1 {
+		t.Fatalf("could not continue after cancellation, calls=%d err=%v", host.calls, err)
 	}
 }
 func TestProviderFailureAllowsNextUserTurn(t *testing.T) {
@@ -78,6 +87,85 @@ func TestProviderFailureAllowsNextUserTurn(t *testing.T) {
 	})
 	if _, err = core.Turn(ctx, "s", "continue", reply, host, 1); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type failingBatchHost struct {
+	calls []string
+}
+
+func (h *failingBatchHost) Definitions() []Message { return nil }
+func (h *failingBatchHost) Execute(_ context.Context, _ string, call Call) (string, error) {
+	h.calls = append(h.calls, call.ID)
+	if call.ID == "uncertain" {
+		return "", errors.New("missing operation receipt")
+	}
+	return "verified read", nil
+}
+
+func TestIncompleteBatchDoesNotPoisonConversation(t *testing.T) {
+	const batch = `{"role":"assistant","tool_calls":[{"id":"read","type":"function","function":{"name":"read","arguments":"{}"}},{"id":"uncertain","type":"function","function":{"name":"write","arguments":"{}"}},{"id":"next","type":"function","function":{"name":"write","arguments":"{}"}}]}`
+	for _, priorVersion := range []bool{false, true} {
+		name := "host failure"
+		if priorVersion {
+			name = "legacy incomplete history"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			database := filepath.Join(t.TempDir(), "session.db")
+			open := func() (*sql.DB, *Core) {
+				t.Helper()
+				db, err := sql.Open("sqlite", database)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+				core, err := Open(ctx, db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return db, core
+			}
+			db, core := open()
+			host := new(failingBatchHost)
+			calls := functionModel(func(context.Context, []Message, []Message) (Message, string, error) {
+				return Message(batch), "tool_calls", nil
+			})
+			if _, err := core.Turn(ctx, "s", "first request", calls, host, 2); err == nil || strings.Join(host.calls, ",") != "read,uncertain" {
+				t.Fatalf("failed batch should stop immediately, calls=%v err=%v", host.calls, err)
+			}
+			if priorVersion {
+				if _, err := db.Exec(`DELETE FROM next_harness_events WHERE session='s' AND kind='interrupted'`); err != nil {
+					t.Fatal(err)
+				}
+				core.Checkpoint.ResumeSeq = 3
+				if _, err := core.Turn(ctx, "s", "", calls, host, 2); err == nil || strings.Join(host.calls, ",") != "read,uncertain" {
+					t.Fatalf("partial batch became a resumable checkpoint, calls=%v err=%v", host.calls, err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, core = open()
+			reply := functionModel(func(_ context.Context, messages, _ []Message) (Message, string, error) {
+				if len(messages) != 4 {
+					t.Fatalf("unexpected recovered history %s", messages)
+				}
+				history := string(messages[1]) + string(messages[2]) + string(messages[3])
+				if strings.Contains(history, "tool_calls") || strings.Contains(history, "tool_call_id") ||
+					!strings.Contains(history, "unconfirmed") || !strings.Contains(history, "what happened?") {
+					t.Fatalf("invalid recovered history %s", messages)
+				}
+				return Message(`{"role":"assistant","content":"The result is unconfirmed."}`), "stop", nil
+			})
+			if answer, err := core.Turn(ctx, "s", "what happened?", reply, host, 1); err != nil || answer != "The result is unconfirmed." {
+				t.Fatalf("follow-up = %q, %v", answer, err)
+			}
+			var result string
+			if err := db.QueryRow(`SELECT json_extract(payload,'$.content') FROM next_harness_events WHERE session='s' AND seq=3`).Scan(&result); err != nil || result != "verified read" {
+				t.Fatalf("previous tool evidence changed: %q, %v", result, err)
+			}
+		})
 	}
 }
 func TestLastRequestIsReservedForSynthesis(t *testing.T) {

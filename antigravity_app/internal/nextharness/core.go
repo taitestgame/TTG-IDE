@@ -64,7 +64,7 @@ func (c *Core) append(ctx context.Context, s string, seq int, k string, p Messag
 func wire(v map[string]string) Message { b, _ := json.Marshal(v); return b }
 
 // Turn reserves a turn with a unique sequence number before contacting a model.
-// An interrupted turn stays open for receipt reconciliation; it is never blindly retried.
+// The host reconciles durable operations independently of the conversation.
 func (c *Core) Turn(ctx context.Context, session, input string, model Model, host Host, maxRequests int) (string, error) {
 	if session == "" || maxRequests < 1 || model == nil || host == nil {
 		return "", errors.New("invalid turn configuration")
@@ -74,7 +74,15 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		return "", err
 	}
 	var history []Message
-	var seq int
+	var batch []Message
+	var pending map[string]bool
+	discardBatch := func() {
+		if len(batch) > 0 {
+			history = append(history, wire(map[string]string{"role": "assistant", "content": "A previous tool batch ended before all results were recorded. Its missing results are unconfirmed."}))
+		}
+		batch, pending = nil, nil
+	}
+	var seq, batchEnd int
 	last := ""
 	for rows.Next() {
 		var p []byte
@@ -82,7 +90,41 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			rows.Close()
 			return "", err
 		}
-		if last != "interrupted" && last != "resume" {
+		switch last {
+		case "assistant":
+			discardBatch()
+			var message struct {
+				Calls []Call `json:"tool_calls"`
+			}
+			if err = json.Unmarshal(p, &message); err != nil {
+				rows.Close()
+				return "", err
+			}
+			pending = make(map[string]bool, len(message.Calls))
+			for _, call := range message.Calls {
+				pending[call.ID] = true
+			}
+			batch = append(batch, p)
+		case "tool":
+			var result struct {
+				ID string `json:"tool_call_id"`
+			}
+			if json.Unmarshal(p, &result) != nil || !pending[result.ID] {
+				discardBatch()
+				continue
+			}
+			batch = append(batch, p)
+			delete(pending, result.ID)
+			if len(pending) == 0 {
+				history = append(history, batch...)
+				batch = nil
+				batchEnd = seq
+			}
+		case "interrupted":
+			discardBatch()
+		case "resume":
+		default:
+			discardBatch()
 			history = append(history, p)
 		}
 	}
@@ -92,11 +134,11 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 	}
 	rows.Close()
 	if c.Checkpoint.ResumeSeq > 0 {
-		if seq != c.Checkpoint.ResumeSeq || last != "tool" {
+		if seq != c.Checkpoint.ResumeSeq || seq != batchEnd {
 			return "", errors.New("stale checkpoint or incomplete tool batch")
 		}
-	} else if seq > 0 && last != "final" && last != "interrupted" {
-		return "", errors.New("previous turn requires reconciliation")
+	} else {
+		discardBatch()
 	}
 	record := func(writeCtx context.Context, k string, p Message) error {
 		if err := c.append(writeCtx, session, seq+1, k, p); err != nil {
@@ -197,7 +239,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			}
 			result, err := host.Execute(ctx, session, call)
 			if err != nil {
-				return "", err
+				return interrupt(err)
 			}
 			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			err = record(save, "tool", wire(map[string]string{"role": "tool", "tool_call_id": call.ID, "content": result}))

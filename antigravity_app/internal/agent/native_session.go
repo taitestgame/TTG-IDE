@@ -598,6 +598,12 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		plan.ToolCalls = append(plan.ToolCalls, result)
 		if result.hostOutcome == capabilities.OutcomeUnknown || (result.Receipt != nil && result.Receipt.Outcome == capabilities.OutcomeUnknown) {
+			if len(op.contract.Effects) == 1 && op.contract.Effects[0] == capabilities.EffectRead {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				return "Read did not produce verified evidence. Treat the result as unavailable. You may try a different read or explain what could not be verified.", nil
+			}
 			plan.UnknownOutcome = true
 			return "", errors.New("operation outcome requires reconciliation")
 		}

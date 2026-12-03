@@ -1799,7 +1799,7 @@ func ReconcileAndLoadPersistedOps(ctx context.Context, manager *capabilities.Man
 		}
 		// A live operation owns its reconciliation right until handler exit.
 		// Reads of the ledger are observations, never a takeover of a live owner.
-		if rec.Status == OpStatusExecuting || rec.Status == OpStatusUnknownOutcome || rec.Status == "PENDING_EXECUTION" {
+		if isUnresolved {
 			owner, _ := ctx.Value(liveOperationContextKey{}).(liveOperationOwner)
 			if owner.session != sessionID || owner.operation != opKey {
 				unlockLive, err := lockLiveOperation(workspaceRoot, sessionDir, sessionID, opKey)
@@ -1881,6 +1881,13 @@ func recordPreExecutionIntentContext(ctx context.Context, workspaceRoot, session
 	}
 	if ledger.ReadError != nil {
 		return "", fmt.Errorf("operation journal unreadable: %w", ledger.ReadError)
+	}
+	// Recheck under the same ledger lock as the insert. Reconciliation may
+	// have skipped a live owner or failed to persist its result.
+	for _, rec := range ledger.Records {
+		if rec.Status == OpStatusExecuting || rec.Status == OpStatusUnknownOutcome || rec.Status == "PENDING_EXECUTION" {
+			return "", fmt.Errorf("unresolved mutation blocks execution: operation %s is %s", rec.OperationID, rec.Status)
+		}
 	}
 	if existing, ok := ledger.Records[opKey]; ok && existing.Status != OpStatusFailed {
 		return "", fmt.Errorf("operation already recorded in %s state; reconciliation required", existing.Status)
