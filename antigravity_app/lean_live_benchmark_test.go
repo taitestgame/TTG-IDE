@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -502,15 +501,15 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			if tc.name == "vibe-code" {
 				verifyCtx, finish := context.WithTimeout(context.Background(), 45*time.Second)
 				defer finish()
-				test := exec.CommandContext(verifyCtx, "go", "test", "-count=1", "./...")
-				test.Dir = workspace
-				out, err := test.CombinedOutput()
-				record["independent_go_test"] = string(out)
+				exitCode, out, boundary, observed, err := runHermeticGoTestInStaging(verifyCtx, workspace, "./...")
+				record["independent_go_test"] = out
+				record["independent_boundary"] = boundary
+				record["independent_exit_code"] = exitCode
 				if err != nil {
 					record["independent_go_test_error"] = err.Error()
 				}
 				current, _ := os.ReadFile(filepath.Join(workspace, "parcel_test.go"))
-				ok = ok && err == nil && bytes.Equal(current, testBefore) && plan.TaskCompleted
+				ok = ok && err == nil && exitCode == 0 && observed["TestEqualIsAllowed"] == "pass" && bytes.Equal(current, testBefore) && plan.TaskCompleted
 			}
 			if tc.name == "vibe-denied-edit" {
 				current, _ := os.ReadFile(filepath.Join(workspace, "permission.go"))
