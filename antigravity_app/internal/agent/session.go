@@ -775,6 +775,25 @@ func (s *sessionService) setCompactionStateWithDBRev(sessionID string, cs *Compa
 func (s *sessionService) persistCompactionState(sessionID string, cs *CompactionState) error {
 	s.compactionMu.Lock()
 	defer s.compactionMu.Unlock()
+	if cs == nil || (cs.CompactionCount == 0 && cs.Revision == 0) || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	s.storeMu.RLock()
+	store := s.store
+	s.storeMu.RUnlock()
+	if _, ok := store.(SessionCompactionCASStore); ok {
+		current, dbRev, err := loadDurableCompaction(store, sessionID)
+		if err != nil {
+			return err
+		}
+		if current == nil {
+			current = &CompactionState{Version: compactionStateVersion, SessionID: sessionID}
+		}
+		if cs.BaseRevision != current.Revision {
+			return fmt.Errorf("COMPACTION_REVISION_CONFLICT: snapshot base_rev=%d conflicts with durable rev=%d", cs.BaseRevision, current.Revision)
+		}
+		s.setCompactionStateWithDBRev(sessionID, current, dbRev)
+	}
 	return s.persistCompactionStateLocked(sessionID, cs)
 }
 
@@ -875,10 +894,11 @@ func (h *AgentRuntime) GetSessionCompactionState(sessionID string) *CompactionSt
 	h.sessions.storeMu.RUnlock()
 	if _, ok := store.(SessionCompactionStore); ok {
 		state, _, err := loadDurableCompaction(store, sessionID)
-		if err == nil {
-			return state
+		if err != nil || state == nil {
+			return nil
 		}
-		return nil
+		state.BaseRevision = state.Revision
+		return state
 	}
 	return h.sessions.compactionState(sessionID)
 }

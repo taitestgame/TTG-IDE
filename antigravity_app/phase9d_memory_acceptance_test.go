@@ -901,14 +901,16 @@ func TestPhase09D_Task3_MemoryCorrectnessAndSecurity(t *testing.T) {
 
 		seed := &agent.CompactionState{Version: 1, SessionID: "s_div", Revision: 1, CompactionCount: 1, ActiveObjective: "Base rev 1"}
 		mustNoErr(t, "Persist seed", rt.PersistSessionCompactionState("s_div", seed))
-		snapA := rt.GetSessionCompactionState("s_div")
+		freshRuntime := agent.NewAgentRuntime(tfContext.NewEngine(ws, mm), capabilities.NewManager(), nil, nil)
+		freshRuntime.SetSessionStore(&sqliteRuntimeSessionStore{db: db, ws: ws})
+		snapA := freshRuntime.GetSessionCompactionState("s_div")
 		snapB := rt.GetSessionCompactionState("s_div")
 		snapA.ActiveObjective = "Writer A update"
 		snapA.Revision++
 		snapB.ActiveObjective = "Writer B stale update"
 		snapB.Revision++
 
-		mustNoErr(t, "Writer A commit", rt.PersistSessionCompactionState("s_div", snapA))
+		mustNoErr(t, "Writer A commit", freshRuntime.PersistSessionCompactionState("s_div", snapA))
 		if err := rt.PersistSessionCompactionState("s_div", snapB); err == nil || !strings.Contains(err.Error(), "COMPACTION_REVISION_CONFLICT") {
 			t.Fatalf("Writer B divergent snapshot MUST fail with COMPACTION_REVISION_CONFLICT, got: %v", err)
 		}
