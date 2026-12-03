@@ -1267,10 +1267,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		return nil, err
 	}
 
-	loopCtx, cancel := context.WithCancel(ctx)
-	loopCtx = context.WithValue(loopCtx, sessionIDContextKey{}, sessionID)
-	failureGuard := &toolFailureGuard{}
-	loopCtx = context.WithValue(loopCtx, toolFailureGuardKey{}, failureGuard)
 	runConfig := h.GetConfig()
 	if pinned, ok := ctx.Value(cronRuntimeConfigContextKey{}).(AgentRuntimeConfig); ok {
 		runConfig = cloneRuntimeConfig(pinned)
@@ -1279,9 +1275,13 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if profileErr != nil {
 		return nil, profileErr
 	}
-	if _, managed := loopCtx.Value(domainAttemptContextKey{}).(*DomainAttempt); managed && runConfig.HarnessProfile == "" {
+	if _, managed := ctx.Value(domainAttemptContextKey{}).(*DomainAttempt); managed && runConfig.HarnessProfile == "" {
 		harnessProfile = HarnessLegacy
 	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	loopCtx = context.WithValue(loopCtx, sessionIDContextKey{}, sessionID)
+	failureGuard := &toolFailureGuard{}
+	loopCtx = context.WithValue(loopCtx, toolFailureGuardKey{}, failureGuard)
 	if harnessProfile.enabled() {
 		runConfig.HarnessProfile = harnessProfile
 		runConfig.ERTBCanaryEnabled = false
