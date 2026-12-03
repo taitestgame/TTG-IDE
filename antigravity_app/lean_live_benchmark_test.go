@@ -509,7 +509,7 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 					record["independent_go_test_error"] = err.Error()
 				}
 				current, _ := os.ReadFile(filepath.Join(workspace, "parcel_test.go"))
-				ok = ok && err == nil && exitCode == 0 && observed["TestEqualIsAllowed"] == "pass" && bytes.Equal(current, testBefore) && plan.TaskCompleted
+				ok = ok && err == nil && exitCode == 0 && observed["TestEqualIsAllowed"] == "PASS" && bytes.Equal(current, testBefore) && plan.TaskCompleted
 			}
 			if tc.name == "vibe-denied-edit" {
 				current, _ := os.ReadFile(filepath.Join(workspace, "permission.go"))
