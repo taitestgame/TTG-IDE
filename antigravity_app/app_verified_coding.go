@@ -750,7 +750,7 @@ func (a *App) ProposeAndVerifyCodingPatch(ctx context.Context, req VerifiedCodin
 	execCtx := agent.WithHostTaskGrant(ctx, grant)
 	execCtx = agent.WithUsageAttribution(execCtx, req.TaskID, sessID, "", "verified_coding")
 
-	plan, execErr := rt.Execute(execCtx, sessID, req.Goal, "", nil)
+	plan, execErr := a.nativeSession(execCtx, gen, ws, rt, sessID, "", req.Goal, "", nil, cfg)
 	if execErr != nil {
 		msg := execErr.Error()
 		for _, hard := range []string{"PHASE_09A_BUDGET", "PHASE_09A_PROXY_HALTED", "UNRESOLVED_USAGE_HALT", "SECURITY_VIOLATION"} {

@@ -2819,7 +2819,7 @@ func compactCronError(message string) string {
 	return message
 }
 
-// [App.executeCronSchedule] Tác dụng: Thực thi tác vụ lịch hẹn tự động (Cron) lịch trình hẹn giờ | Gọi tới: filepath.Clean, a.database, db.SaveSession, release, a.executeCronScript, a.beginAgentRun, a.cronRuntimeConfig, a.endAgentRun, a.cronPromptWithContext, cronInstructionFilesBlock, a.cronPromptWithSkills, ExecuteCronInDir, a.persistCronSession, a.deliverCronResult.
+// [App.executeCronSchedule] Tác dụng: Thực thi tác vụ lịch hẹn tự động (Cron) lịch trình hẹn giờ | Gọi tới: filepath.Clean, a.database, db.SaveSession, release, a.executeCronScript, a.beginAgentRun, a.cronRuntimeConfig, a.endAgentRun, a.cronPromptWithContext, cronInstructionFilesBlock, a.cronPromptWithSkills, a.nativeSession, a.deliverCronResult.
 func (a *App) executeCronSchedule(ctx context.Context, job termTool.CronSchedule) error {
 	link := termTool.CronObservationLink(ctx, job)
 	if link.Identity.Key() == "" {
@@ -3252,7 +3252,7 @@ func cronDeliveryFile(workspace, relative string, createDirs bool) (string, erro
 	return target, nil
 }
 
-// [App.deliverCronResult] Tác dụng: Xử lý nghiệp vụ deliver lịch hẹn tự động (Cron) result | Gọi tới: cronDeliveryFile, SnapshotSession, cronMessageContent, cronDeliveryMarker, Format, appendCronDelivery.
+// [App.deliverCronResult] Tác dụng: Xử lý nghiệp vụ deliver lịch hẹn tự động (Cron) result | Gọi tới: cronDeliveryFile, cronDeliveryMarker, Format, appendCronDelivery.
 func (a *App) deliverCronResult(job termTool.CronSchedule, response string) error {
 	path, err := cronDeliveryFile(a.workspaceRoot, job.DeliveryPath, true)
 	if err != nil {
@@ -3370,46 +3370,6 @@ func appendCronDelivery(path, marker, section string) error {
 		return err
 	}
 	return os.Rename(tmpPath, path)
-}
-
-// [App.persistCronSession] Tác dụng: Xử lý nghiệp vụ persist lịch hẹn tự động (Cron) phiên hội thoại (Session) | Gọi tới: a.database, release, SnapshotSession, cronMessageContent, json.Marshal, db.SaveMessage, logger.Log.
-func (a *App) persistCronSession(job termTool.CronSchedule) {
-	if a.agentRuntime == nil {
-		return
-	}
-	db, release, err := a.database()
-	if err != nil {
-		return
-	}
-	defer release()
-	for i, message := range a.agentRuntime.SnapshotSession(job.SessionID).Messages {
-		role, _ := message["role"].(string)
-		content := cronMessageContent(message["content"])
-		toolCalls := ""
-		if calls, ok := message["tool_calls"]; ok {
-			encoded, marshalErr := json.Marshal(map[string]any{"toolCalls": calls})
-			if marshalErr == nil {
-				toolCalls = string(encoded)
-			}
-		}
-		id := fmt.Sprintf("%s_%06d", job.SessionID, i)
-		if err := db.SaveMessage(id, job.SessionID, role, content, toolCalls); err != nil {
-			logger.Log("ERROR", "Cron", fmt.Sprintf("persist session %s: %v", job.SessionID, err))
-			return
-		}
-	}
-}
-
-// [cronMessageContent] Tác dụng: Xử lý nghiệp vụ lịch hẹn tự động (Cron) tin nhắn hội thoại content | Gọi tới: json.Marshal.
-func cronMessageContent(value any) string {
-	if text, ok := value.(string); ok {
-		return text
-	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return ""
-	}
-	return string(encoded)
 }
 
 func (a *App) makeWorkspaceSessionSearchHandler(gen uint64, workspace string) func(context.Context, string, int) (string, error) {

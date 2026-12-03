@@ -937,7 +937,7 @@ CRITICAL VERIFICATION RULES:
 %s
 === END LOADED SKILL ===`, loadedSkillContent)
 
-		plan, execErr := rt.Execute(execCtx, sessID, prompt, "", nil)
+		plan, execErr := a.nativeSession(execCtx, binding.WorkspaceGeneration, ws, rt, sessID, "", prompt, "", nil, cfg)
 
 		isHardHaltErr := func(err error) bool {
 			if err == nil {
@@ -974,7 +974,7 @@ CRITICAL VERIFICATION RULES:
 		// files exist in armRoot during candidate generation, never raw os/exec).
 		afterBytes, _ := os.ReadFile(targetPath)
 		var fixPlan *agent.Plan
-		if len(afterBytes) > 0 && string(afterBytes) != string(origBytes) && !strings.HasPrefix(cfg.Model, "scripted-") {
+		if len(afterBytes) > 0 && string(afterBytes) != string(origBytes) {
 			rc, buildOut, bErr := expMgr.VerifyCandidateCompile(runCtx, armRoot)
 			compileFailed := bErr != nil || !rc.Done || rc.ExitCode == nil || *rc.ExitCode != 0
 			if compileFailed {
@@ -983,7 +983,7 @@ CRITICAL VERIFICATION RULES:
 					diagMsg = bErr.Error()
 				}
 				fixPrompt := fmt.Sprintf("`go build -mod=readonly .` reported a Go compiler error in `impl.go`:\n```\n%s\n```\nFix ONLY the compiler error in `impl.go` using `write_file` while strictly preserving the exact behavior instructed by the loaded Skill.", diagMsg)
-				fp, fpErr := rt.Execute(execCtx, sessID, fixPrompt, "", nil)
+				fp, fpErr := a.nativeSession(execCtx, binding.WorkspaceGeneration, ws, rt, sessID, "", fixPrompt, "", nil, cfg)
 				fixPlan = fp
 				if isHardHaltErr(fpErr) {
 					_ = os.WriteFile(targetPath, origBytes, 0600)
