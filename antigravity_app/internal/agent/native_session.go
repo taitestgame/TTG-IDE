@@ -278,6 +278,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			}
 		}()
 	}
+	bindings := map[string]capabilities.RegistryBinding{}
 	run := func(ctx context.Context, session string, c nh.Call) (string, error) {
 		call := ToolCall{ID: c.ID, Name: c.Function.Name}
 		if err := json.Unmarshal([]byte(c.Function.Arguments), &call.Arguments); err != nil {
@@ -297,6 +298,9 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		op, err := h.PrepareOperation(ctx, session, call, h.capManager)
 		if err != nil {
 			return reject("Operation rejected: " + err.Error())
+		}
+		if !h.capManager.ResultBindingCurrent(bindings[call.Name]) {
+			return reject(capabilities.ErrStaleRegistryBinding.Error())
 		}
 		result, _, err := h.ExecutePrepared(ctx, op)
 		if result.Receipt == nil {
@@ -319,6 +323,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		return result.Result, nil
 	}
 	groups := map[string][]nh.Tool{}
+	members := map[string][]string{}
 	var plugins []nh.Plugin
 	for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), scope, true) {
 		fn := schema["function"].(map[string]any)
@@ -335,6 +340,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		if group == "" {
 			group = "general"
 		}
+		members[group] = append(members[group], name)
 		groups[group] = append(groups[group], nh.Tool{Definition: raw, Run: run})
 	}
 	var names []string
@@ -344,7 +350,27 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	sort.Strings(names)
 	for _, group := range names {
 		tools := groups[group]
-		plugins = append(plugins, nh.Plugin{Name: group, Start: func(context.Context) ([]nh.Tool, func(), error) { return tools, nil, nil }})
+		plugins = append(plugins, nh.Plugin{
+			Name:  group,
+			Start: func(context.Context) ([]nh.Tool, func(), error) { return tools, nil, nil },
+			Open: func(ctx context.Context) (func(), error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				for _, name := range members[group] {
+					if binding, _, ok := h.capManager.BindTool(name); ok {
+						bindings[name] = binding
+					}
+				}
+				h.emit("plugin_started", id, group)
+				return func() {
+					for _, name := range members[group] {
+						delete(bindings, name)
+					}
+					h.emit("plugin_stopped", id, group)
+				}, nil
+			},
+		})
 	}
 	registry, failed := nh.Activate(ctx, func(ctx context.Context, session string, c nh.Call) error {
 		if session != id || !h.capManager.ToolEnabled(c.Function.Name) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 )
 
 // Plugins contribute session-scoped handlers. Only the host supplies the authorization gate.
@@ -17,11 +18,16 @@ type Plugin struct {
 	Name     string
 	Requires []string
 	Start    func(context.Context) ([]Tool, func(), error)
+	// Open acquires resources only when an authorized call needs this plugin.
+	Open func(context.Context) (func(), error)
 }
 type Registry struct {
-	tools     map[string]Tool
-	authorize func(context.Context, string, Call) error
-	close     []func()
+	mu         sync.RWMutex
+	activation sync.Mutex
+	tools      map[string]Tool
+	authorize  func(context.Context, string, Call) error
+	close      []func()
+	open       map[string]func() error
 }
 
 func guard(f func() error) (err error) {
@@ -35,16 +41,16 @@ func guard(f func() error) (err error) {
 
 // Activate takes enabled plugins in dependency order. Failed owners publish no tools.
 func Activate(ctx context.Context, authorize func(context.Context, string, Call) error, enabled []Plugin) (*Registry, map[string]error) {
-	r := &Registry{tools: map[string]Tool{}, authorize: authorize}
+	r := &Registry{tools: map[string]Tool{}, authorize: authorize, open: map[string]func() error{}}
 	failed := map[string]error{}
-	active := map[string]bool{}
+	active := map[string]func() error{}
 	for _, p := range enabled {
 		err := guard(func() error {
-			if p.Name == "" || active[p.Name] || failed[p.Name] != nil {
+			if p.Name == "" || active[p.Name] != nil || failed[p.Name] != nil {
 				return errors.New("invalid or duplicate plugin")
 			}
 			for _, d := range p.Requires {
-				if !active[d] {
+				if active[d] == nil {
 					return fmt.Errorf("missing dependency %s", d)
 				}
 			}
@@ -74,7 +80,34 @@ func Activate(ctx context.Context, authorize func(context.Context, string, Call)
 				t.Definition = append(Message(nil), t.Definition...)
 				staged[n] = t
 			}
+			deps := make([]func() error, 0, len(p.Requires))
+			for _, dep := range p.Requires {
+				deps = append(deps, active[dep])
+			}
+			open := sync.OnceValue(func() error {
+				for _, activate := range deps {
+					if err := activate(); err != nil {
+						return err
+					}
+				}
+				if p.Open == nil {
+					return nil
+				}
+				return guard(func() error {
+					release, err := p.Open(ctx)
+					if release != nil {
+						if err != nil {
+							release()
+						} else {
+							r.close = append(r.close, release)
+						}
+					}
+					return err
+				})
+			})
+			active[p.Name] = open
 			for n, t := range staged {
+				r.open[n] = open
 				r.tools[n] = t
 			}
 			if close != nil {
@@ -85,15 +118,20 @@ func Activate(ctx context.Context, authorize func(context.Context, string, Call)
 		})
 		if err != nil {
 			failed[p.Name] = err
-		} else {
-			active[p.Name] = true
 		}
 	}
 	return r, failed
 }
-func (r *Registry) Registered(name string) bool { _, ok := r.tools[name]; return ok }
+func (r *Registry) Registered(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, ok := r.tools[name]
+	return ok
+}
 
 func (r *Registry) Definitions() []Message {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	names := make([]string, 0, len(r.tools))
 	for n := range r.tools {
 		names = append(names, n)
@@ -106,6 +144,8 @@ func (r *Registry) Definitions() []Message {
 	return defs
 }
 func (r *Registry) Execute(ctx context.Context, s string, c Call) (result string, err error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	t, ok := r.tools[c.Function.Name]
 	if !ok {
 		return "Tool unavailable in the current permission scope.", nil
@@ -116,14 +156,23 @@ func (r *Registry) Execute(ctx context.Context, s string, c Call) (result string
 	if err = r.authorize(ctx, s, c); err != nil {
 		return "", err
 	}
+	r.activation.Lock()
+	err = r.open[c.Function.Name]()
+	r.activation.Unlock()
+	if err != nil {
+		return "Plugin unavailable: " + err.Error(), nil
+	}
 	err = guard(func() error { var e error; result, e = t.Run(ctx, s, c); return e })
 	return
 }
 
 // Close releases session resources after Turn returns.
 func (r *Registry) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	var err error
 	r.tools = nil
+	r.open = nil
 	for i := len(r.close) - 1; i >= 0; i-- {
 		err = errors.Join(err, guard(func() error { r.close[i](); return nil }))
 	}
