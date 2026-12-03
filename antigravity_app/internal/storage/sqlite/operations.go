@@ -1137,20 +1137,33 @@ func (d *DB) GetTelegramChatMessages(chatID int64) ([]MessageRecord, error) {
 // DeleteMessagesFromId xóa tin nhắn từ messageID này trở về sau trong session (cho tính năng Undo / Thu hồi)
 // [DB.DeleteMessagesFromId] Tác dụng: Xóa dữ liệu danh sách tin nhắn from id | Gọi tới: Scan, QueryRow, Exec.
 func (d *DB) DeleteMessagesFromId(sessionID, messageID string) error {
-	var rowID int64
-	err := d.conn.QueryRow(`SELECT rowid FROM messages WHERE session_id = ? AND id = ?`, sessionID, messageID).Scan(&rowID)
-	if err == nil && rowID > 0 {
-		_, err = d.conn.Exec(`DELETE FROM messages WHERE session_id = ? AND rowid >= ?`, sessionID, rowID)
+	tx, err := d.conn.Begin()
+	if err != nil {
 		return err
 	}
-	var ts string
-	err = d.conn.QueryRow(`SELECT timestamp FROM messages WHERE session_id = ? AND id = ?`, sessionID, messageID).Scan(&ts)
-	if err == nil && ts != "" {
-		_, err = d.conn.Exec(`DELETE FROM messages WHERE session_id = ? AND timestamp >= ?`, sessionID, ts)
+	defer tx.Rollback()
+	result, err := tx.Exec(`DELETE FROM messages WHERE session_id=? AND rowid >=
+		(SELECT rowid FROM messages WHERE session_id=? AND id=?)`, sessionID, sessionID, messageID)
+	if err != nil {
 		return err
 	}
-	_, err = d.conn.Exec(`DELETE FROM messages WHERE session_id = ? AND id = ?`, sessionID, messageID)
-	return err
+	deleted, err := result.RowsAffected()
+	if err != nil || deleted == 0 {
+		return err
+	}
+	var last string
+	err = tx.QueryRow(`SELECT kind FROM next_harness_events WHERE session=? ORDER BY seq DESC LIMIT 1`, sessionID).Scan(&last)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if last != "" && last != "final" && last != "interrupted" {
+		return fmt.Errorf("cannot undo while the current turn is active or requires reconciliation")
+	}
+	// The next native turn imports the remaining completed transcript.
+	if _, err := tx.Exec(`DELETE FROM next_harness_events WHERE session=?`, sessionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // DeleteSessionMessages clears a transcript while keeping its session record.
