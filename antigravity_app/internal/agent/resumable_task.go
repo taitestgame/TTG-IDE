@@ -94,6 +94,67 @@ func (h *AgentRuntime) ResumeGrantedCheckpoint(ctx context.Context, taskID, fing
 	return h.resumeNativeCheckpoint(ctx, grant.owner, taskID, fingerprint, grant, cfg)
 }
 
+// ResumeLegacyReads imports the finite queue of validated local reads in an
+// older checkpoint. The existing journal owns the lease and records receipts.
+func (h *AgentRuntime) ResumeLegacyReads(ctx context.Context, taskID, fingerprint string, grant *ResumeApprovalGrant, workspaceCurrent func() bool) (ResumableTask, error) {
+	if grant == nil || grant.owner == nil || grant.allowNonIdempotent {
+		return ResumableTask{}, errors.New("read-only resume grant required")
+	}
+	rm := grant.owner
+	now := time.Now().UTC()
+	plan, task, err := rm.PlanRecovery(taskID, fingerprint, now)
+	if err != nil {
+		return task, err
+	}
+	if task.PermissionScope == nil || task.PermissionScope.PermissionMode != "read-only" ||
+		task.ContextSnapshot != nil && task.ContextSnapshot.NativeSeq > 0 || !plan.CanResumeAutomatically {
+		return task, errors.New("legacy checkpoint is not eligible for local read continuation")
+	}
+	manager := h.capManager
+	if manager == nil || workspaceCurrent == nil {
+		return task, errors.New("local read boundary unavailable")
+	}
+	bindings := make(map[string]capabilities.RegistryBinding)
+	for _, step := range plan.SafePendingSteps {
+		binding, def, ok := manager.BindTool(step.Tool)
+		effects := capabilities.ResolveToolCallEffects(manager, step.Tool, step.Arguments)
+		if !ok || def.Category != "fs" || step.Arguments == nil || len(effects) != 1 || effects[0] != capabilities.EffectRead {
+			return task, fmt.Errorf("legacy checkpoint step %s requires reconciliation outside local read continuation", step.ID)
+		}
+		bindings[step.OperationID] = binding
+	}
+	scope := NewActionScope("pinned legacy local reads", []EffectKind{EffectRead}, task.PermissionScope.TargetFiles, task.Workspace)
+	ctx = WithActionScope(WithRequestID(ctx, "resume_"+taskID), scope)
+	resumed, _, err := rm.ResumeWithGrant(ctx, taskID, fingerprint, now, grant, func(ctx context.Context, step TaskStep) (ExecutionReceipt, error) {
+		if !workspaceCurrent() {
+			return ExecutionReceipt{}, errors.New("WORKSPACE_GENERATION_CHANGED")
+		}
+		if err := task.PermissionScope.AuthorizeStep(manager, task.Workspace, step); err != nil {
+			return ExecutionReceipt{}, err
+		}
+		op, err := h.PrepareOperation(ctx, task.SessionID, ToolCall{ID: step.ID, Name: step.Tool, Arguments: step.Arguments}, manager)
+		if err != nil {
+			return ExecutionReceipt{}, err
+		}
+		if op.registry != bindings[step.OperationID] || len(op.contract.Effects) != 1 || op.contract.Effects[0] != capabilities.EffectRead {
+			return ExecutionReceipt{}, errors.New("legacy resume tool binding is not a local read")
+		}
+		result, _, err := h.ExecutePrepared(ctx, op)
+		if err != nil {
+			return ExecutionReceipt{}, err
+		}
+		receipts := BuildExecutionReceipts([]ToolCall{result}, manager)
+		if len(receipts) != 1 || !receipts[0].Success || !receipts[0].Verified || receipts[0].Outcome != capabilities.OutcomeNoEffect {
+			return ExecutionReceipt{}, errors.New("legacy read did not produce a verified receipt")
+		}
+		receipt := receipts[0]
+		receipt.Operation = &capabilities.OperationExecutionMeta{TaskID: taskID, OperationID: step.OperationID}
+		receipt.OperationID = step.OperationID
+		return receipt, nil
+	})
+	return resumed, err
+}
+
 func (h *AgentRuntime) resumeNativeCheckpoint(ctx context.Context, rm *ResumableManager, taskID, currentSourceFingerprint string, grant *ResumeApprovalGrant, cfg AgentRuntimeConfig) (*Plan, ResumableTask, error) {
 	if rm == nil {
 		return nil, ResumableTask{}, fmt.Errorf("RESUMABLE_MANAGER_UNAVAILABLE")

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"ttgide/internal/capabilities/tools/mcp"
 	nh "ttgide/internal/nextharness"
 	"ttgide/internal/nextharness/projection"
+	"ttgide/internal/skills"
 )
 
 // The capability manager owns handlers; the outgoing schemas follow the session's discovery state.
@@ -29,7 +31,7 @@ type sessionTools struct {
 
 func (t sessionTools) Execute(ctx context.Context, session string, c nh.Call) (string, error) {
 	if !t.Registered(c.Function.Name) {
-		denial := ToolCall{ID: c.ID, Name: c.Function.Name, IsError: true, Result: "Tool unavailable in the current permission scope."}
+		denial := ToolCall{ID: c.ID, Name: c.Function.Name, IsError: true, Result: "ACTION_OUT_OF_SCOPE: tool unavailable in the current permission scope."}
 		_ = json.Unmarshal([]byte(c.Function.Arguments), &denial.Arguments)
 		t.plan.ToolCalls = append(t.plan.ToolCalls, denial)
 		return denial.Result, nil
@@ -73,7 +75,10 @@ type nativeSessionModel struct {
 	host            *AgentRuntime
 	cfg             AgentRuntimeConfig
 	session, system string
+	privacySession  string
+	query           string
 	lastLatency     time.Duration
+	proposal        *TurnExecutionProposal
 }
 
 func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
@@ -122,21 +127,43 @@ func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.M
 	}
 }
 
-func (m nativeSessionModel) completeRoute(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
-	var messages, defs []map[string]any
-	if m.system != "" {
-		messages = append(messages, map[string]any{"role": "system", "content": m.system})
+func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
+	privacySession := m.privacySession
+	if privacySession == "" {
+		privacySession = m.session
 	}
+	privacy, err := m.host.nativePrivacy(privacySession, m.query)
+	if err != nil {
+		return nil, "", err
+	}
+	history, err = privacy.history(history)
+	if err != nil {
+		return nil, "", err
+	}
+	if privacy.excludes(m.system) {
+		return nil, "", errors.New("REVOCATION_PROVENANCE_INVALID: instructions contain revoked content")
+	}
+	system := m.system
+	var messages, defs []map[string]any
 	limit := m.cfg.TokenLimit
 	if limit <= 0 {
 		limit = 32000
 	}
-	// Conservative byte budget leaves room for wire framing and model output.
-	room := limit - min(limit/4, max(512, m.cfg.MaxOutputTokens)) - len(m.system)
+	// The configured context window is in tokens. Budget output before
+	// translating the remaining prompt capacity to a conservative byte limit.
+	inputTokens := limit - min(limit/3, max(512, m.cfg.MaxOutputTokens))
+	room := 3*inputTokens - len(system)
 	for _, def := range tools {
 		room -= len(def)
 	}
-	history, err := projection.Window(history, room)
+	if guidance := privacy.reviewedMemory(); len(guidance) <= min(room/3, 1500) {
+		system += guidance
+		room -= len(guidance)
+	}
+	if system != "" {
+		messages = append(messages, map[string]any{"role": "system", "content": system})
+	}
+	history, err = projection.Window(history, room)
 	if err != nil {
 		return nil, "", err
 	}
@@ -191,6 +218,11 @@ func (m nativeSessionModel) completeRoute(ctx context.Context, history, tools []
 	if tracker != nil {
 		tracker.recordUsage(out.Usage)
 	}
+	if m.proposal == nil {
+		if proposal, ok := ExtractTurnExecutionProposal(out); ok {
+			m.proposal = &proposal
+		}
+	}
 	if len(tools) == 0 && (findUnfencedToolDirectiveLeak(out.ContentText) != "" || strings.HasPrefix(strings.TrimSpace(out.ContentText), "<｜DSML｜")) {
 		return nil, "", nh.ErrBudget
 	}
@@ -219,10 +251,13 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if finish != nil {
 		defer func() { finish(resultPlan, runErr) }()
 	}
+	if _, err := h.nativePrivacy(id, ""); err != nil {
+		return nil, err
+	}
 	// Import only completed legacy conversation pairs. A UI may already have
 	// stored this turn's user message. Never import its pending tool operations.
 	if _, err := db.ExecContext(ctx, `WITH previous AS (
-      SELECT rowid AS rid,sender,content FROM messages WHERE session_id=?
+      SELECT rowid AS rid,id,sender,content FROM messages WHERE session_id=?
       AND sender IN ('user','agent','assistant')
     ), finished AS (
       SELECT *, row_number() OVER (ORDER BY rid) AS seq FROM previous
@@ -230,7 +265,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
     )
     INSERT INTO next_harness_events(session,seq,kind,payload)
     SELECT ?,seq,CASE WHEN sender='user' THEN 'user' ELSE 'final' END,
-      json_object('role',CASE WHEN sender='user' THEN 'user' ELSE 'assistant' END,'content',content)
+      json_object('role',CASE WHEN sender='user' THEN 'user' ELSE 'assistant' END,'content',content,'_message_id',id)
     FROM finished WHERE NOT EXISTS(SELECT 1 FROM next_harness_events WHERE session=?)`, id, id, id); err != nil {
 		return nil, err
 	}
@@ -396,16 +431,17 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	}
 	bindings := map[string]capabilities.RegistryBinding{}
 	negotiator := newPermissionNegotiator()
+	var model *nativeSessionModel
 	run := func(ctx context.Context, session string, c nh.Call) (string, error) {
 		call := ToolCall{ID: c.ID, Name: c.Function.Name}
-		if err := json.Unmarshal([]byte(c.Function.Arguments), &call.Arguments); err != nil {
-			return "", err
-		}
 		reject := func(reason string) (string, error) {
 			call.IsError = true
 			call.Result = reason
 			plan.ToolCalls = append(plan.ToolCalls, call)
 			return reason, nil
+		}
+		if err := json.Unmarshal([]byte(c.Function.Arguments), &call.Arguments); err != nil || call.Arguments == nil {
+			return reject("Invalid function arguments. Pass a JSON object conforming to the tool schema.")
 		}
 		if resumed != nil {
 			if e := resumed.PermissionScope.AuthorizeStep(h.capManager, root, TaskStep{ID: c.ID, Tool: call.Name, Arguments: call.Arguments, Idempotent: true}); e != nil {
@@ -415,6 +451,17 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		if auth.AllowInteractiveUpgrade {
 			missing, targets := h.MissingCapabilitiesForToolBatch(session, []ToolCall{call}, scope, auth.HostCeiling)
 			if len(missing) > 0 {
+				if model.proposal != nil {
+					requested := make(map[ActionCapability]bool, len(model.proposal.Capabilities))
+					for _, capability := range model.proposal.Capabilities {
+						requested[capability] = true
+					}
+					for _, capability := range missing {
+						if !requested[capability] {
+							return reject("ACTION_OUT_OF_SCOPE: operation exceeds the declared turn scope.")
+						}
+					}
+				}
 				code, reason := AuthorizeCall(auth.HostCeiling, call.Name, capabilities.ResolveToolCallEffects(h.capManager, call.Name, call.Arguments), call)
 				if code == "ACTION_OUT_OF_SCOPE" {
 					return reject(fmt.Sprintf("%s: %v", code, reason))
@@ -431,8 +478,12 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 				}
 				scope = auth.TrustedTaskScope
 			}
-			ctx = WithActionScope(ctx, scope)
 		}
+		effectiveScope := scope
+		if model.proposal != nil {
+			effectiveScope = NarrowActionScopeByProposal(scope, *model.proposal)
+		}
+		ctx = WithActionScope(ctx, effectiveScope)
 		op, err := h.PrepareOperation(ctx, session, call, h.capManager)
 		if err != nil {
 			return reject("Operation rejected: " + err.Error())
@@ -553,10 +604,22 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if auth.AllowInteractiveUpgrade {
 		system += "\nUse tool_describe for additional tools. The IDE asks the operator before granting capabilities for an operation."
 	}
+	if capabilityMap := h.buildRegistryCapabilityMapLine(scope, false); capabilityMap != "" {
+		system += "\n" + capabilityMap + "\nIf you declare a <turn_contract>, include capabilities for the entire task. This scope may restrict existing permissions and cannot be expanded later."
+	}
+	if h.contextEngine != nil && registry.Registered("skill_view") {
+		catalog := skills.Catalog(h.contextEngine.SkillRoots()...)
+		if len(catalog) > 0 {
+			system += "\nAvailable skills. Use skill_view to load a relevant skill."
+			for _, sk := range catalog[:min(len(catalog), 12)] {
+				system += "\n- " + sk.Name + ": " + compactText(sk.Description, 100)
+			}
+		}
+	}
 	if resumed != nil {
 		cfg.FallbackModels = nil
 	}
-	model := &nativeSessionModel{host: h, cfg: cfg, session: id, system: system}
+	model = &nativeSessionModel{host: h, cfg: cfg, session: id, system: system, query: input}
 	answer, err := core.Turn(ctx, id, input, model, tools, cfg.MaxTurns)
 	var limited *providerRateLimitError
 	var provider *nativeProviderFailure
@@ -630,9 +693,17 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		plan.ExecutionEvidenceVerified = tested
 		plan.TaskCompleted = tested
 		contract, inherited := InheritedCompletionContractFromContext(ctx)
-		inspection := inherited && contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
-		if inherited {
+		if !inherited && model.proposal != nil {
+			// The proposal describes the evidence to look for. It does not grant authority.
+			contract = RefineCompletionContractByProposal(BuildCompletionContract(input, verify, files, ""), *model.proposal, scope)
+		}
+		inspection := contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
+		if inherited || model.proposal != nil {
 			plan.CompletionContract = &contract
+		}
+		if contract.Expectation == ExpectationDeliverableArtifact && !plan.TaskCompleted {
+			plan.TaskCompleted = verifiedScratchDeliverables(contract.ExpectedDeliverables, h.sessions.lifecycle.workingDir(id), plan.ToolCalls)
+			plan.ExecutionEvidenceVerified = plan.TaskCompleted
 		}
 		if inspection || resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {
 			// Known failures can be followed by successful reads. The caller
@@ -661,10 +732,70 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			plan.ExecutionEvidenceVerified = onlyReads && reads
 		}
 	}
+	if plan.TaskCompleted {
+		plan.TaskStatus = "COMPLETED"
+	}
 	plan.Answer = answer
 	if err == nil {
 		h.emit("answer", id, map[string]any{"text": answer, "toolCalls": plan.ToolCalls, "response_handled": true})
 	}
+	if err == nil && plan.TaskCompleted && plan.ExecutionEvidenceVerified && profile.backgroundReview() &&
+		ctx.Value(skipBackgroundReviewContextKey{}) != true && h.sessionReviewHandler() != nil && model.RemainingRequests(ctx) != 0 {
+		var transcript []map[string]any
+		var receipts []ExecutionReceipt
+		for _, call := range plan.ToolCalls {
+			if r := call.Receipt; r != nil && r.Verified && r.Success {
+				receipts = append(receipts, *r)
+				transcript = append(transcript, map[string]any{"role": "tool", "content": call.Name + ": " + call.Result})
+			}
+		}
+		transcript = append(transcript, map[string]any{"role": "assistant", "content": answer})
+		rootTask := UsageAttributionFromContext(ctx).RootTaskID
+		if rootTask == "" {
+			rootTask = id
+		}
+		provenance := BuildTaskOutcomeProvenance(rootTask, ownerProjectRootForScope(root),
+			CompletionVerdict{Accepted: true, ExecutionEvidenceVerified: true}, receipts)
+		if privacy, privacyErr := h.nativePrivacy(id, ""); privacyErr == nil && !privacy.excludes(input) && !privacy.excludes(answer) {
+			safe := true
+			for _, message := range transcript {
+				safe = safe && !privacy.excludes(message)
+			}
+			if safe {
+				h.scheduleBackgroundReview(id, rootTask, input, answer, len(receipts), transcript, model.cfg, provenance, ctx)
+			}
+		}
+	}
 	h.emit("run_finished", id, map[string]any{"engine": "nextharness", "success": err == nil})
 	return plan, err
+}
+
+func verifiedScratchDeliverables(expected []string, scratch string, calls []ToolCall) bool {
+	if scratch == "" {
+		return false
+	}
+	verified := make(map[string]bool)
+	seen := make(map[string]bool)
+	for i := len(calls) - 1; i >= 0; i-- {
+		r := calls[i].Receipt
+		if r == nil || r.CanonicalTarget == "" || r.ArtifactDomain != "assistant_scratch" || !receiptHasEffect(r.Effects, EffectFileWrite) ||
+			!isPathContainedInWorkspace(scratch, r.CanonicalTarget) || seen[r.CanonicalTarget] {
+			continue
+		}
+		seen[r.CanonicalTarget] = true
+		if r.Verified && r.Success && r.Outcome == capabilities.OutcomeCommitted && r.PostimageSHA256 != "" && r.PostimageSHA256 != "MISSING" {
+			if version, err := capabilities.FileVersion(r.CanonicalTarget); err == nil && version == r.PostimageSHA256 {
+				verified[r.CanonicalTarget] = true
+			}
+		}
+	}
+	for _, file := range expected {
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(scratch, file)
+		}
+		if !verified[capabilities.CanonicalFileTarget(file)] {
+			return false
+		}
+	}
+	return len(verified) > 0
 }

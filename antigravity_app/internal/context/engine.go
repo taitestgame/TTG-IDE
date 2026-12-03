@@ -194,6 +194,32 @@ func (e *Engine) GetWorkspaceRoot() string {
 	return e.workspaceRoot
 }
 
+// ProjectLearnings applies the existing retrieval policy to a single workspace snapshot.
+func (e *Engine) ProjectLearnings(workspace, query string, maxTokens int) ([]RetrievedLearning, []LearningRecord, error) {
+	lm := e.getLearningManager()
+	if lm == nil {
+		return nil, nil, nil
+	}
+	if lm.store == nil {
+		return nil, nil, fmt.Errorf("LEARNING_STORE_UNAVAILABLE")
+	}
+	rows, err := lm.store.ListLearnings(workspace)
+	if err != nil {
+		return nil, nil, err
+	}
+	var revoked []LearningRecord
+	for _, row := range rows {
+		if row.Status == LearningRevoked {
+			revoked = append(revoked, row)
+		}
+	}
+	if len(rows) == 0 || strings.TrimSpace(query) == "" {
+		return nil, revoked, nil
+	}
+	fp := e.computeWorkspaceSourceFingerprint(workspace)
+	return lm.retrieveFrom(rows, workspace, query, fp, maxTokens).Items, revoked, nil
+}
+
 // AssembleContext tổng hợp ngữ cảnh hoàn chỉnh bao gồm thư mục, quy tắc dự án, bài học dài hạn và file đang mở
 // [Engine.AssembleContext] Tác dụng: Xử lý nghiệp vụ assemble ngữ cảnh hội thoại | Gọi tới: e.AssembleContextWithTools.
 func (e *Engine) AssembleContext(userRequest string, activeFile string, activeCode string) string {

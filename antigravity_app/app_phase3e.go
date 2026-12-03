@@ -275,9 +275,6 @@ func (a *App) ResumeTaskSafe(taskID, expectedSourceFingerprint string, expectedF
 	if err != nil {
 		return agent.ResumableTask{}, err
 	}
-	if existingTask.ContextSnapshot == nil || existingTask.ContextSnapshot.NativeSeq == 0 {
-		return existingTask, fmt.Errorf("LEGACY_CHECKPOINT_REQUIRES_ROLLBACK: no native sequence for task %s", taskID)
-	}
 	if scope := existingTask.PermissionScope; scope == nil || scope.PermissionMode != "read-only" {
 		return existingTask, fmt.Errorf("native safe resume requires a read-only checkpoint")
 	}
@@ -292,6 +289,11 @@ func (a *App) ResumeTaskSafe(taskID, expectedSourceFingerprint string, expectedF
 	release()
 	a.beginAgentRun(existingTask.SessionID)
 	defer a.endAgentRun(existingTask.SessionID)
+	if existingTask.ContextSnapshot == nil || existingTask.ContextSnapshot.NativeSeq == 0 {
+		return rt.ResumeLegacyReads(ctx, taskID, actualSourceFP, grant, func() bool {
+			return a.currentWorkspaceGeneration() == gen
+		})
+	}
 	_, resumed, err := rt.ResumeGrantedCheckpoint(ctx, taskID, actualSourceFP, grant, rt.GetConfig())
 	return resumed, err
 }

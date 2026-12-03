@@ -85,6 +85,10 @@ func validCandidateID(id string) bool {
 	return err == nil && len(raw) == 32
 }
 func (m *MemoryManager) readCandidate(root, id string) (MemoryCandidate, error) {
+	return m.readCandidateWithDeleted(root, id, false)
+}
+
+func (m *MemoryManager) readCandidateWithDeleted(root, id string, includeDeleted bool) (MemoryCandidate, error) {
 	if !validCandidateID(id) {
 		return MemoryCandidate{}, fmt.Errorf("invalid candidate identity")
 	}
@@ -114,10 +118,11 @@ func (m *MemoryManager) readCandidate(root, id string) (MemoryCandidate, error) 
 		case "approve":
 			c.Status = "LEGACY_REVIEW_UNVERIFIED"
 		case "revoke":
-			c.Status = "REVOKED"
+			if c.Status != "DELETED" {
+				c.Status = "REVOKED"
+			}
 		case "delete":
 			c.Status = "DELETED"
-			c.Content = ""
 		}
 	}
 	for _, decision := range []string{"approve", "revoke", "delete"} {
@@ -135,15 +140,29 @@ func (m *MemoryManager) readCandidate(root, id string) (MemoryCandidate, error) 
 				c.Status = "USER_REVIEWED"
 			}
 		case "revoke":
-			c.Status = "REVOKED"
+			if c.Status != "DELETED" {
+				c.Status = "REVOKED"
+			}
 		case "delete":
 			c.Status = "DELETED"
-			c.Content = ""
 		}
+	}
+	if c.Status == "DELETED" && !includeDeleted {
+		c.Content = ""
 	}
 	return c, nil
 }
+
 func (m *MemoryManager) MemoryCandidates() ([]MemoryCandidate, error) {
+	return m.candidatesForReview(false)
+}
+
+// MemoryProjectionCandidates includes deleted content solely for excluding it from model history.
+func (m *MemoryManager) MemoryProjectionCandidates() ([]MemoryCandidate, error) {
+	return m.candidatesForReview(true)
+}
+
+func (m *MemoryManager) candidatesForReview(includeDeleted bool) ([]MemoryCandidate, error) {
 	root, err := m.candidateNamespace()
 	if err != nil {
 		return nil, err
@@ -152,16 +171,16 @@ func (m *MemoryManager) MemoryCandidates() ([]MemoryCandidate, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(paths) > 1024 {
+	if !includeDeleted && len(paths) > 1024 {
 		paths = paths[len(paths)-1024:]
 	}
 	rows := []MemoryCandidate{}
 	for _, p := range paths {
-		c, err := m.readCandidate(root, strings.TrimSuffix(filepath.Base(p), ".json"))
+		c, err := m.readCandidateWithDeleted(root, strings.TrimSuffix(filepath.Base(p), ".json"), includeDeleted)
 		if err != nil {
 			return nil, err
 		}
-		if c.Status != "DELETED" {
+		if includeDeleted || c.Status != "DELETED" {
 			rows = append(rows, c)
 		}
 	}

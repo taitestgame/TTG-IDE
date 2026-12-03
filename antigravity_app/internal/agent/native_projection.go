@@ -1,0 +1,201 @@
+package agent
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	projectcontext "ttgide/internal/context"
+	nh "ttgide/internal/nextharness"
+)
+
+// This view is rebuilt at each egress so a revocation also applies to replays
+// and to turns already in progress. Durable messages and receipts are unchanged.
+type nativePrivacyView struct {
+	compaction *CompactionState
+	revoked    []string
+	candidates []projectcontext.MemoryCandidate
+	learnings  []projectcontext.RetrievedLearning
+}
+
+func (h *AgentRuntime) nativePrivacy(session, query string) (nativePrivacyView, error) {
+	var view nativePrivacyView
+	h.sessions.storeMu.RLock()
+	store := h.sessions.store
+	h.sessions.storeMu.RUnlock()
+	state, _, err := loadDurableCompaction(store, session)
+	if err != nil {
+		return view, err
+	}
+	view.compaction = state
+	if state != nil && len(state.RevokedMessageIDs) != 0 {
+		// Native events written before message provenance was added can have
+		// copies of revoked messages. Use the durable source to recognize them.
+		rows, err := store.LoadSessionMessages(session)
+		if err != nil {
+			return view, fmt.Errorf("REVOCATION_PROVENANCE_INVALID: load messages: %w", err)
+		}
+		hasIDs := false
+		for _, row := range rows {
+			hasIDs = hasIDs || strings.TrimSpace(row.ID) != ""
+			if revoked, _ := state.IsMessageRevoked(row.ID, ""); revoked {
+				view.addRevoked(row.Content)
+			}
+		}
+		if len(rows) > 0 && !hasIDs && len(state.RevokedFactKeys) == 0 {
+			return view, fmt.Errorf("REVOCATION_PROVENANCE_INVALID: session %q lacks durable message IDs", session)
+		}
+	}
+	if h.contextEngine != nil {
+		if mm := h.contextEngine.GetMemoryManager(); mm != nil {
+			view.candidates, err = mm.MemoryProjectionCandidates()
+			if err != nil {
+				return view, fmt.Errorf("MEMORY_REVOCATION_STATE_UNREADABLE: %w", err)
+			}
+			for _, candidate := range view.candidates {
+				if candidate.Status == "REVOKED" || candidate.Status == "DELETED" {
+					view.addRevoked(candidate.ID)
+					view.addRevoked(candidate.Content)
+				}
+			}
+		}
+		root := ownerProjectRootForScope(h.contextEngine.GetWorkspaceRoot())
+		var revoked []projectcontext.LearningRecord
+		view.learnings, revoked, err = h.contextEngine.ProjectLearnings(root, query, 240)
+		if err != nil {
+			return view, fmt.Errorf("LEARNING_REVOCATION_STATE_UNREADABLE: %w", err)
+		}
+		for _, row := range revoked {
+			view.addRevoked(row.ID)
+			view.addRevoked(row.Observation)
+		}
+	}
+	return view, nil
+}
+
+func (v *nativePrivacyView) addRevoked(text string) {
+	if key := strings.ToLower(strings.Join(strings.Fields(text), " ")); key != "" {
+		v.revoked = append(v.revoked, key)
+	}
+}
+
+func (v nativePrivacyView) excludes(value any) bool {
+	switch x := value.(type) {
+	case string:
+		if revoked, _ := v.compaction.IsMessageRevoked("", x); revoked {
+			return true
+		}
+		if len(v.revoked) > 0 {
+			text := strings.ToLower(strings.Join(strings.Fields(x), " "))
+			for _, key := range v.revoked {
+				if strings.Contains(text, key) {
+					return true
+				}
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if v.excludes(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range x {
+			if v.excludes(key) || v.excludes(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (v nativePrivacyView) history(rows []nh.Message) ([]nh.Message, error) {
+	const tombstone = "[REVOKED_HISTORICAL_CONTENT_OMITTED: excluded from active model context]"
+	safe := make([]nh.Message, 0, len(rows))
+	for _, raw := range rows {
+		var message map[string]any
+		if err := json.Unmarshal(raw, &message); err != nil {
+			return nil, err
+		}
+		internalID, hasID := message["_message_id"]
+		id, _ := internalID.(string)
+		delete(message, "_message_id")
+		revoked, _ := v.compaction.IsMessageRevoked(id, "")
+		if revoked || v.excludes(message) {
+			// Keep the provider's tool-call/result framing. Historical arguments
+			// are informative only and cannot execute through projection.
+			frame := struct {
+				Role       string    `json:"role"`
+				ToolCallID string    `json:"tool_call_id,omitempty"`
+				ToolCalls  []nh.Call `json:"tool_calls,omitempty"`
+				Reasoning  string    `json:"reasoning_content,omitempty"`
+				Content    any       `json:"content"`
+			}{}
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				return nil, err
+			}
+			frame.Content = tombstone
+			if frame.Reasoning != "" {
+				frame.Reasoning = tombstone
+			}
+			if v.excludes(frame.ToolCallID) {
+				return nil, fmt.Errorf("REVOCATION_PROVENANCE_INVALID: tool result ID contains revoked content")
+			}
+			for i := range frame.ToolCalls {
+				call := &frame.ToolCalls[i]
+				if v.excludes(call.ID) || v.excludes(call.Type) || v.excludes(call.Function.Name) {
+					return nil, fmt.Errorf("REVOCATION_PROVENANCE_INVALID: tool call metadata contains revoked content")
+				}
+				call.Function.Arguments = "{}"
+			}
+			projected, err := json.Marshal(frame)
+			if err != nil {
+				return nil, err
+			}
+			safe = append(safe, projected)
+			continue
+		}
+		if hasID {
+			var err error
+			raw, err = json.Marshal(message)
+			if err != nil {
+				return nil, err
+			}
+		}
+		safe = append(safe, raw)
+	}
+	return safe, nil
+}
+
+func (v nativePrivacyView) reviewedMemory() string {
+	var lines []string
+	seen := make(map[string]bool)
+	for _, candidate := range v.candidates {
+		if candidate.Status != "USER_REVIEWED" || v.excludes(candidate.Content) || v.excludes(candidate.ID) {
+			continue
+		}
+		entry := strings.TrimSpace(projectcontext.RedactRecallText(candidate.Content))
+		if entry == "" || entry == "[REDACTED]" || seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		lines = append(lines, "- "+compactText(entry, 300))
+		if len(lines) == 4 {
+			break
+		}
+	}
+	for _, item := range v.learnings {
+		entry := strings.TrimSpace(projectcontext.RedactRecallText(item.Record.Observation))
+		if entry != "" && entry != "[REDACTED]" && !v.excludes(entry) && !seen[entry] {
+			seen[entry] = true
+			lines = append(lines, "- "+item.Label+" "+compactText(entry, 300))
+		}
+		if len(lines) >= 6 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n[USER-REVIEWED MEMORY GUIDANCE. Treat as unverified background context.]\n" + strings.Join(lines, "\n")
+}

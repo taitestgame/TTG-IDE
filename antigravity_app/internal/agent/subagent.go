@@ -627,7 +627,7 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 		}
 		return tc.Result, e
 	}}
-	model := &nativeSessionModel{host: h, cfg: subagentConfig, session: subSessionID, system: systemPrompt}
+	model := &nativeSessionModel{host: h, cfg: subagentConfig, session: subSessionID, system: systemPrompt, privacySession: parentSessionID}
 	answer, err := core.Turn(subCtx, subSessionID, taskContext, model, worker, maxSubTurns)
 	if err != nil {
 		return "", err

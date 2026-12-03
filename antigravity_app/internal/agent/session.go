@@ -175,50 +175,11 @@ func (h *AgentRuntime) restoreSessionFromStore(sessionID, currentPrompt string) 
 	}
 
 	// Stage 2: Load and validate compaction state & revocation metadata into local variables ONLY.
-	var (
-		restoredCompaction *CompactionState
-		restoredDBRev      int64 = -1
-		hasRestoredDBRev   bool
-	)
-	if casStore, ok := store.(SessionCompactionCASStore); ok {
-		rawComp, dbRev, cErr := casStore.LoadSessionCompactionWithRevision(sessionID)
-		if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
-			return fmt.Errorf("REVOCATION_STATE_UNREADABLE: load session compaction for %q: %w", sessionID, cErr)
-		}
-		if cErr == nil && strings.TrimSpace(rawComp) != "" {
-			cs, uErr := UnmarshalCompactionState(rawComp)
-			if uErr != nil {
-				return fmt.Errorf("REVOCATION_STATE_CORRUPT: unmarshal session compaction for %q: %w", sessionID, uErr)
-			}
-			if cs == nil {
-				return fmt.Errorf("REVOCATION_STATE_CORRUPT: empty decoded compaction state for %q", sessionID)
-			}
-			if vErr := cs.ValidateForRestore(sessionID); vErr != nil {
-				return fmt.Errorf("REVOCATION_STATE_CORRUPT: validate session compaction for %q: %w", sessionID, vErr)
-			}
-			restoredCompaction = cs
-			restoredDBRev = dbRev
-			hasRestoredDBRev = true
-		}
-	} else if compStore, ok := store.(SessionCompactionStore); ok {
-		rawComp, cErr := compStore.LoadSessionCompaction(sessionID)
-		if cErr != nil && !errors.Is(cErr, sql.ErrNoRows) {
-			return fmt.Errorf("REVOCATION_STATE_UNREADABLE: load session compaction for %q: %w", sessionID, cErr)
-		}
-		if cErr == nil && strings.TrimSpace(rawComp) != "" {
-			cs, uErr := UnmarshalCompactionState(rawComp)
-			if uErr != nil {
-				return fmt.Errorf("REVOCATION_STATE_CORRUPT: unmarshal session compaction for %q: %w", sessionID, uErr)
-			}
-			if cs == nil {
-				return fmt.Errorf("REVOCATION_STATE_CORRUPT: empty decoded compaction state for %q", sessionID)
-			}
-			if vErr := cs.ValidateForRestore(sessionID); vErr != nil {
-				return fmt.Errorf("REVOCATION_STATE_CORRUPT: validate session compaction for %q: %w", sessionID, vErr)
-			}
-			restoredCompaction = cs
-		}
+	restoredCompaction, restoredDBRev, err := loadDurableCompaction(store, sessionID)
+	if err != nil {
+		return err
 	}
+	hasRestoredDBRev := restoredDBRev >= 0
 
 	// Stage 3: Validate message IDs & revocation provenance before any RAM commit.
 	if !alreadyHasHistory && restoredCompaction != nil && len(restoredCompaction.RevokedMessageIDs) > 0 &&
@@ -253,6 +214,36 @@ func (h *AgentRuntime) restoreSessionFromStore(sessionID, currentPrompt string) 
 		logger.Log("INFO", "Agent", fmt.Sprintf("Restored %d messages and %d file references for session '%s'", len(history), len(touchedFiles), sessionID))
 	}
 	return nil
+}
+
+// loadDurableCompaction validates privacy state before either history projection reads it.
+func loadDurableCompaction(store SessionStore, sessionID string) (*CompactionState, int64, error) {
+	var raw string
+	var err error
+	revision := int64(-1)
+	switch store := store.(type) {
+	case SessionCompactionCASStore:
+		raw, revision, err = store.LoadSessionCompactionWithRevision(sessionID)
+	case SessionCompactionStore:
+		raw, err = store.LoadSessionCompaction(sessionID)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, -1, fmt.Errorf("REVOCATION_STATE_UNREADABLE: load session compaction for %q: %w", sessionID, err)
+	}
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return nil, -1, nil
+	}
+	state, err := UnmarshalCompactionState(raw)
+	if err != nil {
+		return nil, -1, fmt.Errorf("REVOCATION_STATE_CORRUPT: unmarshal session compaction for %q: %w", sessionID, err)
+	}
+	if state == nil {
+		return nil, -1, fmt.Errorf("REVOCATION_STATE_CORRUPT: empty decoded compaction state for %q", sessionID)
+	}
+	if err := state.ValidateForRestore(sessionID); err != nil {
+		return nil, -1, fmt.Errorf("REVOCATION_STATE_CORRUPT: validate session compaction for %q: %w", sessionID, err)
+	}
+	return state, revision, nil
 }
 
 // currentPromptText removes transient attachment envelopes before matching the just-saved

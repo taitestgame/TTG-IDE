@@ -265,7 +265,8 @@ func TestTask2_AutonomousPostTaskSkillReflection_CreateUpdateSkipAndCrossSession
 		// Session 1: 1 tool call (read_file) then final answer
 		if strings.Contains(userText, "SESSION_1_TASK") {
 			if cur == 1 {
-				writeMockChatCompletion(w, `!call read_file {"path":"sales.csv"}`, 300, 18)
+				writeSSENativeToolCallWithContract(w, `{"expectation":"inspection_report","capabilities":["project_read"]}`,
+					"review_csv_read", "read_file", map[string]any{"path": "sales.csv"})
 				return
 			}
 			writeMockChatCompletion(w, "Đã đọc và phân tích sales.csv thành công (1 bản ghi S1=10.5).", 350, 28)
@@ -273,15 +274,23 @@ func TestTask2_AutonomousPostTaskSkillReflection_CreateUpdateSkipAndCrossSession
 		}
 		// Session 2: sees learned skill in [AVAILABLE SKILLS], calls skill_view WITHOUT user mentioning "skill"!
 		if strings.Contains(userText, "SESSION_2_TASK") {
-			hasSkillViewResult := false
+			hasSkillViewResult, hasCSV := false, false
 			for _, raw := range msgs {
 				m, _ := raw.(map[string]any)
 				if c, _ := m["content"].(string); strings.Contains(c, "Avoid inline PowerShell") {
 					hasSkillViewResult = true
 				}
+				if c, _ := m["content"].(string); m["role"] == "tool" && strings.Contains(c, "S1,10.5") {
+					hasCSV = true
+				}
 			}
 			if !hasSkillViewResult {
-				writeMockChatCompletion(w, `!call skill_view {"name":"csv-report-pipeline"}`, 320, 16)
+				writeSSENativeToolCallWithContract(w, `{"expectation":"inspection_report","capabilities":["project_read"]}`,
+					"review_load_skill", "skill_view", map[string]any{"name": "csv-report-pipeline"})
+				return
+			}
+			if !hasCSV {
+				writeSSENativeToolCall(w, "review_read_with_skill", "read_file", map[string]any{"path": "sales.csv"})
 				return
 			}
 			writeMockChatCompletion(w, "Đã áp dụng quy trình chuẩn hóa CSV đã học và hoàn tất báo cáo.", 380, 24)
@@ -292,7 +301,7 @@ func TestTask2_AutonomousPostTaskSkillReflection_CreateUpdateSkipAndCrossSession
 	}))
 	defer srv.Close()
 
-	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 	defer app.shutdown(context.Background())
 
 	// --- Step A: Session 1 completes reusable task -> post-task reflection creates skill ---

@@ -349,23 +349,24 @@ func (lm *LearningManager) ReviewLearning(id, expectedContentHash, decision stri
 // Automatically excludes STALE (source mismatch, L03), REVOKED (L08), and TAMPERED (L05) records,
 // preserves contradictory evidence (L07), and enforces token budget (L12).
 func (lm *LearningManager) RetrieveForTask(workspace, query, currentSourceFingerprint string, maxTokens int) (RetrievalResult, error) {
+	if lm.store == nil {
+		return RetrievalResult{}, fmt.Errorf("LEARNING_STORE_UNAVAILABLE")
+	}
+	rows, err := lm.store.ListLearnings(workspace)
+	if err != nil {
+		return RetrievalResult{}, err
+	}
+	return lm.retrieveFrom(rows, workspace, query, currentSourceFingerprint, maxTokens), nil
+}
+
+func (lm *LearningManager) retrieveFrom(rows []LearningRecord, workspace, query, currentSourceFingerprint string, maxTokens int) RetrievalResult {
 	start := time.Now()
 	if maxTokens <= 0 {
 		maxTokens = 1024
 	}
 	res := RetrievalResult{
-		Query:             query,
-		Workspace:         workspace,
-		SourceFingerprint: currentSourceFingerprint,
-		Items:             []RetrievedLearning{},
-		TokenBudget:       maxTokens,
-	}
-	if lm.store == nil {
-		return res, fmt.Errorf("LEARNING_STORE_UNAVAILABLE")
-	}
-	rows, err := lm.store.ListLearnings(workspace)
-	if err != nil {
-		return res, err
+		Query: query, Workspace: workspace, SourceFingerprint: currentSourceFingerprint,
+		Items: []RetrievedLearning{}, TokenBudget: maxTokens,
 	}
 
 	// Score & filter eligible records
@@ -478,7 +479,7 @@ func (lm *LearningManager) RetrieveForTask(workspace, query, currentSourceFinger
 		res.EstimatedTokensUsed += est
 	}
 	res.DurationMS = time.Since(start).Milliseconds()
-	return res, nil
+	return res
 }
 
 func estimateTokens(s string) int {

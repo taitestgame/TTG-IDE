@@ -4846,7 +4846,7 @@ func (h *AgentRuntime) WaitForBackgroundReview(ctx context.Context) error {
 }
 
 // [AgentRuntime.scheduleBackgroundReview] Tác dụng: Xử lý nghiệp vụ lịch trình hẹn giờ background review | Gọi tới: isSimpleGreeting, h.emit, h.sessionReviewHandler, GetMemoryManager, memory.ScheduleSyncTurn, compactReviewTranscript, context.WithTimeout, context.WithValue, cloneRuntimeConfig.
-func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal, assistantAnswer string, toolCount int, messages []map[string]any, cfg AgentRuntimeConfig, provenance *TaskOutcomeProvenance) {
+func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal, assistantAnswer string, toolCount int, messages []map[string]any, cfg AgentRuntimeConfig, provenance *TaskOutcomeProvenance, budgetContext ...context.Context) {
 	if cfg.ShadowReplayMode {
 		h.emit("background_review_skipped", sessionID, map[string]any{"reason": "shadow_replay_offline"})
 		return
@@ -4880,7 +4880,11 @@ func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal,
 		h.emit("background_review_skipped", sessionID, map[string]any{"reason": "review_busy"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	parent := context.Background()
+	if len(budgetContext) > 0 {
+		parent = budgetContext[0]
+	}
+	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	if h.contextEngine != nil {
 		ctx = context.WithValue(ctx, reviewWorkspaceContextKey{}, h.contextEngine.GetWorkspaceRoot())
 	}
@@ -4900,7 +4904,7 @@ func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal,
 	if cfg.MaxOutputTokens <= 0 || cfg.MaxOutputTokens > 2048 {
 		cfg.MaxOutputTokens = 2048
 	}
-	go func() {
+	run := func() {
 		defer func() {
 			cancel()
 			h.reviewMu.Lock()
@@ -4961,7 +4965,12 @@ func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal,
 			"lessons":     len(review.Lessons),
 			"skills":      len(review.Skills),
 		})
-	}()
+	}
+	if len(budgetContext) > 0 {
+		run()
+	} else {
+		go run()
+	}
 }
 
 // [AgentRuntime.extractSessionReview] Tác dụng: Trích xuất thông tin phiên hội thoại (Session) review | Gọi tới: compactText, GetMemoryManager, json.Marshal, memory.GetPreferences, memory.GetMemory, h.callModelOrFallbackWithConfig, parseSessionReview.
