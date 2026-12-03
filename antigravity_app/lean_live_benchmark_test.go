@@ -518,6 +518,9 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, tc.name+".task.json"), campaign.redact(encoded), 0600); err != nil {
 				t.Fatal(err)
 			}
+			if !ok {
+				t.Error("task did not satisfy the independent acceptance oracle")
+			}
 			t.Logf("case=%s model_requests=%d evaluation=%t unknown=%t duration=%s", tc.name, taskGuard.requests, ok, taskGuard.hasUnknown, time.Since(start))
 		})
 	}

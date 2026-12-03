@@ -146,6 +146,9 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			plan.UnknownOutcome = true
 			return "", errors.New("operation outcome requires reconciliation")
 		}
+		if err != nil && result.Receipt != nil && result.Receipt.Outcome == capabilities.OutcomeNoEffect && ctx.Err() == nil {
+			return result.Result, nil
+		}
 		if err != nil {
 			return "", err
 		}

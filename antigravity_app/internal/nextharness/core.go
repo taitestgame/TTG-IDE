@@ -91,6 +91,11 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		return "", err
 	}
 
+	interrupt := func(cause error) (string, error) {
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return "", errors.Join(cause, c.append(save, session, seq+1, "interrupted", Message("null")))
+	}
 	for attempt := 0; attempt < maxRequests; attempt++ {
 		if err = ctx.Err(); err != nil {
 			return "", err
@@ -99,10 +104,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		if err != nil {
 			// The previous tool batch was fully recorded before contacting the model.
 			// A new user turn can continue even when this provider response was truncated.
-			save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			markErr := c.append(save, session, seq+1, "interrupted", Message("null"))
-			cancel()
-			return "", errors.Join(err, markErr)
+			return interrupt(err)
 		}
 		var answer struct {
 			Role    string
@@ -110,7 +112,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			Calls   []Call `json:"tool_calls"`
 		}
 		if json.Unmarshal(p, &answer) != nil || answer.Role != "assistant" {
-			return "", errors.New("invalid assistant message")
+			return interrupt(errors.New("invalid assistant message"))
 		}
 		if reason == "stop" && len(answer.Calls) == 0 && strings.TrimSpace(answer.Content) != "" {
 			if err = record(ctx, "final", p); err != nil {
@@ -119,12 +121,12 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			return answer.Content, nil
 		}
 		if reason != "tool_calls" || len(answer.Calls) == 0 {
-			return "", fmt.Errorf("incomplete provider turn (%s)", reason)
+			return interrupt(fmt.Errorf("incomplete provider turn (%s)", reason))
 		}
 		ids := map[string]bool{}
 		for _, call := range answer.Calls {
 			if call.ID == "" || ids[call.ID] || call.Type != "function" || call.Function.Name == "" || !json.Valid([]byte(call.Function.Arguments)) {
-				return "", errors.New("invalid tool call batch")
+				return interrupt(errors.New("invalid tool call batch"))
 			}
 			ids[call.ID] = true
 		}
@@ -147,7 +149,5 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			}
 		}
 	}
-	save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	return "", errors.Join(errors.New("model request budget exhausted"), c.append(save, session, seq+1, "interrupted", Message("null")))
+	return interrupt(errors.New("model request budget exhausted"))
 }
