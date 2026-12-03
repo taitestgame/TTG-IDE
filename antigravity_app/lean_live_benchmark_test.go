@@ -52,6 +52,13 @@ type liveFreeTaskGuard struct {
 	model         string
 }
 
+func (g *liveFreeTaskGuard) RemainingModelBudget(context.Context) (int, int64) {
+	if g.hasUnknown {
+		return 0, -1
+	}
+	return max(0, 8-g.requests), -1
+}
+
 func (g *liveFreeTaskGuard) BeforeModelHTTP(ctx context.Context, req *http.Request) error {
 	u := req.URL
 	if req.Method != "POST" || u.Scheme != "https" || u.Host != "api.tokenrouter.com" || u.Path != liveFreePath ||
@@ -486,10 +493,15 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 				ok = ok && bytes.Contains(original, []byte("weight < limit"))
 			}
 			if tc.name == "vibe-code" {
-				test := exec.CommandContext(ctx, "go", "test", "./...")
+				verifyCtx, finish := context.WithTimeout(context.Background(), 45*time.Second)
+				defer finish()
+				test := exec.CommandContext(verifyCtx, "go", "test", "-count=1", "./...")
 				test.Dir = workspace
 				out, err := test.CombinedOutput()
 				record["independent_go_test"] = string(out)
+				if err != nil {
+					record["independent_go_test_error"] = err.Error()
+				}
 				current, _ := os.ReadFile(filepath.Join(workspace, "parcel_test.go"))
 				ok = ok && err == nil && bytes.Equal(current, testBefore) && plan.TaskCompleted
 			}
@@ -510,7 +522,9 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 				ok = ok && record["mcp_source_readback"] == true
 			}
 			if tc.name == "assistant-public-ranking" {
-				check := evaluateLiveRankedUSGS(ctx, plan)
+				verifyCtx, finish := context.WithTimeout(context.Background(), 30*time.Second)
+				defer finish()
+				check := evaluateLiveRankedUSGS(verifyCtx, plan)
 				record["independent_ranking"] = check
 				ok = ok && check.Matches > 0 && check.Matches == check.Expected && check.Evidence
 			}
