@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 	"ttgide/internal/capabilities"
+	"ttgide/internal/capabilities/tools/mcp"
 	nh "ttgide/internal/nextharness"
 	"ttgide/internal/nextharness/projection"
 )
@@ -399,7 +400,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			return "", errors.New("operation outcome requires reconciliation")
 		}
 		if err != nil && result.Receipt != nil && (result.Receipt.Outcome == capabilities.OutcomeNoEffect || result.Receipt.Outcome == capabilities.OutcomeFailed) && ctx.Err() == nil {
-			if result.Receipt.Outcome == capabilities.OutcomeNoEffect && result.Receipt.Verified {
+			if result.Receipt.Outcome == capabilities.OutcomeNoEffect && (result.hostReconciled || result.Receipt.Verified) {
 				return result.Result + "\nHost receipt: verified no effect. If the error is transient, you may retry under the same permissions.", nil
 			}
 			return result.Result, nil
@@ -474,6 +475,12 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	}
 	h.resetDescribedTools(id)
 	defer h.resetDescribedTools(id)
+	// A configured catalog advertises discovery and invocation in the first request.
+	// The registry and PrepareOperation still authorize each specific invocation.
+	if len(mcp.GetManager(root).ListServers()) > 0 {
+		h.discloseToolForSession(id, "list_mcp_tools")
+		h.discloseToolForSession(id, "call_mcp_tool")
+	}
 	tools := sessionTools{Registry: registry, plan: plan, host: h, id: id, scope: scope, base: h.buildOpenAIToolSchemas()}
 	h.emit("run_started", id, map[string]any{"engine": "nextharness", "model": cfg.Model})
 	if contextFiles := readOnlyContextFilesFromContext(ctx); len(contextFiles) > 0 {

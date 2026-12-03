@@ -186,6 +186,7 @@ func finishToolIntent(ctx context.Context, j *journaledTool, manager *capabiliti
 				return fmt.Errorf("UNKNOWN_OUTCOME: failed intent could not persist: %w", err)
 			}
 			j.outcome = capabilities.OutcomeNoEffect
+			j.reconciled = true
 			return executionErr
 		}
 		tc.IsError, tc.Result = false, summary
