@@ -3,6 +3,7 @@ package nextharness
 import (
 	"context"
 	"database/sql"
+	"errors"
 	_ "modernc.org/sqlite"
 	"testing"
 )
@@ -77,5 +78,29 @@ func TestProviderFailureAllowsNextUserTurn(t *testing.T) {
 	})
 	if _, err = core.Turn(ctx, "s", "continue", reply, host, 1); err != nil {
 		t.Fatal(err)
+	}
+}
+func TestLastRequestIsReservedForSynthesis(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	core, err := Open(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := cancelHost{cancel: func() {}}
+	calls := 0
+	model := functionModel(func(_ context.Context, h, d []Message) (Message, string, error) {
+		calls++
+		if calls == 2 && (len(d) != 0 || len(h) != 4) {
+			t.Fatalf("final request has %d messages and %d tools", len(h), len(d))
+		}
+		return Message(`{"role":"assistant","tool_calls":[{"id":"one","type":"function","function":{"name":"read","arguments":"{}"}}]}`), "tool_calls", nil
+	})
+	if _, err = core.Turn(ctx, "s", "read", model, &host, 2); !errors.Is(err, ErrBudget) || host.calls != 1 || calls != 2 {
+		t.Fatalf("budget: %v executes=%d calls=%d", err, host.calls, calls)
 	}
 }

@@ -91,6 +91,8 @@ func Activate(ctx context.Context, authorize func(context.Context, string, Call)
 	}
 	return r, failed
 }
+func (r *Registry) Registered(name string) bool { _, ok := r.tools[name]; return ok }
+
 func (r *Registry) Definitions() []Message {
 	names := make([]string, 0, len(r.tools))
 	for n := range r.tools {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -84,6 +85,26 @@ func (h *AgentRuntime) ResumeTaskWithGrant(ctx context.Context, taskID, currentS
 	if rm == nil {
 		return nil, ResumableTask{}, fmt.Errorf("RESUMABLE_MANAGER_UNAVAILABLE")
 	}
+	store, ok := rm.store.(*SQLiteResumableStore)
+	if !ok {
+		return nil, ResumableTask{}, errors.New("native resume requires workspace SQLite")
+	}
+	prior, err := store.GetTask(taskID)
+	if err != nil {
+		return nil, prior, err
+	}
+	if prior.ContextSnapshot == nil || prior.ContextSnapshot.NativeSeq < 1 {
+		return nil, prior, errors.New("checkpoint has no native sequence; reconcile before migration")
+	}
+	if prior.ModelID != "" && cfg.Model != prior.ModelID {
+		return nil, prior, errors.New("resume model differs from checkpoint")
+	}
+	if prior.ProviderID != "" && cfg.ProviderID != prior.ProviderID {
+		return nil, prior, errors.New("resume provider differs from checkpoint")
+	}
+	if prior.Budget == nil || prior.Budget.MaxCostUSD > 0 {
+		return nil, prior, errors.New("unable to establish native resume billing limits")
+	}
 	leasedTask, _, err := rm.AcquireAutonomousRuntimeLease(taskID, currentSourceFingerprint, time.Now().UTC(), grant)
 	if err != nil {
 		return nil, leasedTask, err
@@ -92,9 +113,7 @@ func (h *AgentRuntime) ResumeTaskWithGrant(ctx context.Context, taskID, currentS
 	var targetFiles []string
 	var verifyCmd string
 	if leasedTask.PermissionScope != nil {
-		if strings.TrimSpace(leasedTask.PermissionScope.PermissionMode) != "" {
-			h.SetPermissionMode(leasedTask.PermissionScope.PermissionMode)
-		}
+
 		targetFiles = append([]string(nil), leasedTask.PermissionScope.TargetFiles...)
 		verifyCmd = leasedTask.PermissionScope.VerifyCmd
 	}
@@ -110,7 +129,7 @@ func (h *AgentRuntime) ResumeTaskWithGrant(ctx context.Context, taskID, currentS
 		resumeCtx = context.WithValue(resumeCtx, systemPromptContextKey{}, sysPrompt)
 	}
 	resumeCtx = context.WithValue(resumeCtx, cronRuntimeConfigContextKey{}, cloneRuntimeConfig(cfg))
-	plan, execErr := h.runAgent(resumeCtx, leasedTask.SessionID, leasedTask.Objective, verifyCmd, targetFiles, false)
+	plan, execErr := RunNativeSession(resumeCtx, store.conn, h, leasedTask.SessionID, sysPrompt, leasedTask.Objective, verifyCmd, targetFiles, cfg)
 	// Reload latest durable task state from SQLite
 	latestTask := leasedTask
 	if rm.store != nil {
@@ -178,6 +197,7 @@ func ComputeWorkspaceSourceFingerprint(workspaceRoot string) string {
 // runtimeCheckpointSnapshot carries complete production AgentRuntime execution state
 // persisted durably by saveResumableCheckpointWithSnapshot (P11-01).
 type runtimeCheckpointSnapshot struct {
+	NativeSeq            int
 	SessionID            string
 	TaskID               string
 	WorkspaceRoot        string
@@ -485,7 +505,7 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 	if len(completedSteps) > 0 {
 		lastStepID = completedSteps[len(completedSteps)-1].ID
 	}
-	ctxSnap := &TaskContextSnapshot{
+	ctxSnap := &TaskContextSnapshot{NativeSeq: snap.NativeSeq,
 		Summary:              fmt.Sprintf("Objective=%q turn=%d/%d completed=%d pending=%d used_tokens=%d used_reqs=%d", snap.UserGoal, snap.Turn, snap.MaxTurns, len(completedSteps), len(pendingSteps), budget.UsedTokens, budget.UsedRequests),
 		SystemPrompt:         snap.SystemPrompt,
 		ConversationMessages: cloneBoundedConversationMessages(snap.ConversationMessages),
@@ -524,6 +544,33 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 
 	if existing != nil {
 		task.CreatedAt = existing.CreatedAt
+		if existing.ContextSnapshot != nil && existing.ContextSnapshot.NativeSeq > 0 && existing.LeaseInstanceID != "" {
+			// Carry the fenced worker's pre-resume receipts into later checkpoints.
+			seen := map[string]bool{}
+			for _, op := range task.OperationIDs {
+				seen[op] = true
+			}
+			for _, step := range existing.CompletedSteps {
+				if !seen[step.OperationID] {
+					task.CompletedSteps = append(task.CompletedSteps, step)
+				}
+			}
+			for _, ref := range existing.WALRefs {
+				if !seen[ref.OperationID] {
+					task.WALRefs = append(task.WALRefs, ref)
+				}
+			}
+			for _, r := range existing.Receipts {
+				if !seen[r.CallID] {
+					task.Receipts = append(task.Receipts, r)
+				}
+			}
+			for _, op := range existing.OperationIDs {
+				if !seen[op] {
+					task.OperationIDs = append(task.OperationIDs, op)
+				}
+			}
+		}
 		task.Approval = existing.Approval
 		task.ExecutionJournal = append([]TaskJournalEntry(nil), existing.ExecutionJournal...)
 		task.FencingToken = existing.FencingToken + 1
@@ -676,6 +723,7 @@ type ApprovalBinding struct {
 
 // TaskContextSnapshot persists bounded task context restored across pause/crash/restart boundaries.
 type TaskContextSnapshot struct {
+	NativeSeq            int              `json:"nativeSeq,omitempty"`
 	Summary              string           `json:"summary"`
 	SystemPrompt         string           `json:"systemPrompt,omitempty"`
 	ConversationMessages []map[string]any `json:"conversationMessages,omitempty"`
@@ -1286,7 +1334,7 @@ func (rm *ResumableManager) PlanRecovery(taskID, currentSourceFingerprint string
 		}
 	}
 
-	hasAutonomousContinuation := task.ContextSnapshot != nil && len(task.ContextSnapshot.ConversationMessages) > 0 &&
+	hasAutonomousContinuation := task.ContextSnapshot != nil && (task.ContextSnapshot.NativeSeq > 0 || len(task.ContextSnapshot.ConversationMessages) > 0) &&
 		(task.Status == TaskStatePaused || task.Status == TaskStateInterrupted || task.Status == TaskStateAwaitingApproval)
 
 	// Finalize eligibility & status conservatively

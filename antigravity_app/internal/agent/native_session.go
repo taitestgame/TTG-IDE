@@ -27,12 +27,19 @@ func (t sessionTools) Definitions() []nh.Message {
 	schemas := t.host.filterToolSchemasByActionScope(t.host.appendSessionDescribedTools(t.id, t.base), t.scope, true)
 	defs := make([]nh.Message, 0, len(schemas))
 	for _, schema := range schemas {
+		fn, _ := schema["function"].(map[string]any)
+		name, _ := fn["name"].(string)
+		if !t.Registered(name) {
+			continue
+		}
 		if raw, err := json.Marshal(schema); err == nil {
 			defs = append(defs, raw)
 		}
 	}
 	return defs
 }
+
+type nativeStoreKey struct{}
 
 type nativeSessionModel struct {
 	host            *AgentRuntime
@@ -65,6 +72,13 @@ func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Me
 		}
 		messages = append(messages, v)
 	}
+	if len(history) > 0 && len(tools) == 0 {
+		var first struct{ Role string }
+		_ = json.Unmarshal(history[0], &first)
+		if first.Role == "system" {
+			messages = append(messages, map[string]any{"role": "user", "content": "Please give your final answer now using the results already obtained. State any pending checks."})
+		}
+	}
 	for _, raw := range tools {
 		var v map[string]any
 		if err := json.Unmarshal(raw, &v); err != nil {
@@ -72,12 +86,22 @@ func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Me
 		}
 		defs = append(defs, v)
 	}
+	tracker, _ := ctx.Value(subagentUsageContextKey{}).(*subagentUsageTracker)
+	if tracker != nil {
+		tracker.recordCall()
+	}
 	out, err := m.host.callModelOrFallbackWithConfig(ctx, m.session, m.cfg, messages, defs)
 	if err != nil {
 		return nil, "", err
 	}
 	if out == nil {
 		return nil, "", errors.New("empty provider response")
+	}
+	if tracker != nil {
+		tracker.recordUsage(out.Usage)
+	}
+	if len(tools) == 0 && (findUnfencedToolDirectiveLeak(out.ContentText) != "" || strings.HasPrefix(strings.TrimSpace(out.ContentText), "<｜DSML｜")) {
+		return nil, "", nh.ErrBudget
 	}
 	p, err := json.Marshal(out.RawMessage)
 	return p, out.FinishReason, err
@@ -117,6 +141,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	h.sessions.lifecycle.setCancel(id, cancel)
 	defer h.sessions.lifecycle.removeCancel(id)
 	ctx = context.WithValue(ctx, sessionIDContextKey{}, id)
+	ctx = context.WithValue(ctx, nativeStoreKey{}, db)
 	if dir, ok := ctx.Value(workingDirectoryContextKey{}).(string); ok {
 		h.sessions.lifecycle.setWorkingDir(id, dir)
 	}
@@ -145,10 +170,91 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		cfg.MaxTurns = DefaultAgentRuntimeConfig().MaxTurns
 	}
 	plan := &Plan{Goal: input, CreatedAt: time.Now()}
+	resumed, _ := ctx.Value(resumedTaskContextKey{}).(*ResumableTask)
+	h.resumableMu.RLock()
+	reqLimit, tokLimit, hook := h.resumableBudgetMaxRequests, h.resumableBudgetMaxTokens, h.afterTurnCheckpointHook
+	h.resumableMu.RUnlock()
+	usedReq, usedTok, turnOffset := 0, 0, 0
+	if resumed != nil {
+		if resumed.PermissionScope == nil || resumed.ContextSnapshot == nil || resumed.Budget == nil {
+			return nil, errors.New("incomplete resume checkpoint")
+		}
+		core.Checkpoint.ResumeSeq = resumed.ContextSnapshot.NativeSeq
+		usedReq, usedTok = resumed.Budget.UsedRequests, resumed.Budget.UsedTokens
+		reqLimit, tokLimit = resumed.Budget.MaxRequests, resumed.Budget.MaxTokens
+		turnOffset = resumed.ContextSnapshot.LastTurn
+		cfg.MaxTurns = min(cfg.MaxTurns, resumed.ContextSnapshot.MaxTurns-turnOffset)
+		if cfg.MaxTurns < 1 || reqLimit > 0 && usedReq >= reqLimit || tokLimit > 0 && usedTok >= tokLimit {
+			return nil, nh.ErrBudget
+		}
+	}
+	if reqLimit > 0 || tokLimit > 0 || resumed != nil {
+		budget := ModelCallBudgetFromContext(ctx)
+		if budget != nil {
+			return nil, errors.New("cannot replace an existing request budget")
+		}
+		budget = NewModelCallBudget(reqLimit-usedReq, int64(tokLimit-usedTok))
+		ctx = WithModelCallBudget(ctx, budget)
+		snap := runtimeCheckpointSnapshot{SessionID: id, WorkspaceRoot: root, UserGoal: input, SystemPrompt: system, ModelID: cfg.Model, ProviderID: cfg.ProviderID, PermissionMode: mode, MaxRequests: reqLimit, MaxTokens: tokLimit, MaxTurns: cfg.MaxTurns + turnOffset, TargetFiles: scope.AllowedTargets, VerifyCmd: verify}
+		for effect, allowed := range scope.AllowedEffects {
+			if allowed {
+				snap.AllowedEffects = append(snap.AllowedEffects, effect)
+			}
+		}
+		if len(snap.AllowedEffects) == 1 && snap.AllowedEffects[0] == capabilities.EffectRead {
+			snap.PermissionMode = "read-only"
+		}
+		for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), scope, true) {
+			fn := schema["function"].(map[string]any)
+			snap.AllowedTools = append(snap.AllowedTools, fn["name"].(string))
+		}
+		snapshot := func(state string) error {
+			r, t := budget.Snapshot()
+			snap.UsedRequests = usedReq + r
+			snap.UsedTokens = usedTok + int(t)
+			snap.ExecutedToolCalls = plan.ToolCalls
+			snap.Status = state
+			return h.saveResumableCheckpointWithSnapshot(snap)
+		}
+		core.Checkpoint.AfterBatch = func(seq, turn int) error {
+			snap.NativeSeq = seq
+			snap.Turn = turnOffset + turn
+			if err := snapshot(TaskStateResuming); err != nil {
+				return err
+			}
+			if hook != nil {
+				hook(snap.Turn, "res_"+id)
+			}
+			if ctx.Err() != nil {
+				if e := snapshot(TaskStateInterrupted); e != nil {
+					return e
+				}
+				return ctx.Err()
+			}
+			return nil
+		}
+		defer func() {
+			if runErr != nil {
+				return
+			}
+			state := TaskStateCompleted
+			if resultPlan == nil || resultPlan.StopReason != "" {
+				state = TaskStateBudgetExhausted
+			}
+			if e := snapshot(state); e != nil {
+				runErr = e
+			}
+		}()
+	}
 	run := func(ctx context.Context, session string, c nh.Call) (string, error) {
 		call := ToolCall{ID: c.ID, Name: c.Function.Name}
 		if err := json.Unmarshal([]byte(c.Function.Arguments), &call.Arguments); err != nil {
 			return "", err
+		}
+		if resumed != nil {
+			if e := resumed.PermissionScope.AuthorizeStep(h.capManager, root, TaskStep{ID: c.ID, Tool: call.Name, Arguments: call.Arguments, Idempotent: true}); e != nil {
+				return "Permission denied: " + e.Error(), nil
+			}
 		}
 		op, err := h.PrepareOperation(ctx, session, call, h.capManager)
 		if err != nil {
@@ -166,7 +272,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			plan.UnknownOutcome = true
 			return "", errors.New("operation outcome requires reconciliation")
 		}
-		if err != nil && result.Receipt != nil && result.Receipt.Outcome == capabilities.OutcomeNoEffect && ctx.Err() == nil {
+		if err != nil && result.Receipt != nil && (result.Receipt.Outcome == capabilities.OutcomeNoEffect || result.Receipt.Outcome == capabilities.OutcomeFailed) && ctx.Err() == nil {
 			return result.Result, nil
 		}
 		if err != nil {
@@ -209,8 +315,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		return ctx.Err()
 	}, plugins)
 	defer registry.Close()
-	if len(failed) > 0 {
-		return nil, fmt.Errorf("invalid capability registration: %v", failed)
+	for owner, activationErr := range failed {
+		h.emit("plugin_error", id, map[string]string{"plugin": owner, "error": activationErr.Error()})
 	}
 	h.resetDescribedTools(id)
 	defer h.resetDescribedTools(id)
@@ -262,6 +368,20 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		plan.ExecutionEvidenceVerified = tested
 		plan.TaskCompleted = tested
+		if resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" && len(plan.ToolCalls) > 0 {
+			// A read-only continuation completes when the model returns a final answer
+			// after successful, verified reads. The caller independently judges its contents.
+			reads := true
+			for _, c := range plan.ToolCalls {
+				r := c.Receipt
+				if c.IsError || r == nil || !r.Verified || !r.Success || r.Outcome != capabilities.OutcomeNoEffect {
+					reads = false
+					break
+				}
+			}
+			plan.TaskCompleted = reads
+			plan.ExecutionEvidenceVerified = reads
+		}
 	}
 	plan.Answer = answer
 	if err == nil {

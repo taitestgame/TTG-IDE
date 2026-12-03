@@ -12,6 +12,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -46,10 +47,11 @@ type JSONRPCRequest struct {
 
 // [JSONRPCResponse] Cấu trúc dữ liệu (struct) biểu diễn jsonrpc response (internal/capabilities/tools/mcp/mcp_client.go).
 type JSONRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      uint64          `json:"id,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *JSONRPCError   `json:"error,omitempty"`
+	transportErr error
+	JSONRPC      string          `json:"jsonrpc"`
+	ID           uint64          `json:"id,omitempty"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	Error        *JSONRPCError   `json:"error,omitempty"`
 }
 
 // [JSONRPCError] Cấu trúc dữ liệu (struct) biểu diễn jsonrpc lỗi phát sinh (internal/capabilities/tools/mcp/mcp_client.go).
@@ -57,6 +59,10 @@ type JSONRPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
 	Data    any    `json:"data,omitempty"`
+}
+
+func (e *JSONRPCError) Error() string {
+	return fmt.Sprintf("MCP error (code %d): %s", e.Code, e.Message)
 }
 
 const maxMCPImageBytes = 8 << 20
@@ -409,7 +415,7 @@ func (c *Client) readLoop(r io.Reader) {
 		defer c.pMu.Unlock()
 		for id, ch := range c.pending {
 			delete(c.pending, id)
-			ch <- &JSONRPCResponse{ID: id, Error: &JSONRPCError{Code: -32000, Message: "MCP server closed its output stream"}}
+			ch <- &JSONRPCResponse{ID: id, transportErr: errors.New("MCP server closed its output stream")}
 		}
 	}()
 	scanner := bufio.NewScanner(r)
@@ -551,8 +557,11 @@ func (c *Client) sendRequest(ctx context.Context, method string, params any) (*J
 		c.pMu.Unlock()
 		return nil, ctx.Err()
 	case resp := <-respChan:
+		if resp.transportErr != nil {
+			return nil, resp.transportErr
+		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("MCP error (code %d): %s", resp.Error.Code, resp.Error.Message)
+			return nil, resp.Error
 		}
 		return resp, nil
 	}
@@ -717,7 +726,8 @@ func (c *Client) callToolOnceDetailed(ctx context.Context, toolName string, args
 	if err != nil {
 		// Distinguish JSON-RPC protocol error (transport delivered an explicit RPC error frame)
 		// from transport timeout / cancel / dropped connection (UNKNOWN outcome!).
-		if strings.Contains(err.Error(), "MCP RPC Error") {
+		var frame *JSONRPCError
+		if errors.As(err, &frame) {
 			details.TransportAck = true
 			details.ProtocolStatus = capabilities.ExternalProtocolError
 			details.RemoteState = capabilities.ExternalRemoteFailed
@@ -1755,8 +1765,11 @@ func checkHTTPRPCResponse(requestID uint64, response *JSONRPCResponse) (*JSONRPC
 	if response.ID != requestID {
 		return nil, fmt.Errorf("MCP HTTP response id %d did not match request id %d", response.ID, requestID)
 	}
+	if response.transportErr != nil {
+		return nil, response.transportErr
+	}
 	if response.Error != nil {
-		return nil, fmt.Errorf("MCP error (code %d): %s", response.Error.Code, response.Error.Message)
+		return nil, response.Error
 	}
 	return response, nil
 }
@@ -2031,8 +2044,11 @@ func (c *Client) sendSSERequest(ctx context.Context, message JSONRPCRequest) (*J
 		c.pMu.Unlock()
 		return nil, ctx.Err()
 	case response := <-respChan:
+		if response.transportErr != nil {
+			return nil, response.transportErr
+		}
 		if response.Error != nil {
-			return nil, fmt.Errorf("MCP error (code %d): %s", response.Error.Code, response.Error.Message)
+			return nil, response.Error
 		}
 		return response, nil
 	}
@@ -2096,7 +2112,7 @@ func (c *Client) failPending(err error) {
 	defer c.pMu.Unlock()
 	for id, ch := range c.pending {
 		delete(c.pending, id)
-		ch <- &JSONRPCResponse{ID: id, Error: &JSONRPCError{Code: -32000, Message: err.Error()}}
+		ch <- &JSONRPCResponse{ID: id, transportErr: err}
 	}
 }
 

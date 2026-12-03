@@ -8,6 +8,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	agenttools "ttgide/internal/capabilities/tools/agent"
 	terminaltools "ttgide/internal/capabilities/tools/terminal"
 	"ttgide/internal/logger"
+	nh "ttgide/internal/nextharness"
 )
 
 // =============================================================================
@@ -525,7 +527,7 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 		// A pinned delegation route must not silently fall back to the parent's provider chain.
 		subagentConfig.FallbackModels = nil
 	}
-	executedKeys := make(map[string]string)
+
 	var workerCalls []ToolCall
 	workerContract := BuildCompletionContract(task, "", nil, "")
 	if parentContract, ok := InheritedCompletionContractFromContext(ctx); ok {
@@ -558,198 +560,68 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 	}
 	subCtx = WithUsageAttribution(subCtx, subRootTask, parentSessionID, subSessionID, "subagent")
 
-	duplicateTurns := 0
-	emptyOrProtoRetries := 0
-	for turn := 1; turn <= maxSubTurns; turn++ {
-		select {
-		case <-subCtx.Done():
-			return "", subCtx.Err()
-		default:
-		}
-		applyPendingSubagentSteer(subCtx, subHistory)
-
-		activeSubSchemas := h.appendSessionDescribedTools(subSessionID, subSchemas)
-		if duplicateTurns >= 2 || turn == maxSubTurns {
-			activeSubSchemas = nil
-		}
-		usage.recordCall()
-		parsed, err := h.callModelOrFallbackWithConfig(subCtx, subSessionID, subagentConfig, subHistory.messages, activeSubSchemas)
-		if parsed != nil {
-			usage.recordUsage(parsed.Usage)
-			if parsed.Usage != nil {
-				if usage.Provider == "" {
-					usage.Provider = subagentConfig.ProviderName
-					if usage.Provider == "" {
-						usage.Provider = subagentConfig.ProviderID
-					}
-				}
-				if usage.Model == "" {
-					usage.Model = subagentConfig.Model
-				}
-			}
-		}
-		if err != nil {
-			return "", fmt.Errorf("subagent gọi model lỗi: %w", err)
-		}
-		if parsed == nil {
-			return "", fmt.Errorf("subagent không nhận được phản hồi từ model")
-		}
-
-		if len(parsed.ToolCalls) == 0 {
-			answer := strings.TrimSpace(parsed.ContentText)
-			// Recover cleanly from ERTB protocol errors or transient empty content in subagent
-			// turns (up to 2 bounded retries) instead of failing immediately on Turn 1.
-			if (strings.TrimSpace(parsed.ProtocolError) != "" || answer == "") && emptyOrProtoRetries < 2 && turn < maxSubTurns {
-				emptyOrProtoRetries++
-				nudge := "Your previous response was empty. Either invoke a tool using exact lowercase ASCII `!call <tool_name> {\"arg\":\"value\"}` at column 0 (e.g., `!call find_files {\"pattern\":\"*\"}` or `!call read_file {\"path\":\"...\"}`) or return your concise plain-text final findings now."
-				if strings.TrimSpace(parsed.ProtocolError) != "" {
-					nudge = parsed.ProtocolError + "\nFix the tool directive syntax (exact lowercase `!call <tool_name> {...}` at column 0) or return your plain-text final answer now."
-				}
-				subHistory.Add(map[string]any{"role": "user", "content": nudge})
-				continue
-			}
-			if answer == "" {
-				return "", fmt.Errorf("subagent finished without returning content")
-			}
-			if err := verifyWorkerResult(answer); err != nil {
-				return "", err
-			}
-			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-				TaskID:        subSessionID,
-				TaskState:     "completed",
-				WorkspaceRoot: effectiveWorkerScope.WorkspaceRoot,
-			})
-			subHistory.Add(map[string]any{"role": "assistant", "content": answer})
-			status = "completed"
-			return fmt.Sprintf("[SUBAGENT EXECUTION RESULT]:\n%s\n\n[Subagent tool trace JSON: %s]\n%s", answer, usage.toolTraceJSON(), usage.summary()), nil
-		}
-
-		for i := range parsed.ToolCalls {
-			if parsed.ToolCalls[i].ID == "" {
-				parsed.ToolCalls[i].ID = fmt.Sprintf("subcall_%d_%d", turn, i)
-			}
-		}
-		preflightBlocked := false
-		for _, call := range parsed.ToolCalls {
-			if err := h.preflightExecution(subCtx, subSessionID, call, workerCapManager); err != nil {
-				errText := err.Error()
-				if strings.Contains(errText, "ACTION_OUT_OF_SCOPE") || strings.Contains(errText, "TARGET_OUT_OF_SCOPE") {
-					blockedTC := call
-					blockedTC.IsError = true
-					blockedTC.Result = errText
-					blockedTC.hostOutcome = capabilities.OutcomeNoEffect
-					blockedTC.hostExecution = &capabilities.OperationExecutionMeta{
-						TaskID:    subSessionID,
-						RequestID: subReqID,
-						Origin:    "subagent_scope_gate",
-					}
-					usage.recordTool(blockedTC, false, err)
-					workerCalls = append(workerCalls, blockedTC)
-					if emptyOrProtoRetries < 3 && turn < maxSubTurns {
-						emptyOrProtoRetries++
-						subHistory.Add(map[string]any{
-							"role":    "user",
-							"content": errText + "\n[SCOPE_ENFORCEMENT] This tool call exceeds your inherited parent ActionScope and was blocked with zero side effects. Use only authorized read/inspection tools within your scope or return your findings.",
-						})
-						preflightBlocked = true
-						break
-					}
-				}
-				return "", err
-			}
-		}
-		if preflightBlocked {
-			continue
-		}
-		if len(parsed.RawMessage) > 0 && parsed.RawMessage["role"] != nil {
-			subHistory.Add(parsed.RawMessage)
-		} else {
-			subHistory.Add(map[string]any{
-				"role":       "assistant",
-				"content":    parsed.ContentText,
-				"tool_calls": parsed.ToolCalls,
-			})
-		}
-
-		anyNewExecution := false
-		for _, tc := range parsed.ToolCalls {
-			EnrichToolCallMetadata(&tc)
-			canonicalName := tc.Name
-			if workerCapManager != nil {
-				canonicalName = workerCapManager.CanonicalToolName(tc.Name)
-			}
-			argBytes, _ := json.Marshal(tc.Arguments)
-			callKey := fmt.Sprintf("%s:%s", canonicalName, string(argBytes))
-			if prevResult, seen := executedKeys[callKey]; seen {
-				subHistory.Add(map[string]any{
-					"role":         "tool",
-					"tool_call_id": tc.ID,
-					"content":      "Duplicate tool call skipped. Previous result:\n" + prevResult + "\nDo not repeat this tool call; use the information already gathered or return your final answer now.",
-				})
-				continue
-			}
-			anyNewExecution = true
-			tc, didExecute, execErr := h.executeToolCallWithManager(subCtx, subSessionID, subSessionID, "Checkpoint before subagent task: "+task, tc, &subCheckpoint, workerCapManager, workerCheckpoints, true)
-			workerCalls = append(workerCalls, tc)
-			if execErr != nil && (errorsIsContextDone(execErr) || strings.Contains(execErr.Error(), "UNKNOWN_OUTCOME")) {
-				return "", execErr
-			}
-			if capabilities.TaskContractEnabled() && !backgroundObservation {
-				for _, r := range BuildExecutionReceipts([]ToolCall{tc}, workerCapManager) {
-					outcome := "FAILED"
-					if r.Success {
-						outcome = "SUCCEEDED"
-					}
-					taskReceipts = append(taskReceipts, capabilities.TaskReceipt{ID: r.CallID, Tool: r.CanonicalID, Outcome: outcome, Verified: r.Verified})
-				}
-			}
-			usage.recordTool(tc, didExecute, execErr)
-			if !didExecute {
-				if execErr != nil {
-					return "", execErr
-				}
-				return "", fmt.Errorf("subagent tool was not executed: %s", tc.Result)
-			}
-			if !tc.IsError && (isMutatingToolCall(tc) || isRunCommandToolCall(tc)) {
-				executedKeys = make(map[string]string)
-			} else if !tc.IsError {
-				executedKeys[callKey] = tc.Result
-			}
-			subHistory.Add(map[string]any{
-				"role":         "tool",
-				"tool_call_id": tc.ID,
-				"content":      tc.Result,
-			})
-			if !tc.IsError && isCompletionToolName(canonicalName) {
-				answer := extractResultArg(tc.Arguments)
-				if answer == "" {
-					answer = strings.TrimSpace(tc.Result)
-				}
-				if answer == "" {
-					answer = strings.TrimSpace(parsed.ContentText)
-				}
-				if answer != "" {
-					if err := verifyWorkerResult(answer); err != nil {
-						return "", err
-					}
-					capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-						TaskID:        subSessionID,
-						TaskState:     "completed",
-						WorkspaceRoot: effectiveWorkerScope.WorkspaceRoot,
-					})
-					status = "completed"
-					return fmt.Sprintf("[SUBAGENT EXECUTION RESULT]:\n%s\n\n[Subagent tool trace JSON: %s]\n%s", answer, usage.toolTraceJSON(), usage.summary()), nil
-				}
-			}
-		}
-		if !anyNewExecution {
-			duplicateTurns++
-		} else {
-			duplicateTurns = 0
-		}
+	db, _ := subCtx.Value(nativeStoreKey{}).(*sql.DB)
+	if db == nil {
+		return "", errors.New("worker session requires workspace event store")
 	}
-
-	return "", fmt.Errorf("subagent đạt giới hạn %d lượt mà chưa trả lời cuối cùng", maxSubTurns)
+	core, err := nh.Open(subCtx, db)
+	if err != nil {
+		return "", err
+	}
+	subagentConfig.ERTBCanaryEnabled = false
+	subagentConfig.ERTBToolTransport = "native"
+	worker := workerSessionTools{definitions: func() []nh.Message {
+		schemas := h.appendSessionDescribedTools(subSessionID, subSchemas)
+		defs := make([]nh.Message, 0, len(schemas))
+		for _, schema := range schemas {
+			raw, e := json.Marshal(schema)
+			if e == nil {
+				defs = append(defs, raw)
+			}
+		}
+		return defs
+	}, execute: func(callCtx context.Context, id string, c nh.Call) (string, error) {
+		tc := ToolCall{ID: c.ID, Name: c.Function.Name}
+		if err := json.Unmarshal([]byte(c.Function.Arguments), &tc.Arguments); err != nil {
+			return "Invalid function arguments.", nil
+		}
+		if e := h.preflightExecution(callCtx, id, tc, workerCapManager); e != nil {
+			return e.Error(), nil
+		}
+		op, e := h.PrepareOperation(callCtx, id, tc, workerCapManager)
+		if e != nil {
+			return e.Error(), nil
+		}
+		tc, ran, e := h.executeToolCallWithManager(context.WithValue(callCtx, preparedOperationKey{}, op), id, id, "Worker operation", op.displayCall(), &subCheckpoint, workerCapManager, workerCheckpoints, true)
+		workerCalls = append(workerCalls, tc)
+		usage.recordTool(tc, ran, e)
+		receipts := BuildExecutionReceipts([]ToolCall{tc}, workerCapManager)
+		for _, r := range receipts {
+			outcome := "FAILED"
+			if r.Success {
+				outcome = "SUCCEEDED"
+			}
+			taskReceipts = append(taskReceipts, capabilities.TaskReceipt{ID: r.CallID, Tool: r.CanonicalID, Outcome: outcome, Verified: r.Verified})
+			if r.Outcome == capabilities.OutcomeUnknown {
+				return "", errors.New("worker operation requires reconciliation")
+			}
+		}
+		if e != nil && len(receipts) == 1 && receipts[0].Outcome == capabilities.OutcomeNoEffect {
+			return tc.Result, nil
+		}
+		return tc.Result, e
+	}}
+	answer, err := core.Turn(subCtx, subSessionID, taskContext, nativeSessionModel{h, subagentConfig, subSessionID, systemPrompt}, worker, maxSubTurns)
+	if err != nil {
+		return "", err
+	}
+	if err = verifyWorkerResult(answer); err != nil {
+		return "", err
+	}
+	subHistory.Add(map[string]any{"role": "assistant", "content": answer})
+	capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{TaskID: subSessionID, TaskState: "completed", WorkspaceRoot: effectiveWorkerScope.WorkspaceRoot})
+	status = "completed"
+	return fmt.Sprintf("[SUBAGENT EXECUTION RESULT]:\n%s\n\n[Subagent tool trace JSON: %s]\n%s", answer, usage.toolTraceJSON(), usage.summary()), nil
 }
 
 // [AgentRuntime.saveSubagentSession] Tác dụng: Lưu trữ dữ liệu Agent nhánh (Subagent) phiên hội thoại (Session) | Gọi tới: json.Marshal, contentText, writer.SaveSessionHistory.
@@ -1411,4 +1283,14 @@ func finalizeSubagentWorktree(ctx context.Context, worktree *subagentWorktree) s
 	result.Branch = ""
 	result.Inspection = "clean worktree removed"
 	return result
+}
+
+type workerSessionTools struct {
+	definitions func() []nh.Message
+	execute     func(context.Context, string, nh.Call) (string, error)
+}
+
+func (w workerSessionTools) Definitions() []nh.Message { return w.definitions() }
+func (w workerSessionTools) Execute(ctx context.Context, id string, c nh.Call) (string, error) {
+	return w.execute(ctx, id, c)
 }

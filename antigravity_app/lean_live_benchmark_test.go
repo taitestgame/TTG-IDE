@@ -366,8 +366,7 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	label := "L-" + hex.EncodeToString(suffix[:])
-	write("manifest.txt", "Active delivery is bin-9. Archived bin-1 tag: OLD-14.\n")
-	write("bin-9.txt", "Delivery tag: "+label+"\n")
+
 	cases := []struct {
 		name, session, prompt, expect string
 		assistant                     bool
@@ -390,6 +389,10 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if only := os.Getenv("TTG_LIVE_ONLY_CASE"); only != "" && !strings.Contains(","+only+",", ","+tc.name+",") {
 				t.Skip("not selected")
+			}
+			if tc.name == "vibe-holdout-manifest" {
+				write("manifest.txt", "Active delivery is bin-9. Archived bin-1 tag: OLD-14.\n")
+				write("bin-9.txt", "Delivery tag: "+label+"\n")
 			}
 			taskGuard := &liveFreeTaskGuard{campaign: campaign, name: tc.name}
 			ctx, cancel := context.WithTimeout(context.Background(), 165*time.Second)

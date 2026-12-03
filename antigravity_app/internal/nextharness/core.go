@@ -33,7 +33,16 @@ type Host interface {
 	Definitions() []Message
 	Execute(context.Context, string, Call) (string, error)
 }
-type Core struct{ db *sql.DB }
+
+// Checkpoint supplies the host-owned durable checkpoint boundary after a complete tool batch.
+type Checkpoint struct {
+	ResumeSeq  int
+	AfterBatch func(seq, turn int) error
+}
+type Core struct {
+	db         *sql.DB
+	Checkpoint Checkpoint
+}
 
 func Open(ctx context.Context, db *sql.DB) (*Core, error) {
 	_, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS next_harness_events (
@@ -42,7 +51,7 @@ func Open(ctx context.Context, db *sql.DB) (*Core, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Core{db}, nil
+	return &Core{db: db}, nil
 }
 func (c *Core) append(ctx context.Context, s string, seq int, k string, p Message) error {
 	_, err := c.db.ExecContext(ctx, "INSERT INTO next_harness_events(session,seq,kind,payload) VALUES(?,?,?,?)", s, seq, k, []byte(p))
@@ -69,7 +78,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			rows.Close()
 			return "", err
 		}
-		if last != "interrupted" {
+		if last != "interrupted" && last != "resume" {
 			history = append(history, p)
 		}
 	}
@@ -78,7 +87,11 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		return "", err
 	}
 	rows.Close()
-	if seq > 0 && last != "final" && last != "interrupted" {
+	if c.Checkpoint.ResumeSeq > 0 {
+		if seq != c.Checkpoint.ResumeSeq || last != "tool" {
+			return "", errors.New("stale checkpoint or incomplete tool batch")
+		}
+	} else if seq > 0 && last != "final" && last != "interrupted" {
 		return "", errors.New("previous turn requires reconciliation")
 	}
 	record := func(writeCtx context.Context, k string, p Message) error {
@@ -89,7 +102,12 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		history = append(history, p)
 		return nil
 	}
-	if err = record(ctx, "user", wire(map[string]string{"role": "user", "content": input})); err != nil {
+	if c.Checkpoint.ResumeSeq > 0 {
+		if err = c.append(ctx, session, seq+1, "resume", Message("null")); err != nil {
+			return "", err
+		}
+		seq++
+	} else if err = record(ctx, "user", wire(map[string]string{"role": "user", "content": input})); err != nil {
 		return "", err
 	}
 
@@ -160,6 +178,12 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 				return "", err
 			}
 		}
+		if save := c.Checkpoint.AfterBatch; save != nil {
+			if err = save(seq, attempt+1); err != nil {
+				return "", err
+			}
+		}
+
 	}
 	return interrupt(ErrBudget)
 }
