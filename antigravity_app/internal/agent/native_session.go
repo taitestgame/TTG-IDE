@@ -115,6 +115,11 @@ func (m nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Me
 
 // RunNativeSession binds the IDE provider and prepared operation services to the SQLite turn loop.
 func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, system, input, verify string, files []string, cfg AgentRuntimeConfig) (resultPlan *Plan, runErr error) {
+	profile, err := ResolveHarnessProfile(cfg.HarnessProfile, strings.HasPrefix(id, "asst_"))
+	if err != nil {
+		return nil, err
+	}
+	ctx = context.WithValue(ctx, harnessProfileContextKey{}, profile)
 	core, err := nh.Open(ctx, db)
 	if err != nil {
 		return nil, err
@@ -220,7 +225,10 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), scope, true) {
 			fn := schema["function"].(map[string]any)
-			snap.AllowedTools = append(snap.AllowedTools, fn["name"].(string))
+			name := fn["name"].(string)
+			if profile.allowsTool(h.capManager.CanonicalToolName(name)) {
+				snap.AllowedTools = append(snap.AllowedTools, name)
+			}
 		}
 		var checkpointMu sync.Mutex
 		if resumed != nil {
@@ -331,6 +339,9 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	for _, schema := range h.filterToolSchemasByActionScope(h.buildOpenAIToolSchemas(true), scope, true) {
 		fn := schema["function"].(map[string]any)
 		name := fn["name"].(string)
+		if !profile.allowsTool(h.capManager.CanonicalToolName(name)) {
+			continue
+		}
 		raw, err := json.Marshal(schema)
 		if err != nil {
 			return nil, err
@@ -398,7 +409,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if system == "" {
 		system = "Inspect relevant workspace files before editing. Use the smallest justified change and verify it with the available tools. For an isolated test command use a direct command without shell chaining or redirection."
 	}
-	system += "\nUse tools only when needed. Respect permission denials. Report verified results and remaining uncertainty concisely."
+	system += "\nUse tools only when needed. Respect permission denials. When the available evidence answers the request, finish without repeating checks. Report verified results and remaining uncertainty concisely."
 	answer, err := core.Turn(ctx, id, input, nativeSessionModel{h, cfg, id, system}, tools, cfg.MaxTurns)
 	var limited *providerRateLimitError
 	if errors.Is(err, nh.ErrBudget) || errors.As(err, &limited) {
