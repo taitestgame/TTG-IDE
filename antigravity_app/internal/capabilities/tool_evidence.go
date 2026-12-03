@@ -24,6 +24,7 @@ type ToolEvidence struct {
 	AttemptID             string
 	WorkspaceRoot         string
 	Files                 map[string]string
+	StateReadbackSHA256   string // Verified host state that is not a user artifact.
 }
 
 // Authoritative host verdict kinds (domain-agnostic; produced only by host tools/oracles).
@@ -199,6 +200,9 @@ func RecordToolEvidence(ctx context.Context, e ToolEvidence) {
 		}
 		if e.WorkspaceRoot != "" {
 			s.value.WorkspaceRoot = e.WorkspaceRoot
+		}
+		if e.StateReadbackSHA256 != "" {
+			s.value.StateReadbackSHA256 = e.StateReadbackSHA256
 		}
 		if e.Process != nil {
 			s.value.Process = cloneToolEvidence(e).Process

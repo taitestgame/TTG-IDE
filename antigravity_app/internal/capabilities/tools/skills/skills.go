@@ -195,14 +195,16 @@ func RegisterSkillsToolsWithExtra(m *capabilities.Manager, extra func() []string
 			"action": map[string]any{"type": "string", "enum": []string{"create", "append", "patch", "rollback", "revoke", "pin", "unpin", "archive", "restore", "delete"}},
 			"name":   map[string]any{"type": "string"}, "content": map[string]any{"type": "string"}, "old_text": map[string]any{"type": "string"},
 		}, "required": []string{"action", "name"}},
-	}, Handler: func(_ context.Context, args map[string]any) (string, error) {
+	}, Handler: func(ctx context.Context, args map[string]any) (string, error) {
 		action, _ := args["action"].(string)
 		name, _ := args["name"].(string)
 		content, _ := args["content"].(string)
 		oldText, _ := args["old_text"].(string)
-		if err := curator.Manage(action, name, content, oldText); err != nil {
+		digest, err := curator.ManageWithReadback(action, name, content, oldText)
+		if err != nil {
 			return "", err
 		}
+		capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{StateReadbackSHA256: digest})
 		return fmt.Sprintf("Skill %q %s completed.", name, action), nil
 	}})
 

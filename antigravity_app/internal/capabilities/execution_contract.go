@@ -54,6 +54,7 @@ type EvidenceRecord struct {
 	VerifierID        string                 `json:"verifier_id"`
 	Identity          OperationExecutionMeta `json:"identity"`
 	SourceFingerprint string                 `json:"source_fingerprint,omitempty"`
+	StateSHA256       string                 `json:"state_sha256,omitempty"`
 	ExitCode          *int                   `json:"exit_code,omitempty"`
 	WorkDir           string                 `json:"work_dir,omitempty"`
 	ArtifactHashes    map[string]string      `json:"artifact_hashes,omitempty"`

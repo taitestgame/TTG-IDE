@@ -450,7 +450,7 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	if hasCmdReconciledFiles {
 		host.Files = cmdReconciledFiles
 	}
-	if len(host.Files) > 0 || host.Process != nil || host.Boundary != nil || host.Schedule != nil || host.MemoryCandidate != nil || host.ExternalCall != nil || len(host.AuthoritativeVerdicts) > 0 || host.TaskID != "" {
+	if len(host.Files) > 0 || host.Process != nil || host.Boundary != nil || host.Schedule != nil || host.MemoryCandidate != nil || host.ExternalCall != nil || len(host.AuthoritativeVerdicts) > 0 || host.TaskID != "" || host.StateReadbackSHA256 != "" {
 		tc.hostEvidence = &host
 		if host.TaskID != "" && len(host.Files) > 0 {
 			// Delegated child artifacts live in the child's workspace (e.g., project root),

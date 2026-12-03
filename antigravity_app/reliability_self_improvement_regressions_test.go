@@ -156,15 +156,19 @@ func TestReliability_Task2_SpawnSubagentValidationReconcileBothTransports(t *tes
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			raw, _ := io.ReadAll(r.Body)
 			body := string(raw)
-			// Subagent calls do not include the Assistant bridge system prompt header "ide_control"
-			if strings.Contains(body, "Analyze module alpha thoroughly") && !strings.Contains(body, "TTG Assistant") {
+			worker := strings.Contains(body, "You are a specialized subagent of TTG IDE")
+			if worker && strings.Contains(body, "Analyze module alpha thoroughly") {
 				atomic.AddInt32(&childAlphaCalls, 1)
 				writeSSEChunks(w, []string{"ALPHA_FINDING: rate_limit=100rps"})
 				return
 			}
-			if strings.Contains(body, "Analyze module beta thoroughly") && !strings.Contains(body, "TTG Assistant") {
+			if worker && strings.Contains(body, "Analyze module beta thoroughly") {
 				atomic.AddInt32(&childBetaCalls, 1)
 				writeSSEChunks(w, []string{"BETA_FINDING: cache_ttl=30s"})
+				return
+			}
+			if !strings.Contains(body, "TTG Assistant") {
+				writeSSEChunks(w, []string{"Subagent observations recorded."})
 				return
 			}
 			switch atomic.AddInt32(&parentTurn, 1) {
@@ -218,6 +222,12 @@ func TestReliability_Task2_SpawnSubagentValidationReconcileBothTransports(t *tes
 		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
 		plan, err := app.assistant().execute(ctx, "asst_task2_"+transport, "Use spawn_subagent to analyze alpha and beta in parallel and synthesize both results.", nil)
+		if transport == "text" {
+			if err == nil || !strings.Contains(err.Error(), "NATIVE_TOOL_CALL_REQUIRED") || atomic.LoadInt32(&childAlphaCalls) != 0 || atomic.LoadInt32(&childBetaCalls) != 0 {
+				t.Fatalf("disabled text transport reached a subagent or succeeded, err=%v", err)
+			}
+			return
+		}
 		if err != nil || plan == nil {
 			t.Fatalf("[%s] expected clean recovery and synthesis, got err=%v plan=%#v", transport, err, plan)
 		}
@@ -236,7 +246,7 @@ func TestReliability_Task2_SpawnSubagentValidationReconcileBothTransports(t *tes
 					if strings.Contains(tc.Result, "UNKNOWN_OUTCOME") {
 						t.Fatalf("[%s] malformed spawn_subagent MUST NOT produce UNKNOWN_OUTCOME: %s", transport, tc.Result)
 					}
-					if strings.Contains(tc.Result, "tasks[0] must be an object") {
+					if tc.ID == "sp_bad" && strings.Contains(tc.Result, "tasks") && strings.Contains(tc.Result, "object") {
 						sawMalformedNoEffect = true
 					}
 				} else if strings.Contains(tc.Result, `"all_succeeded":true`) {
@@ -245,11 +255,11 @@ func TestReliability_Task2_SpawnSubagentValidationReconcileBothTransports(t *tes
 			}
 		}
 		if !sawMalformedNoEffect || !sawSuccessBatch {
-			t.Fatalf("[%s] expected malformed->OutcomeNoEffect (%v) followed by all_succeeded batch (%v)", transport, sawMalformedNoEffect, sawSuccessBatch)
+			t.Fatalf("[%s] expected malformed call refused (%v) followed by a successful batch (%v), calls=%+v", transport, sawMalformedNoEffect, sawSuccessBatch, plan.ToolCalls)
 		}
 	}
 
-	t.Run("ERTB_TextTransport", func(t *testing.T) { runCase(t, "text") })
+	t.Run("ERTB_TextTransportIsBlocked", func(t *testing.T) { runCase(t, "text") })
 	t.Run("NativeJSONTransport", func(t *testing.T) { runCase(t, "native") })
 
 	t.Run("PostDispatchFailurePreservesUnknownOutcomeAndBlocksDuplicates", func(t *testing.T) {
@@ -408,8 +418,12 @@ func TestReliability_Task4_AutonomousRepairAndCompactStatus(t *testing.T) {
 		if st2 != "FAILED" || ev2.ErrorClass != "provider_quota" || ev2.RepairSuggested {
 			t.Fatalf("expected provider_quota with RepairSuggested=false, got state=%s ev=%+v", st2, ev2)
 		}
+		exitCode := 1
 		st3, ev3 := evaluateChildCompletion("Fix ttlcache.go", &agent.Plan{
-			ToolCalls: []agent.ToolCall{{Name: "run_command", Arguments: map[string]any{"command": "go test ./..."}, IsError: true, Result: "FAIL: TestTTL"}},
+			CompletionContract: &agent.CompletionContract{GateCommand: "go test ./..."},
+			ToolCalls: []agent.ToolCall{{Name: "run_command", Arguments: map[string]any{"command": "go test ./..."}, IsError: true, Result: "FAIL: TestTTL", Receipt: &agent.ExecutionReceipt{
+				CanonicalID: "run_command", Evidence: []capabilities.EvidenceRecord{{Kind: capabilities.EvidenceProcess, VerifierID: "terminal/managed-process", ExitCode: &exitCode}},
+			}}},
 		}, nil, "tried")
 		if st3 != "FAILED" || ev3.ErrorClass != "test_failure" || !ev3.RepairSuggested {
 			t.Fatalf("expected test_failure classification, got state=%s ev=%+v", st3, ev3)

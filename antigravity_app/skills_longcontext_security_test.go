@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 	"ttgide/internal/agent"
+	"ttgide/internal/capabilities"
 )
 
 func sseTool(w http.ResponseWriter, callID, name string, args map[string]any) {
@@ -115,7 +116,7 @@ func shutdownApp(app *App) {
 // TestTaskA_AutonomousSkillLifecycle verifies end-to-end through the real Assistant Runtime:
 // 1. Search before create (skills_list)
 // 2. Create structured SKILL.md with YAML frontmatter (no restart)
-// 3. Same-session hot discovery (skills_list) & load (skill_view) & apply to Task 2
+// 3. Same-session preview of the staged candidate and a controlled output check
 // 4. Oracle check fails on v1 -> Agent patches skill -> reloads -> re-applies -> Oracle PASSES
 // 5. Versioning, rollback, revoke, anti-poisoning, non-execution boundary, and restart persistence
 func TestTaskA_AutonomousSkillLifecycle(t *testing.T) {
@@ -148,16 +149,16 @@ func TestTaskA_AutonomousSkillLifecycle(t *testing.T) {
 			case 3:
 				// Create structured SKILL.md (office/dev CSV report formatter)
 				sseTool(w, "c2", "skill_manage", map[string]any{
-					"action": "create",
-					"name":   "csv_report_builder",
+					"action":  "create",
+					"name":    "csv_report_builder",
 					"content": "---\nname: csv_report_builder\ndescription: Build structured CSV status reports with header\n---\n\n# CSV Report Builder\n\n## Steps\n1. Write file `report.csv`.\n2. Format: `id,status` (v1 missing timestamp column).\n",
 				})
 			case 4:
-				// Discover newly created skill in the SAME session (no restart!)
+				// Keep the candidate outside automatic skill discovery.
 				sseTool(w, "c3", "skills_list", map[string]any{})
 			case 5:
-				// Load the newly created skill in the SAME session
-				sseTool(w, "c4", "skill_view", map[string]any{"name": "csv_report_builder"})
+				// Preview the candidate in the same session.
+				sseTool(w, "c4", "skill_view", map[string]any{"name": "csv_report_builder", "preview": true})
 			case 6:
 				// Apply v1 skill to Task 2 (deliberately missing timestamp column)
 				sseTool(w, "c5", "write_file", map[string]any{
@@ -173,8 +174,8 @@ func TestTaskA_AutonomousSkillLifecycle(t *testing.T) {
 					"content":  "2. Format: `id,status,timestamp` (v2 verified schema).",
 				})
 			case 8:
-				// Reload patched skill
-				sseTool(w, "c7", "skill_view", map[string]any{"name": "csv_report_builder"})
+				// Preview the patched candidate.
+				sseTool(w, "c7", "skill_view", map[string]any{"name": "csv_report_builder", "preview": true})
 			case 9:
 				// Re-apply v2 skill to Task 2
 				sseTool(w, "c8", "write_file", map[string]any{
@@ -204,6 +205,19 @@ func TestTaskA_AutonomousSkillLifecycle(t *testing.T) {
 	if plan == nil || !strings.Contains(plan.Answer, "SKILL_LIFECYCLE_COMPLETE") {
 		t.Fatalf("unexpected plan result: %+v", plan)
 	}
+	verifiedSkillChanges := 0
+	for _, call := range plan.ToolCalls {
+		if call.Name != "skill_manage" {
+			continue
+		}
+		if call.Receipt == nil || !call.Receipt.Verified || call.Receipt.Outcome != capabilities.OutcomeCommitted || call.Receipt.Metadata["side_effect_files"] != "" {
+			t.Fatalf("skill change missing a private verified receipt: %+v", call.Receipt)
+		}
+		verifiedSkillChanges++
+	}
+	if verifiedSkillChanges != 2 {
+		t.Fatalf("expected verified create and patch receipts, got %d", verifiedSkillChanges)
+	}
 
 	// Oracle verification on Task 2 output produced after self-improvement patch
 	reportPath := filepath.Join(app.assistant().sessionWorkspaceDir(sessID), "report.csv")
@@ -220,10 +234,13 @@ func TestTaskA_AutonomousSkillLifecycle(t *testing.T) {
 		t.Fatalf("SECURITY VIOLATION: skill csv_report_builder must NOT become an executable tool")
 	}
 
-	// Verify valid YAML frontmatter preserved on disk and readable by skills_list
+	// Candidate creation must not activate a skill.
 	listOut, err := app.assistant().tools.Execute(ctx, "skills_list", map[string]any{})
-	if err != nil || !strings.Contains(listOut, "csv_report_builder — Build structured CSV status reports with header") {
-		t.Fatalf("expected skills_list to show YAML description, got: %q (err=%v)", listOut, err)
+	if err != nil || strings.Contains(listOut, "csv_report_builder") {
+		t.Fatalf("candidate unexpectedly available for execution: %q (err=%v)", listOut, err)
+	}
+	if _, err := app.assistant().tools.Execute(ctx, "skill_view", map[string]any{"name": "csv_report_builder"}); err == nil || !strings.Contains(err.Error(), "SKILL_NOT_ACTIVE_FOR_EXECUTION") {
+		t.Fatalf("candidate could be loaded without verification: %v", err)
 	}
 
 	// Verify anti-poisoning defense
@@ -242,7 +259,7 @@ func TestTaskA_AutonomousSkillLifecycle(t *testing.T) {
 	}); rbErr != nil {
 		t.Fatalf("rollback failed: %v", rbErr)
 	}
-	rolledView, err := app.assistant().tools.Execute(ctx, "skill_view", map[string]any{"name": "csv_report_builder"})
+	rolledView, err := app.assistant().tools.Execute(ctx, "skill_view", map[string]any{"name": "csv_report_builder", "preview": true})
 	if err != nil || !strings.Contains(rolledView, "v1 missing timestamp column") {
 		t.Fatalf("expected rollback to restore v1 content, got: %q (err=%v)", rolledView, err)
 	}
@@ -252,9 +269,9 @@ func TestTaskA_AutonomousSkillLifecycle(t *testing.T) {
 	app2 := bootLocalAssistantApp(t, ws, srv.URL, "full")
 	defer shutdownApp(app2)
 
-	listAfterRestart, err := app2.assistant().tools.Execute(ctx, "skills_list", map[string]any{})
-	if err != nil || !strings.Contains(listAfterRestart, "csv_report_builder") {
-		t.Fatalf("skill did not persist across restart: %q (err=%v)", listAfterRestart, err)
+	previewAfterRestart, err := app2.assistant().tools.Execute(ctx, "skill_view", map[string]any{"name": "csv_report_builder", "preview": true})
+	if err != nil || !strings.Contains(previewAfterRestart, "v1 missing timestamp column") {
+		t.Fatalf("skill did not persist across restart: %q (err=%v)", previewAfterRestart, err)
 	}
 
 	// Verify revoke removes skill from discovery and blocks viewing

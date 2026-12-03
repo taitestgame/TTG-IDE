@@ -134,6 +134,12 @@ func executionAssurance(call ToolCall) []capabilities.EvidenceRecord {
 			e = append(e, capabilities.EvidenceRecord{Kind: capabilities.EvidenceCommitted, VerifierID: "store+schedule-readback", Identity: id})
 		}
 	}
+	if host := call.hostEvidence; host != nil && host.StateReadbackSHA256 != "" {
+		e = append(e, capabilities.EvidenceRecord{Kind: capabilities.EvidenceReadback, VerifierID: "host/state-readback", Identity: id, StateSHA256: host.StateReadbackSHA256})
+		if call.hostHandlerSuccess && call.hostOutcome == capabilities.OutcomeCommitted {
+			e = append(e, capabilities.EvidenceRecord{Kind: capabilities.EvidenceCommitted, VerifierID: "journal+state-readback", Identity: id, StateSHA256: host.StateReadbackSHA256})
+		}
+	}
 	if call.hostEvidence != nil && call.hostEvidence.ExternalCall != nil {
 		ec := call.hostEvidence.ExternalCall
 		// RPC response digest alone NEVER proves external mutation commit.

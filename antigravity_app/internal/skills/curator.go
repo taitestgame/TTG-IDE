@@ -802,7 +802,50 @@ func (c *Curator) SkillState(name string) (string, bool) {
 func (c *Curator) Manage(action, name, content, oldText string) error {
 	curatorMu.Lock()
 	defer curatorMu.Unlock()
+	return c.manageLocked(action, strings.TrimSpace(name), content, oldText)
+}
+
+// ManageWithReadback binds a tool receipt to the persisted curator state and
+// skill content. A candidate stays subject to the existing activation checks.
+func (c *Curator) ManageWithReadback(action, name, content, oldText string) (string, error) {
+	curatorMu.Lock()
+	defer curatorMu.Unlock()
 	name = strings.TrimSpace(name)
+	if err := c.manageLocked(action, name, content, oldText); err != nil {
+		return "", err
+	}
+	statePath := c.statePath()
+	stateBytes, err := os.ReadFile(statePath)
+	if err != nil {
+		return "", err
+	}
+	var state curatorState
+	if err := json.Unmarshal(stateBytes, &state); err != nil {
+		return "", err
+	}
+	record, present := state.Skills[name]
+	if present != (action != "delete") {
+		return "", fmt.Errorf("skill %q persisted state does not match %s", name, action)
+	}
+	digest := skillContentSHA256(stateBytes)
+	if record.ContentSHA256 == "" || record.State == SkillStateArchived || record.State == SkillStateRevoked {
+		return digest, nil
+	}
+	path, _, err := c.skillPath(name)
+	if err != nil {
+		return "", err
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	if skillContentSHA256(body) != record.ContentSHA256 {
+		return "", fmt.Errorf("skill %q persisted content does not match its recorded version", name)
+	}
+	return digest, nil
+}
+
+func (c *Curator) manageLocked(action, name, content, oldText string) error {
 	path, dir, err := c.skillPath(name)
 	if err != nil {
 		return err

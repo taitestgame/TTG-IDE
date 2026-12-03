@@ -293,12 +293,12 @@ func evaluateChildCompletion(goal string, plan *agent.Plan, runErr error, text s
 	if plan != nil {
 		for _, tc := range plan.ToolCalls {
 			rec := tc.Receipt
-			if rec == nil || !rec.Success || !rec.Verified {
+			if rec == nil {
 				continue
 			}
 			// Artifact verification requires verified operation receipt, canonical absolute target,
 			// postimage SHA-256 hash, and session/task ownership lineage (never bare tool success or path strings).
-			if receiptHasFileWriteEffect(rec.Effects) {
+			if rec.Success && rec.Verified && receiptHasFileWriteEffect(rec.Effects) {
 				target := strings.TrimSpace(rec.CanonicalTarget)
 				postHash := strings.TrimSpace(rec.PostimageSHA256)
 				hasLineage := strings.TrimSpace(rec.SessionID) != "" || strings.TrimSpace(rec.RootTaskID) != ""
@@ -327,7 +327,7 @@ func evaluateChildCompletion(goal string, plan *agent.Plan, runErr error, text s
 					for _, e := range rec.Evidence {
 						if e.Kind == capabilities.EvidenceProcess && e.ExitCode != nil {
 							if *e.ExitCode == 0 {
-								ev.TestsVerified = true
+								ev.TestsVerified = rec.Success && rec.Verified
 								ev.TestsFailed = false
 							} else {
 								ev.TestsVerified = false
