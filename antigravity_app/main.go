@@ -70,6 +70,17 @@ func main() {
 	// Retain older profiles. Cleanup/migration requires a separate explicit
 	// policy; startup must not recursively delete cache/private data.
 
+	executable, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Application path unavailable:", err)
+		return
+	}
+	webviewBrowserPath, err := bundledWebviewBrowserPath(executable)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Bundled WebView2 rejected:", err)
+		return
+	}
+
 	// Khởi tạo đối tượng ứng dụng chính
 	if err := validateWorkspaceRuntimePaths(getInitialWorkspace()); err != nil {
 		fmt.Fprintln(os.Stderr, "workspace runtime rejected:", err)
@@ -78,7 +89,7 @@ func main() {
 	app := NewApp()
 
 	// Khởi chạy ứng dụng Wails Desktop với các tùy chọn giao diện
-	err := wails.Run(&options.App{
+	err = wails.Run(&options.App{
 		Title:     "TTG IDE",
 		Width:     1366,
 		Height:    860,
@@ -107,6 +118,7 @@ func main() {
 			CSSDropValue:       "drop",
 		},
 		Windows: &windows.Options{
+			WebviewBrowserPath:   webviewBrowserPath,
 			WebviewUserDataPath:  webviewUserDataPath,
 			WebviewIsTransparent: false,
 			WindowIsTranslucent:  false,
@@ -118,4 +130,24 @@ func main() {
 	if err != nil {
 		println("Lỗi khởi chạy TTG IDE:", err.Error())
 	}
+}
+
+// Bundled WebView2 is trusted at the executable's install location. A standalone
+// install without a sibling runtime continues to use the system WebView2.
+func bundledWebviewBrowserPath(executable string) (string, error) {
+	path := filepath.Join(filepath.Dir(executable), "WebView2")
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%q must be a directory", path)
+	}
+	if err := capabilities.ValidateLocalStoragePath(path); err != nil {
+		return "", err
+	}
+	return path, nil
 }
