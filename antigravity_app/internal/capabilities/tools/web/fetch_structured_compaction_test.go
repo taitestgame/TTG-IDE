@@ -110,6 +110,9 @@ func TestFetchWebRequestProjectsNestedComparisonFields(t *testing.T) {
 	t.Run("collection-prefixed", func(t *testing.T) {
 		checkNestedComparisonFields(t, []string{"Observations.id", "Observations.measures.Score", "observations.measures.observed_at", "unrelated.measures.extra"})
 	})
+	t.Run("collection-item-marker", func(t *testing.T) {
+		checkNestedComparisonFields(t, []string{"Observations.#.id", "Observations.#.measures.Score", "observations.#.measures.observed_at", "unrelated.#.measures.extra"})
+	})
 }
 
 func checkNestedComparisonFields(t *testing.T, fields []string) {

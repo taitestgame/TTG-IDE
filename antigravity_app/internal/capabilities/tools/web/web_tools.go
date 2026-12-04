@@ -431,7 +431,8 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 			// selected collection. Strip exactly one matching prefix.
 			if itemPrefix != "" {
 				if relative, prefixed := strings.CutPrefix(tf, itemPrefix+"."); prefixed {
-					tf = relative
+					// A collection selector can include an explicit per-item marker.
+					tf = strings.TrimPrefix(relative, "#.")
 				} else if arrayKey == "" {
 					tf = strings.TrimPrefix(tf, "[1].")
 				}
@@ -609,7 +610,7 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 					"timeout":     map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum request timeout in seconds (optional, default: 15, max: 30)"},
 					"max_items":   map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "For JSON collections, maximum items to return on clean item boundaries (optional, default: 20, max: 50)"},
 					"offset":      map[string]any{"type": "integer", "minimum": 0, "description": "For JSON collections, zero-based item offset for pagination (optional, default: 0)"},
-					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to keep per item, including dotted paths with an optional collection prefix. Include the identifier and comparison fields. Supported Unix-millisecond timestamp fields include a host-derived *_utc value."},
+					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to keep per item as dotted paths, e.g. properties.score. Collection-prefixed paths such as items.properties.score or items.#.properties.score are also accepted. Include the identifier and comparison fields. Supported Unix-millisecond timestamp fields include a host-derived *_utc value."},
 				},
 				"required": []string{"url"},
 			},
