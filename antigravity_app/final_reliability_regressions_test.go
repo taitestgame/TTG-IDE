@@ -320,6 +320,37 @@ func TestNativeExplorationCannotConsumeFinalSynthesisWindow(t *testing.T) {
 	}
 }
 
+func TestNativeIncompleteSynthesisRetainsVisiblePrefixAndVerifiedRead(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "report.txt"), []byte("verified record 7618"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			writeSSENativeToolCall(w, "read", "read_file", map[string]any{"path": "report.txt"})
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Incomplete model sentence\"}}]}\n\n"))
+	}))
+	defer provider.Close()
+	app := bootScriptedHardeningApp(t, ws, provider.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	cfg := app.agentRuntime.GetConfig()
+	cfg.MaxTurns = 2
+	plan, err := app.assistant().executeConfigured(context.Background(), "asst_truncated_synthesis", "Read report.txt and report the record.", nil, &cfg)
+	if err != nil || plan == nil {
+		t.Fatalf("expected an incomplete answer with evidence: %v", err)
+	}
+	if plan.TaskCompleted || plan.TaskStatus != "PARTIAL" || requests.Load() != 2 ||
+		!strings.Contains(plan.Answer, "verified record 7618") ||
+		!strings.Contains(plan.Answer, "Incomplete model response (not verified as final):\nIncomplete model sentence") {
+		t.Fatalf("interrupted synthesis was replayed or lost: requests=%d status=%s answer=%q",
+			requests.Load(), plan.TaskStatus, plan.Answer)
+	}
+}
+
 func TestNativeFinalizationRetainsVerifiedResult(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

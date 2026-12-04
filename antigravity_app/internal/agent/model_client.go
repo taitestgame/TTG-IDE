@@ -904,6 +904,11 @@ func (h *AgentRuntime) callModelOrFallback(ctx context.Context, sessionID string
 // [AgentRuntime.callModelOrFallbackWithConfig] Tác dụng: Gọi kết nối tới Model AI or Model dự phòng tự xoay with cấu hình hệ thống | Gọi tới: reportProgress, h.emit, stream.WithIdleTimeout, stopIdle, h.runtimeHooks, hooks.BeforeModel, h.callModelWithConfig, context.Cause, hooks.AfterModel.
 func (h *AgentRuntime) callModelOrFallbackWithConfig(ctx context.Context, sessionID string, cfg AgentRuntimeConfig, messages []map[string]any, tools []map[string]any, requireToolChoice ...bool) (*ParsedModelOutput, error) {
 	requestLimit := timeoutSeconds(cfg.Timeouts.RequestSeconds, 120)
+	if useTaskDeadline, _ := ctx.Value(nativeFinalResponseKey{}).(bool); useTaskDeadline {
+		if deadline, ok := ctx.Deadline(); ok {
+			requestLimit = time.Until(deadline)
+		}
+	}
 	ctx, stopRequest := context.WithTimeoutCause(ctx, requestLimit, &providerPhaseTimeout{"REQUEST", requestLimit})
 	defer stopRequest()
 	reportProgress(ctx, "Đang chờ model: "+cfg.Model)
@@ -1455,12 +1460,18 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 			}
 
 			scanErr := scanner.Err()
+			var partialFinal *ParsedModelOutput
+			if _, final := ctx.Value(nativeFinalResponseKey{}).(bool); final && !useNativeTools {
+				if prefix := strings.TrimSpace(extractUserStreamText(accumulator.contentBuilder.String())); prefix != "" {
+					partialFinal = &ParsedModelOutput{ContentText: prefix}
+				}
+			}
 			if isProviderPhaseTimeout(scanErr) {
 				syncSSECapture(accumulator, true)
 				if curAttempt != nil {
 					curAttempt.FinishResponse(activeCapture, scanErr, capturedRateLimits)
 				}
-				return nil, scanErr
+				return partialFinal, scanErr
 			}
 			finishReason = accumulator.GetFinishReason()
 			var finalizeErr error
@@ -1487,7 +1498,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 				if curAttempt != nil {
 					curAttempt.FinishResponse(activeCapture, ctx.Err(), capturedRateLimits)
 				}
-				return nil, ctx.Err()
+				return partialFinal, ctx.Err()
 			}
 			// A token-limit stop is a valid, resumable turn. Return the visible
 			// prefix to the ReAct loop so it can append a continuation prompt;
@@ -1529,7 +1540,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 				if curAttempt != nil {
 					curAttempt.FinishResponse(activeCapture, pErr, capturedRateLimits)
 				}
-				return nil, pErr
+				return partialFinal, pErr
 			}
 			if streamAttempt == 0 && accumulator.HasUserVisibleOutput() {
 				message := fmt.Sprintf("model %s stream failed after emitting partial output (finish_reason=%q); the partial response is preserved and the request was not replayed to prevent duplicate output", cfg.Model, finishReason)

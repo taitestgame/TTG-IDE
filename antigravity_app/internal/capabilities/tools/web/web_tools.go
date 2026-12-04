@@ -262,6 +262,12 @@ func selectJSONFields(item map[string]any, fields map[string]bool, prefix string
 		path := prefix + strings.ToLower(key)
 		if fields[path] {
 			selected[key] = value
+			if utc, ok := utcFromJSONEpochMillis(key, value); ok {
+				derivedName := key + "_utc"
+				if _, sourceAlreadyHasField := item[derivedName]; !sourceAlreadyHasField {
+					selected[derivedName] = utc
+				}
+			}
 			continue
 		}
 		child, ok := value.(map[string]any)
@@ -278,6 +284,21 @@ func selectJSONFields(item map[string]any, fields map[string]bool, prefix string
 		}
 	}
 	return selected
+}
+
+func utcFromJSONEpochMillis(key string, value any) (string, bool) {
+	name := strings.ToLower(key)
+	if name != "time" && name != "timestamp" && !strings.HasSuffix(name, "_at") &&
+		!strings.HasSuffix(name, "_time") && !strings.HasSuffix(name, "_timestamp") {
+		return "", false
+	}
+	ms, ok := value.(float64)
+	// Only contemporary integral epoch milliseconds on timestamp-like
+	// fields. Keep the unmodified source value alongside the derived UTC.
+	if !ok || ms < 100000000000 || ms >= 10000000000000 || ms != float64(int64(ms)) {
+		return "", false
+	}
+	return time.UnixMilli(int64(ms)).UTC().Format(time.RFC3339Nano), true
 }
 
 func compactGenericJSONItem(m map[string]any, requestedFields map[string]bool) map[string]any {
@@ -551,7 +572,7 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 					"timeout":     map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum request timeout in seconds (optional, default: 15, max: 30)"},
 					"max_items":   map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "For JSON collections, maximum items to return on clean item boundaries (optional, default: 20, max: 50)"},
 					"offset":      map[string]any{"type": "integer", "minimum": 0, "description": "For JSON collections, zero-based item offset for pagination (optional, default: 0)"},
-					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to keep per item, including dotted paths for nested fields. Include the identifier and the fields needed to compare or rank records."},
+					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to keep per item, including dotted paths. Include the identifier and comparison fields. Supported Unix-millisecond timestamp fields include a host-derived *_utc value."},
 				},
 				"required": []string{"url"},
 			},

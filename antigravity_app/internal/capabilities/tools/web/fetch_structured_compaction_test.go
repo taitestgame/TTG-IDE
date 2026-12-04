@@ -104,13 +104,13 @@ func parseFetchMetaFromOutput(t *testing.T, out string) FetchWebMetadata {
 }
 
 func TestFetchWebRequestProjectsNestedComparisonFields(t *testing.T) {
-	const data = `{"observations":[{"id":"one","measures":{"score":4.2,"observed_at":1700000000,"extra":"omit"}},{"id":"two","measures":{"score":6.3,"observed_at":1700000002}}]}`
+	const data = `{"observations":[{"id":"one","measures":{"score":4.2,"observed_at":1700000000000,"extra":"omit"}},{"id":"two","measures":{"score":6.3,"observed_at":1700000002000}}]}`
 	content, metadata, ok := compactStructuredJSONPayload(data, 4096, 0, 20,
 		[]string{"id", "measures.Score", "measures.observed_at"})
 	var projected struct {
 		Observations []struct {
 			ID       string
-			Measures map[string]float64
+			Measures map[string]any
 		}
 	}
 	if !ok || metadata.Truncated || metadata.ItemsDelivered != 2 || json.Unmarshal([]byte(content), &projected) != nil ||
@@ -119,8 +119,10 @@ func TestFetchWebRequestProjectsNestedComparisonFields(t *testing.T) {
 	}
 	for i, expected := range []float64{4.2, 6.3} {
 		measure := projected.Observations[i]
-		if measure.ID == "" || len(measure.Measures) != 2 || measure.Measures["score"] != expected ||
-			measure.Measures["observed_at"] != float64(1700000000+2*i) {
+		wantUTC := []string{"2023-11-14T22:13:20Z", "2023-11-14T22:13:22Z"}[i]
+		if measure.ID == "" || len(measure.Measures) != 3 || measure.Measures["score"] != expected ||
+			measure.Measures["observed_at"] != float64(1700000000000+2000*i) ||
+			measure.Measures["observed_at_utc"] != wantUTC {
 			t.Fatalf("row %d lost its comparison fields: %+v", i, measure)
 		}
 	}
