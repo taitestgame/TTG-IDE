@@ -30,8 +30,9 @@ import (
 // [ChromeController] Cấu trúc dữ liệu (struct) biểu diễn chrome controller (internal/capabilities/tools/web/browser_control.go).
 type ChromeController struct {
 	mu             sync.Mutex
-	cmd            *exec.Cmd
+	browser        *chromeProcess
 	baseURL        string
+	generation     uint64
 	profileDir     string
 	workspaceRoot  string
 	sessionTargets map[string]string
@@ -45,52 +46,109 @@ func NewChromeController(profileDir, workspaceRoot string) *ChromeController {
 	return &ChromeController{profileDir: profileDir, workspaceRoot: workspaceRoot, sessionTargets: make(map[string]string)}
 }
 
-// [ChromeController.Close] Tác dụng: Đóng kết nối / giải phóng tài nguyên close | Gọi tới: killOwnedBrowserProcess.
 func (c *ChromeController) Close() {
 	c.mu.Lock()
-	cmd := c.cmd
-	c.cmd = nil
+	defer c.mu.Unlock()
+	c.closeLocked()
+}
+
+func (c *ChromeController) closeLocked() {
+	c.generation++
+	if c.session != nil {
+		c.session.Close()
+	}
+	c.session, c.sessionURL = nil, ""
+	clear(c.sessionTargets)
 	c.baseURL = ""
-	c.mu.Unlock()
-	killOwnedBrowserProcess(cmd)
+	if c.browser != nil {
+		c.browser.close()
+		c.browser = nil
+	}
 }
 
-// [killOwnedBrowserProcess] Tác dụng: Xử lý nghiệp vụ kill owned trình duyệt tự động process | Gọi tới: exec.Command, capabilities.HideWindow, kill.Run, Kill.
-func killOwnedBrowserProcess(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
-		return
+type chromeProcess struct {
+	cmd    *exec.Cmd
+	done   chan struct{}
+	job    *capabilities.ProcessJobHandle
+	client *cdpClient
+	socket string
+}
+
+func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
 	}
+	browser := &chromeProcess{cmd: cmd, done: make(chan struct{})}
 	if runtime.GOOS == "windows" {
-		kill := exec.Command("taskkill", "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid))
-		capabilities.HideWindow(kill)
-		_ = kill.Run()
-		return
+		// Some hosts already constrain process jobs. The original process
+		// handle still lets us stop the browser we launched on those hosts.
+		browser.job, _ = capabilities.AttachProcessJob(cmd.Process.Pid)
 	}
-	_ = cmd.Process.Kill()
+	go func() {
+		_ = cmd.Wait()
+		close(browser.done)
+	}()
+	return browser, nil
 }
 
-// [ChromeController.devTools] Tác dụng: Xử lý nghiệp vụ dev danh sách công cụ (Tools) | Gọi tới: os.Getenv, normalizeCDPBase, newCDPClient, probe.getJSON, Kill, findBrowserExecutable, os.MkdirAll, os.ReadFile, os.Remove, exec.Command, cmd.Start, deadline.Stop, ticker.Stop, killOwnedBrowserProcess, ctx.Err.
+func (b *chromeProcess) close() {
+	defer b.job.Close()
+	select {
+	case <-b.done:
+		return
+	default:
+	}
+	if b.socket != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = b.client.call(ctx, b.socket, "Browser.close", map[string]any{})
+		cancel()
+		grace := time.NewTimer(8 * time.Second)
+		defer grace.Stop()
+		select {
+		case <-b.done:
+			return
+		case <-grace.C:
+		}
+	}
+	_ = b.job.TerminateAndClose()
+	_ = b.cmd.Process.Kill()
+	forced := time.NewTimer(4 * time.Second)
+	defer forced.Stop()
+	select {
+	case <-b.done:
+	case <-forced.C:
+	}
+}
+
+func (c *ChromeController) newClient(base string) *cdpClient {
+	client := newCDPClient(base)
+	client.generation = c.generation
+	return client
+}
+
 func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if configured := strings.TrimSpace(os.Getenv("TTGIDE_BROWSER_CDP_URL")); configured != "" {
 		base, err := normalizeCDPBase(configured)
 		if err != nil {
 			return nil, err
 		}
-		return newCDPClient(base), nil
+		return c.newClient(base), nil
 	}
 	if c.baseURL != "" {
-		probe := newCDPClient(c.baseURL)
+		probe := c.newClient(c.baseURL)
 		var version map[string]any
 		if probe.getJSON(ctx, "/json/version", &version) == nil {
 			return probe, nil
 		}
-		c.baseURL = ""
-	}
-	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-		c.cmd = nil
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.closeLocked()
 	}
 	if c.profileDir == "" {
 		return nil, fmt.Errorf("Chrome profile directory is not configured")
@@ -107,7 +165,7 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 		port, _, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
 		if _, err := strconv.Atoi(strings.TrimSpace(port)); err == nil {
 			base := "http://127.0.0.1:" + strings.TrimSpace(port)
-			probe := newCDPClient(base)
+			probe := c.newClient(base)
 			var version map[string]any
 			if probe.getJSON(ctx, "/json/version", &version) == nil {
 				c.baseURL = base
@@ -115,21 +173,26 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 			}
 		}
 	}
-	_ = os.Remove(activePort) // Chrome writes this file after the new debugging listener is ready.
+	// Only a freshly written marker can authorize Browser.close on a process
+	// launched by this controller.
+	if err := os.Remove(activePort); err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("clear stale Chrome DevTools port: %w", err)
+	}
 	cmd := exec.Command(browserPath,
 		"--remote-debugging-port=0",
 		"--remote-allow-origins=*",
 		"--user-data-dir="+c.profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--disable-background-mode",
 		"--new-window",
 		"about:blank",
 	)
-	if err := cmd.Start(); err != nil {
+	browser, err := startChrome(cmd)
+	if err != nil {
 		return nil, fmt.Errorf("launch Chrome: %w", err)
 	}
-	c.cmd = cmd
-	go func() { _ = cmd.Wait() }()
+	c.browser = browser
 	deadline := time.NewTimer(12 * time.Second)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer deadline.Stop()
@@ -137,26 +200,32 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			killOwnedBrowserProcess(cmd)
+			c.closeLocked()
 			return nil, ctx.Err()
 		case <-deadline.C:
-			killOwnedBrowserProcess(cmd)
-			c.cmd = nil
+			c.closeLocked()
 			return nil, fmt.Errorf("Chrome did not expose its DevTools port within 12 seconds")
+		case <-browser.done:
+			c.closeLocked()
+			return nil, fmt.Errorf("Chrome exited before exposing its DevTools port")
 		case <-ticker.C:
 			data, err := os.ReadFile(activePort)
 			if err != nil {
 				continue
 			}
-			port, _, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
-			if _, err := strconv.Atoi(strings.TrimSpace(port)); err != nil {
+			port, socketPath, _ := strings.Cut(strings.TrimSpace(string(data)), "\n")
+			port = strings.TrimSpace(port)
+			if portNumber, err := strconv.Atoi(port); err != nil || portNumber < 1 || portNumber > 65535 {
 				continue
 			}
-			base := "http://127.0.0.1:" + strings.TrimSpace(port)
-			probe := newCDPClient(base)
-			var version map[string]any
-			if probe.getJSON(ctx, "/json/version", &version) == nil {
-				c.baseURL = base
+			probe := c.newClient("http://127.0.0.1:" + port)
+			if socket, err := probe.browserWebSocket(ctx); err == nil {
+				socketPath = strings.TrimSpace(socketPath)
+				if strings.HasPrefix(socketPath, "/devtools/browser/") && socket == "ws://127.0.0.1:"+port+socketPath {
+					browser.client = probe
+					browser.socket = socket
+				}
+				c.baseURL = probe.endpoint
 				return probe, nil
 			}
 		}
@@ -966,6 +1035,10 @@ func (c *ChromeController) browserSession(ctx context.Context, client *cdpClient
 		return nil, err
 	}
 	c.mu.Lock()
+	if c.generation != client.generation {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("Chrome controller closed while opening DevTools")
+	}
 	existing, existingURL := c.session, c.sessionURL
 	c.mu.Unlock()
 	if existing != nil && existingURL == wsURL {
@@ -997,6 +1070,20 @@ func (c *ChromeController) browserSession(ctx context.Context, client *cdpClient
 		_ = enableAutoAttach(ctx, session)
 	}
 	c.mu.Lock()
+	if c.generation != client.generation {
+		c.mu.Unlock()
+		session.Close()
+		return nil, fmt.Errorf("Chrome controller closed while opening DevTools")
+	}
+	if active := c.session; active != nil && c.sessionURL == wsURL {
+		select {
+		case <-active.done:
+		default:
+			c.mu.Unlock()
+			session.Close()
+			return active, nil
+		}
+	}
 	c.session, c.sessionURL = session, wsURL
 	c.mu.Unlock()
 	return session, nil
@@ -1216,9 +1303,10 @@ type chromeTarget struct {
 
 // [cdpClient] Cấu trúc dữ liệu (struct) biểu diễn cdp client (internal/capabilities/tools/web/browser_control.go).
 type cdpClient struct {
-	endpoint string
-	client   *http.Client
-	seq      atomic.Uint64
+	endpoint   string
+	client     *http.Client
+	seq        atomic.Uint64
+	generation uint64
 }
 
 // [newCDPClient] Tác dụng: Khởi tạo đối tượng mới cho cdp client | Tệp: internal/capabilities/tools/web/browser_control.go.

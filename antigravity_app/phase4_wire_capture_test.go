@@ -104,9 +104,19 @@ func registerMockConnectedMCPTool(cm *capabilities.Manager) {
 				"required": []string{"repo"},
 			},
 		},
-		Handler: func(_ context.Context, args map[string]any) (string, error) {
+		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			repo, _ := args["repo"].(string)
-			return `[{"number":42,"title":"VIP rounding edge case","repo":"` + repo + `"}]`, nil
+			reply := `[{"number":42,"title":"VIP rounding edge case","repo":"` + repo + `"}]`
+			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+				ExternalCall: &capabilities.ExternalCallEvidence{
+					Protocol: "mcp-jsonrpc-2.0", Server: "github", Operation: "list_issues",
+					RequestDigest: capabilities.ExecutionDigest(args), ResponseDigest: capabilities.ExecutionDigest(reply),
+					TransportAck: true, ProtocolStatus: capabilities.ExternalProtocolSuccess,
+					RemoteState: capabilities.ExternalRemoteCompleted, EffectState: capabilities.ExternalEffectReadOnly,
+					ReadOnlyTool: true,
+				},
+			})
+			return reply, nil
 		},
 	})
 }
@@ -445,9 +455,14 @@ func TestPhase4_CaptureWirePayloads(t *testing.T) {
 			t.Fatalf("07_assistant_progressive_discovery_4turn failed: %v", err)
 		}
 		discCalls := 0
+		verifiedRead := false
 		for _, tc := range plan.ToolCalls {
 			if tc.Name == "tool_search" || tc.Name == "tool_describe" {
 				discCalls++
+			}
+			if tc.Name == "mcp__github__list_issues" && !tc.IsError && tc.Receipt != nil {
+				verifiedRead = tc.Receipt.Verified && tc.Receipt.Outcome == capabilities.OutcomeNoEffect &&
+					strings.Contains(tc.Result, "VIP rounding edge case")
 			}
 		}
 		mu.Lock()
@@ -455,8 +470,13 @@ func TestPhase4_CaptureWirePayloads(t *testing.T) {
 		cumBytes := cumulativeBytes
 		calls := callCount
 		mu.Unlock()
+		if discCalls != 2 || calls != 4 || !verifiedRead || !strings.Contains(plan.Answer, "#42") {
+			t.Fatalf("progressive discovery did not complete: calls=%d discovery=%d verified_read=%t", calls, discCalls, verifiedRead)
+		}
 		pretty, m := computeWireMetrics("07_assistant_progressive_discovery_4turn", "assistant", "full", "native", captured, cumBytes, ws, calls, discCalls)
-		_ = os.WriteFile(filepath.Join(samplesDir, stage+"_07_assistant_progressive_discovery_4turn.json"), append(pretty, '\n'), 0644)
+		if err := os.WriteFile(filepath.Join(samplesDir, stage+"_07_assistant_progressive_discovery_4turn.json"), append(pretty, '\n'), 0644); err != nil {
+			t.Fatal(err)
+		}
 		allMetrics = append(allMetrics, m)
 	})
 
