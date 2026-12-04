@@ -68,6 +68,8 @@ func WithNativeInteractiveApproval(ctx context.Context) context.Context {
 
 type nativeProviderFailure struct{ cause error }
 
+var errNativeEmptyResponse = errors.New("provider finished without a final answer or tool call")
+
 func (e *nativeProviderFailure) Error() string { return e.cause.Error() }
 func (e *nativeProviderFailure) Unwrap() error { return e.cause }
 
@@ -108,8 +110,17 @@ func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.M
 	var continuation []nh.Message
 	var partial []string
 	continuedAtSameLimit := false
+	retriedEmpty := false
 	for {
 		payload, reason, err := m.completeRoute(ctx, history, tools)
+		if errors.Is(err, errNativeEmptyResponse) && !retriedEmpty && ctx.Err() == nil {
+			remaining := m.RemainingRequests(ctx)
+			if remaining < 0 || remaining > 1 || remaining == 1 && len(tools) == 0 {
+				// An empty response contains no call to record or dispatch.
+				retriedEmpty = true
+				continue
+			}
+		}
 		if err == nil && reason == "length" {
 			var message struct{ Content string }
 			_ = json.Unmarshal(payload, &message)
@@ -325,6 +336,9 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 		return nil, "", nh.ErrSynthesisOnly
 	}
 	reason := out.FinishReason
+	if reason == "stop" && len(out.ToolCalls) == 0 && strings.TrimSpace(out.ContentText) == "" {
+		return nil, "", &nativeProviderFailure{cause: errNativeEmptyResponse}
+	}
 	// Some OpenAI-compatible providers use "stop" for a complete native batch.
 	// The core still validates its IDs, call shapes and arguments before dispatch.
 	if reason == "stop" && len(out.ToolCalls) > 0 {

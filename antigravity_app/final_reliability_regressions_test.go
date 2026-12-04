@@ -317,6 +317,34 @@ func TestNativeFinalizationRetainsVerifiedResult(t *testing.T) {
 	}
 }
 
+func TestNativeEmptyResponseRetriesWithoutReplayingTools(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "verified.txt"), []byte("verified result cobalt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			writeSSENativeToolCall(w, "verified", "read_file", map[string]any{"path": "verified.txt"})
+		case 2:
+			writeSSEChunks(w, nil)
+		default:
+			writeSSEChunks(w, []string{"verified result cobalt"})
+		}
+	}))
+	defer srv.Close()
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	cfg := app.agentRuntime.GetConfig()
+	cfg.MaxTurns = 4
+	plan, err := app.assistant().executeConfigured(context.Background(), "asst_empty_retry", "Read verified.txt and summarize it.", nil, &cfg)
+	if err != nil || plan == nil || plan.Answer != "verified result cobalt" || plan.UnknownOutcome ||
+		requests.Load() != 3 || len(plan.ToolCalls) != 1 || plan.ToolCalls[0].Receipt == nil || !plan.ToolCalls[0].Receipt.Verified {
+		t.Fatalf("empty response did not recover from prior receipt: requests=%d plan=%+v err=%v", requests.Load(), plan, err)
+	}
+}
+
 func TestNativeCheckpointRequiresVerificationBeforeCompletion(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeSSEChunks(w, []string{"The requested verification passed."})
