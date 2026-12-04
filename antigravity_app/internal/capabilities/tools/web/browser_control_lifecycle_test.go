@@ -81,6 +81,7 @@ func TestChromeControllerGracefulCloseWindows(t *testing.T) {
 		t.Skip("requires an opted-in Windows host with Chrome or Edge installed")
 	}
 	t.Setenv("TTGIDE_BROWSER_CDP_URL", "")
+	t.Setenv("TTGIDE_CONSOLE_LOG", "1")
 	controller := NewChromeController(t.TempDir(), t.TempDir())
 	defer controller.Close()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -152,6 +153,7 @@ func TestChromeControllerForcedCloseOwnedWindowsProcess(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("requires Windows process handles")
 	}
+	t.Setenv("TTGIDE_CONSOLE_LOG", "1")
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +164,7 @@ func TestChromeControllerForcedCloseOwnedWindowsProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := browser.close(); err != nil {
+	if err := browser.close(nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("owned PID=%d exit=%d mode=%s job_attachment=%v wait=%v",

@@ -74,6 +74,22 @@ func AttachProcessJob(pid int) (*ProcessJobHandle, error) {
 	return &ProcessJobHandle{handle: job}, nil
 }
 
+// ActiveProcessCount reports how many processes are still assigned to this job.
+func (j *ProcessJobHandle) ActiveProcessCount() (uint32, error) {
+	if j == nil || j.handle == 0 {
+		return 0, fmt.Errorf("process job unavailable")
+	}
+	var accounting struct {
+		TotalUserTime, TotalKernelTime                int64
+		ThisPeriodTotalUserTime, ThisPeriodKernelTime int64
+		TotalPageFaultCount, TotalProcesses           uint32
+		ActiveProcesses, TotalTerminatedProcesses     uint32
+	}
+	err := windows.QueryInformationJobObject(j.handle, windows.JobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&accounting)), uint32(unsafe.Sizeof(accounting)), nil)
+	return accounting.ActiveProcesses, err
+}
+
 // Terminate stops every process in the job while keeping the ownership handle open.
 func (j *ProcessJobHandle) Terminate() error {
 	if j == nil || j.handle == 0 {

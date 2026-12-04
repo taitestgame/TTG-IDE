@@ -21,7 +21,16 @@ type ProcessJobHandle struct {
 	pid int
 }
 
-func (j *ProcessJobHandle) Terminate() error { return nil }
+func (j *ProcessJobHandle) ActiveProcessCount() (uint32, error) {
+	return 0, fmt.Errorf("process jobs are unavailable")
+}
+
+func (j *ProcessJobHandle) Terminate() error {
+	if j == nil || j.pid <= 0 {
+		return nil
+	}
+	return syscall.Kill(j.pid, syscall.SIGKILL)
+}
 
 func AttachProcessJob(pid int) (*ProcessJobHandle, error) {
 	if pid <= 0 {

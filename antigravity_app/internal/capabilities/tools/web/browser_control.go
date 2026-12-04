@@ -56,14 +56,18 @@ func (c *ChromeController) Close() error {
 
 func (c *ChromeController) closeLocked() error {
 	c.generation++
-	if c.session != nil {
-		c.session.Close()
+	session, sessionURL := c.session, c.sessionURL
+	if session != nil {
+		defer session.Close()
 	}
 	c.session, c.sessionURL = nil, ""
 	clear(c.sessionTargets)
 	c.baseURL = ""
 	if c.browser != nil {
-		err := c.browser.close()
+		if sessionURL != c.browser.socket {
+			session = nil
+		}
+		err := c.browser.close(session)
 		if c.browser.shutdown == "survived" {
 			return err
 		}
@@ -77,7 +81,6 @@ type chromeProcess struct {
 	cmd      *exec.Cmd
 	done     chan struct{}
 	job      *capabilities.ProcessJobHandle
-	client   *cdpClient
 	socket   string
 	waitErr  error
 	jobErr   error
@@ -105,13 +108,14 @@ func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
 	return browser, nil
 }
 
-func (b *chromeProcess) close() error {
+func (b *chromeProcess) close(session *cdpSession) error {
 	finish := func(mode string) error {
 		b.shutdown = mode
 		exitCode := b.cmd.ProcessState.ExitCode()
+		active, countErr := b.job.ActiveProcessCount()
 		jobClose := b.job.Close()
-		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d shutdown=%s exit=%d wait=%v CDP=%v job_close=%v",
-			b.cmd.Process.Pid, mode, exitCode, b.waitErr, b.closeErr, jobClose))
+		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d shutdown=%s exit=%d wait=%v CDP=%v job_active=%d job_count_error=%v job_close=%v",
+			b.cmd.Process.Pid, mode, exitCode, b.waitErr, b.closeErr, active, countErr, jobClose))
 		return jobClose
 	}
 	select {
@@ -121,7 +125,17 @@ func (b *chromeProcess) close() error {
 	}
 	if b.socket != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, b.closeErr = b.client.call(ctx, b.socket, "Browser.close", map[string]any{})
+		// Keep the Browser.close socket alive throughout shutdown. This
+		// avoids tearing down a CDP connection while Chrome handles the command.
+		if session == nil {
+			session, b.closeErr = openCDPSession(ctx, b.socket)
+			if session != nil {
+				defer session.Close()
+			}
+		}
+		if session != nil {
+			_, b.closeErr = session.call(ctx, "", "Browser.close", nil)
+		}
 		cancel()
 		b.socket = ""
 		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d Browser.close acknowledged=%t error=%v",
@@ -139,13 +153,14 @@ func (b *chromeProcess) close() error {
 	// Use one ownership handle. Terminating the job and then terminating its
 	// root races Windows process teardown and can return ACCESS_DENIED.
 	var forceErr error
+	active, countErr := b.job.ActiveProcessCount()
 	if b.job != nil {
 		forceErr = b.job.Terminate()
 	} else {
 		forceErr = b.cmd.Process.Kill()
 	}
-	logger.Log("WARN", "Chrome", fmt.Sprintf("Escalated owned process %d shutdown with job=%t error=%v",
-		b.cmd.Process.Pid, b.job != nil, forceErr))
+	logger.Log("WARN", "Chrome", fmt.Sprintf("Escalated owned process %d shutdown with job=%t active=%d count_error=%v force_error=%v",
+		b.cmd.Process.Pid, b.job != nil, active, countErr, forceErr))
 	forced := time.NewTimer(12 * time.Second)
 	defer forced.Stop()
 	select {
@@ -153,8 +168,9 @@ func (b *chromeProcess) close() error {
 		return finish("forced_cleanup")
 	case <-forced.C:
 		b.shutdown = "survived"
-		err := fmt.Errorf("owned Chrome process %d did not exit: %w", b.cmd.Process.Pid,
-			errors.Join(context.DeadlineExceeded, b.jobErr, b.closeErr, forceErr))
+		active, countErr := b.job.ActiveProcessCount()
+		err := fmt.Errorf("owned Chrome process %d did not exit (job active=%d): %w", b.cmd.Process.Pid, active,
+			errors.Join(context.DeadlineExceeded, b.jobErr, b.closeErr, forceErr, countErr))
 		logger.Log("ERROR", "Chrome", err.Error())
 		return err
 	}
@@ -263,7 +279,6 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 			if socket, err := probe.browserWebSocket(ctx); err == nil {
 				socketPath = strings.TrimSpace(socketPath)
 				if strings.HasPrefix(socketPath, "/devtools/browser/") && socket == "ws://127.0.0.1:"+port+socketPath {
-					browser.client = probe
 					browser.socket = socket
 				}
 				c.baseURL = probe.endpoint
