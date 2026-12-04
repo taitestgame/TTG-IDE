@@ -347,6 +347,23 @@ func compactGenericJSONItem(m map[string]any, requestedFields map[string]bool) m
 func findPrimaryJSONObjectSlice(parsed any) (arrayKey string, items []map[string]any, totalCount int, wrapper map[string]any) {
 	switch root := parsed.(type) {
 	case []any:
+		// Some paged APIs return [metadata, records] instead of a named
+		// collection. Keep the envelope and index the records.
+		if len(root) == 2 {
+			metadata, hasMetadata := root[0].(map[string]any)
+			records, hasRecords := root[1].([]any)
+			if hasMetadata && hasRecords {
+				var objects []map[string]any
+				for _, value := range records {
+					if object, ok := value.(map[string]any); ok {
+						objects = append(objects, object)
+					}
+				}
+				if len(objects) == len(records) {
+					return "", objects, len(objects), metadata
+				}
+			}
+		}
 		for _, el := range root {
 			if obj, ok := el.(map[string]any); ok {
 				items = append(items, obj)
@@ -403,14 +420,21 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 	meta.Offset = offset
 
 	arrayKey, allItems, totalCount, wrapper := findPrimaryJSONObjectSlice(parsed)
-	itemPrefix := strings.ToLower(arrayKey) + "."
+	itemPrefix := strings.ToLower(arrayKey)
+	if wrapper != nil && arrayKey == "" {
+		itemPrefix = "1"
+	}
 	reqFields := make(map[string]bool, len(fields))
 	for _, f := range fields {
 		if tf := strings.ToLower(strings.TrimSpace(f)); tf != "" {
 			// Accept both item-relative paths and paths rooted at the
 			// selected collection. Strip exactly one matching prefix.
-			if arrayKey != "" {
-				tf = strings.TrimPrefix(tf, itemPrefix)
+			if itemPrefix != "" {
+				if relative, prefixed := strings.CutPrefix(tf, itemPrefix+"."); prefixed {
+					tf = relative
+				} else if arrayKey == "" {
+					tf = strings.TrimPrefix(tf, "[1].")
+				}
 			}
 			reqFields[tf] = true
 		}
@@ -503,7 +527,14 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 	}
 
 	buildOutObj := func(items []map[string]any) any {
-		if wrapper != nil && arrayKey != "" {
+		if wrapper != nil {
+			if arrayKey == "" {
+				metadata := wrapper
+				if needsCompaction {
+					metadata = compactGenericJSONItem(wrapper, nil)
+				}
+				return []any{metadata, items}
+			}
 			envelope := make(map[string]any, 6)
 			for k, v := range wrapper {
 				if k == arrayKey {

@@ -137,6 +137,27 @@ func checkNestedComparisonFields(t *testing.T, fields []string) {
 	}
 }
 
+func TestFetchWebRequestProjectsRecordsInMixedRootArray(t *testing.T) {
+	const payload = `[{"page":1,"pages":1,"total":2},[{"id":"a","value":14},{"id":"b","value":9}]]`
+	output, meta, ok := compactStructuredJSONPayload(payload, 4096, 0, 20, []string{"1.id", "[1].value"})
+	var root []json.RawMessage
+	if !ok || json.Unmarshal([]byte(output), &root) != nil || len(root) != 2 {
+		t.Fatalf("lost mixed-array envelope: %s", output)
+	}
+	var metadata struct{ Total int }
+	if json.Unmarshal(root[0], &metadata) != nil || metadata.Total != 2 {
+		t.Fatalf("lost mixed-array metadata: %s", output)
+	}
+	var records []struct {
+		ID    string
+		Value int
+	}
+	if json.Unmarshal(root[1], &records) != nil || len(records) != 2 || records[0].Value != 14 ||
+		records[1].ID != "b" || meta.ItemsDelivered != 2 {
+		t.Fatalf("lost mixed-array records: %s", output)
+	}
+}
+
 func TestFetchWebRequest_Incident55KBJSONCompactsAll10ItemsIntact(t *testing.T) {
 	raw55KB := buildBloatedAPIPayload(10, 40)
 	if len(raw55KB) < 25000 {
