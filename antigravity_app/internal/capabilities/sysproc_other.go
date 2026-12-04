@@ -9,6 +9,7 @@ package capabilities
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -19,6 +20,10 @@ func HideWindow(cmd *exec.Cmd) {}
 
 type ProcessJobHandle struct {
 	pid int
+}
+
+func ProbeOwnedProcessExit(*os.Process) (bool, int, error) {
+	return false, -1, nil
 }
 
 func (j *ProcessJobHandle) ActiveProcessCount() (uint32, error) {

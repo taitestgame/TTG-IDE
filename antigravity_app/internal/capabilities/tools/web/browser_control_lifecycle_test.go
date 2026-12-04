@@ -123,28 +123,17 @@ func TestChromeControllerGracefulCloseWindows(t *testing.T) {
 		t.Fatal("the controller did not verify its browser process and DevTools endpoint")
 	}
 	defer func() {
-		exitCode := -1
-		select {
-		case <-browser.done:
-			exitCode = browser.cmd.ProcessState.ExitCode()
-		default:
-		}
-		t.Logf("owned PID=%d exit=%d mode=%s Browser.close=%v job_attachment=%v",
-			browser.cmd.Process.Pid, exitCode, browser.shutdown, browser.closeErr, browser.jobErr)
+		t.Logf("owned PID=%d exit=%d mode=%s Browser.close=%v job_attachment=%v reaped=%t",
+			browser.cmd.Process.Pid, browser.exitCode, browser.shutdown, browser.closeErr, browser.jobErr, browser.reaped)
 	}()
 	if err := controller.Close(); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-browser.done:
-		if browser.shutdown != "graceful" && browser.shutdown != "already_exited" {
-			t.Fatalf("dedicated browser did not exit gracefully: %s", browser.shutdown)
-		}
-		if !browser.cmd.ProcessState.Success() {
-			t.Fatalf("the dedicated browser needed forced shutdown: %v", browser.cmd.ProcessState)
-		}
-	default:
-		t.Fatal("the dedicated browser process survived Close")
+	if browser.shutdown != "graceful" && browser.shutdown != "already_exited" {
+		t.Fatalf("dedicated browser did not exit gracefully: %s", browser.shutdown)
+	}
+	if browser.exitCode != 0 {
+		t.Fatalf("dedicated browser exit code=%d", browser.exitCode)
 	}
 	t.Log("Chrome CDP read isolated tabs and closed its owned browser with exit code 0")
 }
@@ -167,10 +156,10 @@ func TestChromeControllerForcedCloseOwnedWindowsProcess(t *testing.T) {
 	if err := browser.close(nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("owned PID=%d exit=%d mode=%s job_attachment=%v wait=%v",
-		cmd.Process.Pid, cmd.ProcessState.ExitCode(), browser.shutdown, browser.jobErr, browser.waitErr)
-	if browser.shutdown != "forced_cleanup" || cmd.ProcessState.Success() {
-		t.Fatalf("expected forced cleanup and a nonzero exit code: mode=%s state=%s", browser.shutdown, cmd.ProcessState)
+	t.Logf("owned PID=%d exit=%d mode=%s job_attachment=%v reaped=%t",
+		cmd.Process.Pid, browser.exitCode, browser.shutdown, browser.jobErr, browser.reaped)
+	if browser.shutdown != "forced_cleanup" || browser.exitCode != 1 {
+		t.Fatalf("expected forced cleanup and exit code 1: mode=%s code=%d", browser.shutdown, browser.exitCode)
 	}
 }
 

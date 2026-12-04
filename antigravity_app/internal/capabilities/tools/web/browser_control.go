@@ -82,17 +82,18 @@ type chromeProcess struct {
 	done     chan struct{}
 	job      *capabilities.ProcessJobHandle
 	socket   string
-	waitErr  error
 	jobErr   error
 	closeErr error
 	shutdown string
+	exitCode int
+	reaped   bool
 }
 
 func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	browser := &chromeProcess{cmd: cmd, done: make(chan struct{})}
+	browser := &chromeProcess{cmd: cmd, done: make(chan struct{}), exitCode: -1}
 	if runtime.GOOS == "windows" {
 		// Some hosts already constrain process jobs. The original process
 		// handle still lets us stop the browser we launched on those hosts.
@@ -102,8 +103,10 @@ func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
 		}
 	}
 	go func() {
-		browser.waitErr = cmd.Wait()
+		waitErr := cmd.Wait()
 		close(browser.done)
+		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d Cmd.Wait exit=%d error=%v",
+			cmd.Process.Pid, cmd.ProcessState.ExitCode(), waitErr))
 	}()
 	return browser, nil
 }
@@ -111,17 +114,48 @@ func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
 func (b *chromeProcess) close(session *cdpSession) error {
 	finish := func(mode string) error {
 		b.shutdown = mode
-		exitCode := b.cmd.ProcessState.ExitCode()
 		active, countErr := b.job.ActiveProcessCount()
 		jobClose := b.job.Close()
-		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d shutdown=%s exit=%d wait=%v CDP=%v job_active=%d job_count_error=%v job_close=%v",
-			b.cmd.Process.Pid, mode, exitCode, b.waitErr, b.closeErr, active, countErr, jobClose))
+		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d shutdown=%s exit=%d reaped=%t CDP=%v job_active=%d job_count_error=%v job_close=%v",
+			b.cmd.Process.Pid, mode, b.exitCode, b.reaped, b.closeErr, active, countErr, jobClose))
 		return jobClose
 	}
-	select {
-	case <-b.done:
+	exited := func() (bool, error) {
+		readWait := func() bool {
+			select {
+			case <-b.done:
+				if b.cmd.ProcessState != nil {
+					b.exitCode = b.cmd.ProcessState.ExitCode()
+					b.reaped = true
+					return true
+				}
+			default:
+			}
+			return false
+		}
+		if readWait() {
+			return true, nil
+		}
+		signaled, code, err := capabilities.ProbeOwnedProcessExit(b.cmd.Process)
+		if signaled {
+			b.exitCode = code
+			return true, nil
+		}
+		// Cmd.Wait can release the handle and publish its result while we probe.
+		if readWait() {
+			return true, nil
+		}
+		return false, err
+	}
+	wait := func(limit time.Duration) (bool, error) {
+		select {
+		case <-b.done:
+		case <-time.After(limit):
+		}
+		return exited()
+	}
+	if stopped, _ := exited(); stopped {
 		return finish("already_exited")
-	default:
 	}
 	if b.socket != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -140,14 +174,13 @@ func (b *chromeProcess) close(session *cdpSession) error {
 		b.socket = ""
 		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d Browser.close acknowledged=%t error=%v",
 			b.cmd.Process.Pid, b.closeErr == nil, b.closeErr))
-		// Chrome acknowledges CDP before it finishes shutting down. Wait
-		// for its profile writes before escalating to process termination.
-		grace := time.NewTimer(20 * time.Second)
-		defer grace.Stop()
-		select {
-		case <-b.done:
+		// Chrome acknowledges CDP before the process finishes writing its profile.
+		stopped, probeErr := wait(20 * time.Second)
+		if stopped {
 			return finish("graceful")
-		case <-grace.C:
+		}
+		if probeErr != nil {
+			logger.Log("WARN", "Chrome", fmt.Sprintf("Owned process %d exit probe: %v", b.cmd.Process.Pid, probeErr))
 		}
 	}
 	// Use one ownership handle. Terminating the job and then terminating its
@@ -161,19 +194,16 @@ func (b *chromeProcess) close(session *cdpSession) error {
 	}
 	logger.Log("WARN", "Chrome", fmt.Sprintf("Escalated owned process %d shutdown with job=%t active=%d count_error=%v force_error=%v",
 		b.cmd.Process.Pid, b.job != nil, active, countErr, forceErr))
-	forced := time.NewTimer(12 * time.Second)
-	defer forced.Stop()
-	select {
-	case <-b.done:
+	stopped, probeErr := wait(12 * time.Second)
+	if stopped {
 		return finish("forced_cleanup")
-	case <-forced.C:
-		b.shutdown = "survived"
-		active, countErr := b.job.ActiveProcessCount()
-		err := fmt.Errorf("owned Chrome process %d did not exit (job active=%d): %w", b.cmd.Process.Pid, active,
-			errors.Join(context.DeadlineExceeded, b.jobErr, b.closeErr, forceErr, countErr))
-		logger.Log("ERROR", "Chrome", err.Error())
-		return err
 	}
+	b.shutdown = "survived"
+	active, countErr = b.job.ActiveProcessCount()
+	err := fmt.Errorf("owned Chrome process %d exit not confirmed (job active=%d): %w", b.cmd.Process.Pid, active,
+		errors.Join(context.DeadlineExceeded, b.jobErr, b.closeErr, forceErr, countErr, probeErr))
+	logger.Log("ERROR", "Chrome", err.Error())
+	return err
 }
 
 func (c *ChromeController) newClient(base string) *cdpClient {

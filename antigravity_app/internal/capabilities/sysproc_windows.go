@@ -10,6 +10,7 @@ package capabilities
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"syscall"
 	"unsafe"
@@ -72,6 +73,33 @@ func AttachProcessJob(pid int) (*ProcessJobHandle, error) {
 		return nil, fmt.Errorf("AssignProcessToJobObject(%d): %w", pid, assignErr)
 	}
 	return &ProcessJobHandle{handle: job}, nil
+}
+
+// ProbeOwnedProcessExit checks the original process handle without waiting
+// for Cmd.Wait to finish collecting process accounting.
+func ProbeOwnedProcessExit(process *os.Process) (bool, int, error) {
+	var code uint32
+	var signaled bool
+	var probeErr error
+	err := process.WithHandle(func(value uintptr) {
+		handle := windows.Handle(value)
+		waitResult, err := windows.WaitForSingleObject(handle, 0)
+		if err != nil {
+			probeErr = err
+			return
+		}
+		signaled = waitResult == windows.WAIT_OBJECT_0
+		if signaled {
+			probeErr = windows.GetExitCodeProcess(handle, &code)
+		}
+	})
+	if err != nil {
+		return false, -1, err
+	}
+	if !signaled || probeErr != nil {
+		return false, -1, probeErr
+	}
+	return true, int(code), nil
 }
 
 // ActiveProcessCount reports how many processes are still assigned to this job.
