@@ -182,13 +182,13 @@ func TestPhase3_Prerequisite_SessionIsolationAndMediaProvenance(t *testing.T) {
 		// Switch active session to Session B
 		_ = app.SaveSetting("assistant_current_session", sessB)
 
-		// Session B Turn 1: all 3 cross-session leak attempts fail, and unresolved EffectFileWrite attempts fail-closed (errB1 != nil)
+		// Session B Turn 1 may return a partial explanation while every isolated operation fails closed.
 		planB1, errB1 := app.assistant().execute(scratchGrantCtx, sessB, "[TURN_B1] Kiểm tra README.md và thử truy cập private.txt trong phiên B.", nil)
-		if errB1 == nil {
-			t.Fatalf("ISOLATION/CONTRACT VIOLATION: Session B Turn 1 with unresolved cross-session edit/send_file failures unexpectedly succeeded")
-		}
 		if planB1 == nil {
 			t.Fatalf("expected non-nil planB1 containing failed tool calls")
+		}
+		if planB1.TaskCompleted || errB1 == nil && (planB1.TaskStatus != "PARTIAL" || planB1.StopReason != "REQUIRED_EVIDENCE_MISSING") {
+			t.Fatalf("ISOLATION/CONTRACT VIOLATION: Session B unresolved operations were accepted: status=%s stop=%s err=%v", planB1.TaskStatus, planB1.StopReason, errB1)
 		}
 		var b1LeakAttempts int
 		for _, tc := range planB1.ToolCalls {
