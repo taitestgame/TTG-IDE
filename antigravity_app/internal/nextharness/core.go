@@ -14,6 +14,7 @@ import (
 var ErrSynthesisOnly = errors.New("provider requires a tool-free final request")
 
 var ErrBudget = errors.New("model request budget exhausted")
+var ErrFinalToolCall = errors.New("provider requested tools during final synthesis")
 
 type Message = json.RawMessage
 type Model interface {
@@ -134,7 +135,8 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 	}
 	rows.Close()
 	if c.Checkpoint.ResumeSeq > 0 {
-		if seq != c.Checkpoint.ResumeSeq || seq != batchEnd {
+		markerOnly := seq == batchEnd+1 && last == "interrupted"
+		if c.Checkpoint.ResumeSeq != batchEnd || seq != batchEnd && !markerOnly {
 			return "", errors.New("stale checkpoint or incomplete tool batch")
 		}
 	} else {
@@ -194,7 +196,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 		if err != nil {
 			if completedBatch && errors.Is(err, ErrSynthesisOnly) {
 				if synthesis {
-					return interrupt(ErrBudget)
+					return interrupt(ErrFinalToolCall)
 				}
 				finalOnly = true
 				continue
@@ -218,7 +220,7 @@ func (c *Core) Turn(ctx context.Context, session, input string, model Model, hos
 			return answer.Content, nil
 		}
 		if synthesis && len(answer.Calls) > 0 {
-			return interrupt(ErrBudget)
+			return interrupt(ErrFinalToolCall)
 		}
 		if reason != "tool_calls" || len(answer.Calls) == 0 {
 			return interrupt(fmt.Errorf("incomplete provider turn (%s)", reason))

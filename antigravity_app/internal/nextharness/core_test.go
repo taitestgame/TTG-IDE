@@ -134,6 +134,10 @@ func TestIncompleteBatchDoesNotPoisonConversation(t *testing.T) {
 			if _, err := core.Turn(ctx, "s", "first request", calls, host, 2); err == nil || strings.Join(host.calls, ",") != "read,uncertain" {
 				t.Fatalf("failed batch should stop immediately, calls=%v err=%v", host.calls, err)
 			}
+			core.Checkpoint.ResumeSeq = 3
+			if _, err := core.Turn(ctx, "s", "", calls, host, 2); err == nil || strings.Join(host.calls, ",") != "read,uncertain" {
+				t.Fatalf("interruption made a partial batch resumable, calls=%v err=%v", host.calls, err)
+			}
 			if priorVersion {
 				if _, err := db.Exec(`DELETE FROM next_harness_events WHERE session='s' AND kind='interrupted'`); err != nil {
 					t.Fatal(err)
@@ -188,7 +192,17 @@ func TestLastRequestIsReservedForSynthesis(t *testing.T) {
 		}
 		return Message(`{"role":"assistant","tool_calls":[{"id":"one","type":"function","function":{"name":"read","arguments":"{}"}}]}`), "tool_calls", nil
 	})
-	if _, err = core.Turn(ctx, "s", "read", model, &host, 2); !errors.Is(err, ErrBudget) || host.calls != 1 || calls != 2 {
+	if _, err = core.Turn(ctx, "s", "read", model, &host, 2); !errors.Is(err, ErrFinalToolCall) || host.calls != 1 || calls != 2 {
 		t.Fatalf("budget: %v executes=%d calls=%d", err, host.calls, calls)
+	}
+	core.Checkpoint.ResumeSeq = 3
+	reply := functionModel(func(_ context.Context, history, _ []Message) (Message, string, error) {
+		if len(history) != 4 || !strings.Contains(string(history[3]), `"content":"receipt"`) {
+			t.Fatalf("verified tool batch missing from resume: %s", history)
+		}
+		return Message(`{"role":"assistant","content":"verified result"}`), "stop", nil
+	})
+	if answer, err := core.Turn(ctx, "s", "", reply, &host, 1); err != nil || host.calls != 1 || answer != "verified result" {
+		t.Fatalf("resume after interrupted final: %q err=%v executes=%d", answer, err, host.calls)
 	}
 }

@@ -262,12 +262,82 @@ func TestNativeProviderDeadlineKeepsVerifiedProgress(t *testing.T) {
 	if err != nil || plan == nil {
 		t.Fatalf("expected partial result, got %v", err)
 	}
-	if plan.TaskCompleted || plan.TaskStatus != "PARTIAL" || plan.ProviderFailure == nil || !strings.Contains(plan.Answer, "read_file") {
+	if plan.TaskCompleted || plan.TaskStatus != "PARTIAL" || plan.ProviderFailure == nil || !strings.Contains(plan.Answer, "known result") {
 		t.Fatalf("provider deadline did not preserve verified progress: status=%q answer=%q", plan.TaskStatus, plan.Answer)
 	}
 	if len(plan.ToolCalls) != 1 || plan.ToolCalls[0].Receipt == nil || !plan.ToolCalls[0].Receipt.Verified {
 		t.Fatalf("missing verified read receipt after provider deadline: %#v", plan.ToolCalls)
 	}
+}
+
+func TestNativeFinalizationRetainsVerifiedResult(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		stop  agent.ExecutionStopReason
+		final func(http.ResponseWriter)
+	}{
+		{"DSML", "INVALID_FINAL_TOOL_CALL", func(w http.ResponseWriter) {
+			writeSSEChunks(w, []string{"The answer begins here\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"write_file\">"})
+		}},
+		{"budget", agent.StopResearchBudget, func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"The analysis is still in progress\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ws := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ws, "findings.txt"), []byte("Verified finding: glacier violet\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					writeSSENativeToolCall(w, "evidence", "read_file", map[string]any{"path": "findings.txt"})
+					return
+				}
+				tt.final(w)
+			}))
+			defer srv.Close()
+			app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+			defer app.shutdown(context.Background())
+			cfg := app.agentRuntime.GetConfig()
+			cfg.MaxTurns = 2
+			plan, err := app.assistant().executeConfigured(context.Background(), "asst_partial_evidence", "Read findings.txt and report the finding.", nil, &cfg)
+			if err != nil || plan == nil || plan.TaskCompleted || plan.TaskStatus != "PARTIAL" || plan.StopReason != tt.stop {
+				t.Fatalf("expected a partial result for %s, got %+v err=%v", tt.stop, plan, err)
+			}
+			if requests.Load() != 2 || len(plan.ToolCalls) != 1 || !strings.Contains(plan.Answer, "Verified finding: glacier violet") || strings.Contains(plan.Answer, "<｜DSML｜") {
+				t.Fatalf("verified result missing or rejected call leaked: requests=%d calls=%d answer=%q", requests.Load(), len(plan.ToolCalls), plan.Answer)
+			}
+		})
+	}
+}
+
+func TestNativeCheckpointRequiresVerificationBeforeCompletion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEChunks(w, []string{"The requested verification passed."})
+	}))
+	defer srv.Close()
+	app := bootScriptedHardeningApp(t, t.TempDir(), srv.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	const id = "sess_native_required_verification"
+	plan, err := app.triggerAgent(context.Background(), id, "Verify this workspace.", "go test ./...", nil)
+	if err != nil || plan == nil || plan.TaskCompleted || plan.StopReason != "REQUIRED_EVIDENCE_MISSING" {
+		t.Fatalf("unverified model claim completed the task: plan=%+v err=%v", plan, err)
+	}
+	tasks, err := app.ListResumableTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if task.SessionID == id {
+			if task.Status != agent.TaskStateFailed {
+				t.Fatalf("unverified result was persisted as %s", task.Status)
+			}
+			return
+		}
+	}
+	t.Fatal("missing durable checkpoint for the incomplete task")
 }
 
 func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {

@@ -7,9 +7,69 @@ import (
 	"sort"
 	"strings"
 
+	"ttgide/internal/capabilities"
 	projectcontext "ttgide/internal/context"
 	nh "ttgide/internal/nextharness"
 )
+
+func hasNativeDSMLCall(text string) bool {
+	inFence := false
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if !inFence && (strings.HasPrefix(line, "<｜DSML｜") || strings.HasPrefix(line, "<|DSML|")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *AgentRuntime) nativePartialEvidence(session string, calls []ToolCall, credentials ...string) string {
+	privacy, err := h.nativePrivacy(session, "")
+	if err != nil {
+		return ""
+	}
+	const maxBytes = 12 << 10
+	var results []string
+	seen := make(map[string]bool)
+	size := 0
+	for i := len(calls) - 1; i >= 0; i-- {
+		call := calls[i]
+		r := call.Receipt
+		if r == nil || !r.Verified || !r.Success ||
+			(r.Outcome != capabilities.OutcomeCommitted && r.Outcome != capabilities.OutcomeNoEffect) {
+			continue
+		}
+		text := strings.TrimSpace(call.Result)
+		if text == "" || privacy.excludes(text) || seen[text] {
+			continue
+		}
+		seen[text] = true
+		for _, credential := range credentials {
+			if credential != "" {
+				text = strings.ReplaceAll(text, credential, "[REDACTED]")
+			}
+		}
+		text = RedactDiagnosticText(text)
+		if len(text) > 2048 {
+			text = truncateUTF8BytesSafe(text, 1536) + "\n…\n" + strings.ToValidUTF8(text[len(text)-384:], "")
+		}
+		section := r.CanonicalID + "\n> " + strings.ReplaceAll(text, "\n", "\n> ")
+		if size+len(section) > maxBytes {
+			break
+		}
+		results = append(results, section)
+		size += len(section)
+	}
+	// Prefer recent evidence within the limit and display it in execution order.
+	for left, right := 0, len(results)-1; left < right; left, right = left+1, right-1 {
+		results[left], results[right] = results[right], results[left]
+	}
+	return strings.Join(results, "\n\n")
+}
 
 // This view is rebuilt at each egress so a revocation also applies to replays
 // and to turns already in progress. Durable messages and receipts are unchanged.

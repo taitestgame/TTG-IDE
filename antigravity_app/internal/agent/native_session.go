@@ -299,6 +299,9 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 		return nil, "", errors.Join(err, nh.ErrBudget)
 	}
 	if errors.Is(err, errNativeDirective) {
+		if len(tools) == 0 {
+			return nil, "", errors.Join(err, nh.ErrFinalToolCall)
+		}
 		return nil, "", errors.Join(err, nh.ErrSynthesisOnly)
 	}
 	if err != nil {
@@ -315,8 +318,11 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 			m.proposal = &proposal
 		}
 	}
-	if len(tools) == 0 && (findUnfencedToolDirectiveLeak(out.ContentText) != "" || strings.HasPrefix(strings.TrimSpace(out.ContentText), "<｜DSML｜")) {
-		return nil, "", nh.ErrBudget
+	if hasNativeDSMLCall(out.ContentText) || len(tools) == 0 && findUnfencedToolDirectiveLeak(out.ContentText) != "" {
+		if len(tools) == 0 {
+			return nil, "", nh.ErrFinalToolCall
+		}
+		return nil, "", nh.ErrSynthesisOnly
 	}
 	reason := out.FinishReason
 	// Some OpenAI-compatible providers use "stop" for a complete native batch.
@@ -512,18 +518,22 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			return nil
 		}
 		defer func() {
-			if runErr != nil {
+			if runErr != nil && (resultPlan == nil || !resultPlan.UnknownOutcome) {
 				return
 			}
-			state := TaskStateCompleted
-			if resultPlan == nil || resultPlan.StopReason != "" {
+			state := TaskStateFailed
+			switch {
+			case resultPlan != nil && resultPlan.UnknownOutcome:
+				state = TaskStateUnknownOutcome
+			case resultPlan != nil && resultPlan.TaskCompleted && resultPlan.StopReason == "":
+				state = TaskStateCompleted
+			case resultPlan != nil && resultPlan.StopReason == StopResearchBudget:
+				state = TaskStateBudgetExhausted
+			case resultPlan != nil && resultPlan.StopReason != "" && resultPlan.StopReason != "REQUIRED_EVIDENCE_MISSING":
 				state = TaskStateInterrupted
-				if resultPlan != nil && resultPlan.StopReason == StopResearchBudget {
-					state = TaskStateBudgetExhausted
-				}
 			}
 			if e := snapshot(state, 0, 0); e != nil {
-				runErr = e
+				runErr = errors.Join(runErr, e)
 			}
 		}()
 	}
@@ -749,22 +759,15 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 	}
 	exhausted := errors.Is(err, nh.ErrBudget)
-	if !plan.UnknownOutcome && (exhausted || (taskDeadline || providerFailed) && len(plan.ToolCalls) > 0) {
-		var evidence []string
-		seen := map[string]bool{}
-		for _, call := range plan.ToolCalls {
-			if r := call.Receipt; r != nil && r.Verified && r.Success {
-				line := fmt.Sprintf("%s %s (%s)", r.CanonicalID, r.CanonicalTarget, r.Outcome)
-				if !seen[line] {
-					evidence = append(evidence, line)
-					seen[line] = true
-				}
-			}
-		}
+	finalToolCall := errors.Is(err, nh.ErrFinalToolCall)
+	if !plan.UnknownOutcome && (exhausted || finalToolCall && len(plan.ToolCalls) > 0 || (taskDeadline || providerFailed) && len(plan.ToolCalls) > 0) {
 		switch {
 		case exhausted:
 			answer = "Task incomplete: the model request budget was reached."
 			plan.StopReason = StopResearchBudget
+		case finalToolCall:
+			answer = "The model returned a tool request during final synthesis."
+			plan.StopReason = "INVALID_FINAL_TOOL_CALL"
 		case taskDeadline:
 			answer = "The task deadline passed before the final answer."
 			plan.StopReason = "TASK_DEADLINE"
@@ -775,8 +778,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			answer = "The model request ended before a final answer was available."
 			plan.StopReason = "PROVIDER_FAILURE"
 		}
-		if len(evidence) > 0 {
-			answer += "\nVerified operations:\n" + strings.Join(evidence, "\n")
+		if evidence := h.nativePartialEvidence(id, plan.ToolCalls, cfg.APIKey, model.cfg.APIKey); evidence != "" {
+			answer += "\n\nVerified tool results:\n" + evidence
 		}
 		plan.TaskStatus = "PARTIAL"
 		err = nil
@@ -815,21 +818,23 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			contract.GateCommand = verify
 		}
 		inspection := contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
-		if contract.Expectation == ExpectationDirectAnswer && !contract.RequiresAction && len(plan.ToolCalls) == 0 {
+		if (contract.Expectation == ExpectationDirectAnswer || contract.Expectation == ExpectationDefault) && !contract.RequiresAction && len(plan.ToolCalls) == 0 {
 			plan.TaskCompleted = true
 		}
 		if inherited || model.proposal != nil || contract.RequiresAction {
 			plan.CompletionContract = &contract
 		}
-		if contract.GateCommand != "" || !plan.TaskCompleted && (contract.RequiresStateMutation || auth.HasExplicitTaskGrant) {
-			plan.TaskCompleted = verifiedNativeStateChange(contract, scope, plan.ToolCalls)
+		var receipts []ExecutionReceipt
+		for _, call := range plan.ToolCalls {
+			if call.Receipt != nil {
+				receipts = append(receipts, *call.Receipt)
+			}
+		}
+		if contract.RequiresStateMutation || !plan.TaskCompleted && auth.HasExplicitTaskGrant {
+			plan.TaskCompleted = verifiedNativeStateChange(contract, scope, receipts)
 			plan.ExecutionEvidenceVerified = plan.TaskCompleted
 		}
-		if contract.Expectation == ExpectationDeliverableArtifact && !plan.TaskCompleted {
-			plan.TaskCompleted = verifiedScratchDeliverables(contract.ExpectedDeliverables, h.sessions.lifecycle.workingDir(id), plan.ToolCalls)
-			plan.ExecutionEvidenceVerified = plan.TaskCompleted
-		}
-		if inspection || resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {
+		if inspection || !contract.RequiresStateMutation && resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {
 			// Known failures can be followed by successful reads. The caller
 			// independently judges whether the answer covers the requested facts.
 			reads, onlyReads := false, true
@@ -854,6 +859,21 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			}
 			plan.TaskCompleted = reads && onlyReads
 			plan.ExecutionEvidenceVerified = onlyReads && reads
+		}
+		if contract.RequiresDeliverableArtifact || contract.Expectation == ExpectationDeliverableArtifact {
+			deliverables := verifiedScratchDeliverables(contract.ExpectedDeliverables, h.sessions.lifecycle.workingDir(id), plan.ToolCalls)
+			plan.TaskCompleted = deliverables && (!contract.RequiresStateMutation || plan.TaskCompleted)
+			plan.ExecutionEvidenceVerified = plan.TaskCompleted
+		}
+		if contract.GateCommand != "" {
+			gateOK, _, _ := verifyMandatoryGateCommand(contract, scope, receipts)
+			obligated := contract.RequiresStateMutation || contract.RequiresDeliverableArtifact || contract.Expectation == ExpectationDeliverableArtifact
+			plan.TaskCompleted = gateOK && (!obligated || plan.TaskCompleted)
+			plan.ExecutionEvidenceVerified = plan.TaskCompleted
+		}
+		if !plan.TaskCompleted && (contract.RequiresAction || contract.GateCommand != "") {
+			plan.StopReason = "REQUIRED_EVIDENCE_MISSING"
+			plan.TaskStatus = "PARTIAL"
 		}
 	}
 	if plan.TaskCompleted {
@@ -937,19 +957,8 @@ func verifiedScratchDeliverables(expected []string, scratch string, calls []Tool
 	return len(verified) > 0
 }
 
-// State-changing completion requires a current postimage or a completed child
-// receipt and satisfies any explicit verification gate in the inherited contract.
-func verifiedNativeStateChange(contract CompletionContract, scope ActionScope, calls []ToolCall) bool {
-	var receipts []ExecutionReceipt
-	for _, call := range calls {
-		if call.Receipt != nil {
-			receipts = append(receipts, *call.Receipt)
-		}
-	}
-	gateOK, _, _ := verifyMandatoryGateCommand(contract, scope, receipts)
-	if !gateOK {
-		return false
-	}
+// State-changing completion requires a current postimage or a completed child receipt.
+func verifiedNativeStateChange(contract CompletionContract, scope ActionScope, receipts []ExecutionReceipt) bool {
 	targets := make(map[string]bool)
 	changed := false
 	for i, receipt := range receipts {
