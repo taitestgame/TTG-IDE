@@ -402,14 +402,20 @@ func compactStructuredJSONPayload(bodyStr string, maxBudget, offset, maxItems in
 	meta.RawBytes = len(bodyStr)
 	meta.Offset = offset
 
+	arrayKey, allItems, totalCount, wrapper := findPrimaryJSONObjectSlice(parsed)
+	itemPrefix := strings.ToLower(arrayKey) + "."
 	reqFields := make(map[string]bool, len(fields))
 	for _, f := range fields {
 		if tf := strings.ToLower(strings.TrimSpace(f)); tf != "" {
+			// Accept both item-relative paths and paths rooted at the
+			// selected collection. Strip exactly one matching prefix.
+			if arrayKey != "" {
+				tf = strings.TrimPrefix(tf, itemPrefix)
+			}
 			reqFields[tf] = true
 		}
 	}
 
-	arrayKey, allItems, totalCount, wrapper := findPrimaryJSONObjectSlice(parsed)
 	meta.JSONArrayKey = arrayKey
 	meta.JSONTotalCount = totalCount
 	meta.ItemsReceived = len(allItems)
@@ -572,7 +578,7 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 					"timeout":     map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum request timeout in seconds (optional, default: 15, max: 30)"},
 					"max_items":   map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "For JSON collections, maximum items to return on clean item boundaries (optional, default: 20, max: 50)"},
 					"offset":      map[string]any{"type": "integer", "minimum": 0, "description": "For JSON collections, zero-based item offset for pagination (optional, default: 0)"},
-					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to keep per item, including dotted paths. Include the identifier and comparison fields. Supported Unix-millisecond timestamp fields include a host-derived *_utc value."},
+					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to keep per item, including dotted paths with an optional collection prefix. Include the identifier and comparison fields. Supported Unix-millisecond timestamp fields include a host-derived *_utc value."},
 				},
 				"required": []string{"url"},
 			},
@@ -1731,6 +1737,7 @@ type ImageRouteResolver func() (ImageRoute, error)
 func RegisterGenerateImageTool(manager *capabilities.Manager, root string) {
 	RegisterGenerateImageToolWithRoute(manager, root, nil)
 }
+
 // [RegisterGenerateImageToolWithRoute] Tác dụng: Đăng ký năng lực / công cụ generate hình ảnh công cụ (Tool Call) with route | Gọi tới: manager.Register, resolve, generateImage, json.Marshal.
 func RegisterGenerateImageToolWithRoute(manager *capabilities.Manager, root string, resolve ImageRouteResolver) {
 	manager.Register(capabilities.Tool{Definition: capabilities.ToolDefinition{Name: "generate_image", Category: "web", Description: "Generate a real image using the operator-configured image-model endpoint. Returns a verified local media artifact. If not configured, connect an image model in Assistant settings or use a connected media MCP tool. Never creates a placeholder.", Parameters: map[string]any{"type": "object", "properties": map[string]any{"prompt": map[string]any{"type": "string"}, "image_name": map[string]any{"type": "string"}, "aspect_ratio": map[string]any{"type": "string", "enum": []string{"1:1", "16:9", "9:16", "4:3", "3:2"}}}, "required": []string{"prompt"}}}, Handler: func(ctx context.Context, args map[string]any) (string, error) {
@@ -1770,6 +1777,7 @@ func RegisterGenerateImageToolWithRoute(manager *capabilities.Manager, root stri
 		return string(data), nil
 	}})
 }
+
 // [generateImage] Tác dụng: Xử lý nghiệp vụ generate hình ảnh | Gọi tới: url.Parse, json.Marshal, context.WithTimeout, cancel, http.NewRequestWithContext, Set, client.Do, Close, io.ReadAll, json.Unmarshal, DecodeString, http.DetectContentType, ReplaceAllString, os.MkdirAll, os.CreateTemp, file.Name, file.Write, file.Close, os.Remove.
 func generateImage(ctx context.Context, root string, route ImageRoute, prompt, name, aspect string) (string, error) {
 	u, err := url.Parse(route.BaseURL)

@@ -104,9 +104,18 @@ func parseFetchMetaFromOutput(t *testing.T, out string) FetchWebMetadata {
 }
 
 func TestFetchWebRequestProjectsNestedComparisonFields(t *testing.T) {
+	t.Run("item-relative", func(t *testing.T) {
+		checkNestedComparisonFields(t, []string{"id", "measures.Score", "measures.observed_at"})
+	})
+	t.Run("collection-prefixed", func(t *testing.T) {
+		checkNestedComparisonFields(t, []string{"Observations.id", "Observations.measures.Score", "observations.measures.observed_at", "unrelated.measures.extra"})
+	})
+}
+
+func checkNestedComparisonFields(t *testing.T, fields []string) {
+	t.Helper()
 	const data = `{"observations":[{"id":"one","measures":{"score":4.2,"observed_at":1700000000000,"extra":"omit"}},{"id":"two","measures":{"score":6.3,"observed_at":1700000002000}}]}`
-	content, metadata, ok := compactStructuredJSONPayload(data, 4096, 0, 20,
-		[]string{"id", "measures.Score", "measures.observed_at"})
+	content, metadata, ok := compactStructuredJSONPayload(data, 4096, 0, 20, fields)
 	var projected struct {
 		Observations []struct {
 			ID       string
