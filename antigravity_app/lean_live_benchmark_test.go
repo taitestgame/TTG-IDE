@@ -611,6 +611,35 @@ type liveRankOracle struct {
 	SourceError string `json:"source_error,omitempty"`
 }
 
+var liveRankingDecimal = regexp.MustCompile(`\b[0-9]+(?:[.,][0-9]+)?\b`)
+
+func matchesLiveRankingMagnitude(record string, magnitude float64) bool {
+	expected := strconv.FormatFloat(magnitude, 'f', -1, 64)
+	for _, token := range liveRankingDecimal.FindAllString(record, -1) {
+		if strings.Replace(token, ",", ".", 1) == expected {
+			return true
+		}
+	}
+	return false
+}
+
+func TestLiveRankingMagnitudeFormats(t *testing.T) {
+	for _, tc := range []struct {
+		record string
+		want   bool
+	}{
+		{"5.7 (mwr) | 2024-04-03T02:14:36.488Z", true},
+		{"5,7 (mwr) | 2024-04-03T02:14:36.488Z", true},
+		{"15,7 (mwr)", false},
+		{"5.71 (mwr)", false},
+		{"2024-04-03T02:14:36.488Z", false},
+	} {
+		if got := matchesLiveRankingMagnitude(tc.record, 5.7); got != tc.want {
+			t.Errorf("matchesLiveRankingMagnitude(%q, 5.7) = %t; want %t", tc.record, got, tc.want)
+		}
+	}
+}
+
 func evaluateLiveRankedUSGS(ctx context.Context, plan *agent.Plan) liveRankOracle {
 	out := liveRankOracle{Status: "REVIEW_REQUIRED"}
 	url := "https://earthquake.usgs.gov/fdsnws/event/1/query?format=geojson&starttime=2024-04-01T00:00:00Z&endtime=2024-04-03T23:59:59Z&minmagnitude=5.5&eventtype=earthquake&orderby=time&limit=3"
@@ -673,8 +702,7 @@ func evaluateLiveRankedUSGS(ctx context.Context, plan *agent.Plan) liveRankOracl
 			}
 		}
 		when := time.UnixMilli(entry.Properties.Time).UTC()
-		magnitude := regexp.MustCompile(fmt.Sprintf(`\b%s\b`, regexp.QuoteMeta(fmt.Sprint(entry.Properties.Mag))))
-		if !magnitude.MatchString(record) || !strings.Contains(record, when.Format("15:04:05")) {
+		if !matchesLiveRankingMagnitude(record, entry.Properties.Mag) || !strings.Contains(record, when.Format("15:04:05")) {
 			break
 		}
 		out.Matches++
