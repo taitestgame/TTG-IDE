@@ -108,9 +108,7 @@ func (h *AgentRuntime) prepareOperation(ctx context.Context, session string, cal
 			return nil, fmt.Errorf("DATAFLOW_DEPENDENCY_LIMIT")
 		}
 	}
-	if err := h.preflightExecutionWithApprovalGate(ctx, session, call, manager, true); err != nil {
-		return nil, err
-	}
+	incomingCall := call
 	canonTool := manager.CanonicalToolName(call.Name)
 	if !manager.ToolEnabled(canonTool) || !manager.ToolEnabled(call.Name) {
 		return nil, fmt.Errorf("TOOL_DISABLED_BY_USER: tool %q is disabled in IDE settings", canonTool)
@@ -143,6 +141,11 @@ func (h *AgentRuntime) prepareOperation(ctx context.Context, session string, cal
 	if slot, ok := ctx.Value(preparedToolKey{}).(preparedTool); ok && slot.operation != "" && slot.session == session && slot.name == manager.CanonicalToolName(call.Name) {
 		id.RequestID, id.OperationID = slot.request, slot.operation
 	}
+	// Host-injected dispatch arguments must not change the slot identity
+	// used by the durable journal.
+	if err := h.preflightExecutionWithApprovalGate(ctx, session, incomingCall, manager, true, id.OperationID); err != nil {
+		return nil, err
+	}
 	p.contract = capabilities.ExecutionContract{Identity: id, Tool: manager.CanonicalToolName(call.Name), Authority: scope.Source, Effects: capabilities.ResolveToolCallEffects(manager, call.Name, frozenDispatch), PayloadDigest: capabilities.ExecutionDigest(frozenDispatch), Preconditions: map[string]string{}}
 	if !registered || definition.Name != p.contract.Tool || !manager.RegistryBindingCurrent(binding) {
 		return nil, fmt.Errorf("APPROVAL_BINDING_STALE: registry entry disappeared")
@@ -172,7 +175,7 @@ func (h *AgentRuntime) prepareOperation(ctx context.Context, session string, cal
 	}
 	effective := call
 	effective.Arguments = frozenDispatch
-	authCode, err := AuthorizeCall(scope, p.contract.Tool, p.contract.Effects, effective)
+	authCode, err := authorizeCallWithOperation(scope, p.contract.Tool, p.contract.Effects, effective, p.contract.Identity.OperationID)
 	if err != nil && authCode != "APPROVAL_REQUIRED" {
 		return nil, fmt.Errorf("%s: %w", authCode, err)
 	}
@@ -289,12 +292,12 @@ func (p *PreparedOperation) validateLocal(ctx context.Context, result bool) erro
 		(result && !p.manager.ResultBindingCurrent(p.registry)) {
 		return capabilities.ErrStaleRegistryBinding
 	}
-	if err := p.owner.preflightExecutionWithApprovalGate(ctx, p.session, p.call, p.manager, p.perActionApproved); err != nil {
+	if err := p.owner.preflightExecutionWithApprovalGate(ctx, p.session, p.call, p.manager, p.perActionApproved, p.contract.Identity.OperationID); err != nil {
 		return err
 	}
 	effective := p.call
 	effective.Arguments = p.dispatchArgs
-	if valCode, err := AuthorizeCall(scope, p.contract.Tool, p.contract.Effects, effective); err != nil {
+	if valCode, err := authorizeCallWithOperation(scope, p.contract.Tool, p.contract.Effects, effective, p.contract.Identity.OperationID); err != nil {
 		if !(valCode == "APPROVAL_REQUIRED" && p.perActionApproved) {
 			return err
 		}

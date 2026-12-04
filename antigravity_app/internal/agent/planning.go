@@ -1418,6 +1418,11 @@ func commandLikelyMutatesProjectWithoutSandbox(lowerToolName string, call ToolCa
 // AuthorizeCall validates a tool call against ActionScope capabilities, effects,
 // target containment, exact patch/postcondition guards, shared slot budgets, and approval requirements.
 func AuthorizeCall(scope ActionScope, canonicalName string, effects []EffectKind, call ToolCall) (string, error) {
+	return authorizeCallWithOperation(scope, canonicalName, effects, call, "")
+}
+
+// operationID is supplied only by the host when validating a prepared operation.
+func authorizeCallWithOperation(scope ActionScope, canonicalName string, effects []EffectKind, call ToolCall, operationID string) (string, error) {
 	if scope.Enforced && !scope.ExpiresAt.IsZero() && time.Now().After(scope.ExpiresAt) {
 		return "ACTION_SCOPE_EXPIRED", fmt.Errorf("ActionScope (source=%s) expired at %s", scope.Source, scope.ExpiresAt.Format(time.RFC3339))
 	}
@@ -1499,7 +1504,10 @@ func AuthorizeCall(scope ActionScope, canonicalName string, effects []EffectKind
 			}
 		}
 		if hasNonRead {
-			opKey, _ := call.Arguments["_idempotency_key"].(string)
+			opKey := operationID
+			if opKey == "" {
+				opKey, _ = call.Arguments["_idempotency_key"].(string)
+			}
 			if strings.TrimSpace(opKey) == "" {
 				opKey = CanonicalOperationKey(scope.RequestID, lowerName, call.Arguments)
 			}

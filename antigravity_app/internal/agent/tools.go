@@ -162,10 +162,13 @@ func (h *AgentRuntime) executeToolCallWithHook(ctx context.Context, eventSession
 // [AgentRuntime.executeToolCallWithManager] Tác dụng: Thực thi tác vụ công cụ (Tool Call) call with manager | Gọi tới: EnrichToolCallMetadata, reportProgress, h.emit, h.runtimeHooks, hook, err.Error, h.authorizeToolExecutionWithManager, manager.CanonicalToolName, ctx.Value, guard.before, checkpointBeforeToolWithProvider, attachTaskSession, h.applySessionWorkingDir, execute, guard.observe.
 func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSessionID, sessionID, checkpointDescription string, tc ToolCall, checkpoint **Checkpoint, manager *capabilities.Manager, checkpointProvider CheckpointProvider, runHook bool) (ToolCall, bool, error) {
 	input := tc
-	if prepared, _ := ctx.Value(preparedOperationKey{}).(*PreparedOperation); prepared != nil {
+	prepared, _ := ctx.Value(preparedOperationKey{}).(*PreparedOperation)
+	operationID := ""
+	if prepared != nil && prepared.owner == h && prepared.manager == manager && prepared.session == sessionID {
 		input = prepared.call
+		operationID = prepared.contract.Identity.OperationID
 	}
-	if err := h.preflightExecution(ctx, sessionID, input, manager); err != nil {
+	if err := h.preflightExecutionWithApprovalGate(ctx, sessionID, input, manager, h.GetPermissionMode() == "ask", operationID); err != nil {
 		tc.IsError, tc.Result = true, err.Error()
 		meta := capabilities.ExecutionProfile(ctx, sessionID, "agent")
 		tc.hostExecution = &meta
@@ -198,7 +201,6 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		}
 	}
 
-	prepared, _ := ctx.Value(preparedOperationKey{}).(*PreparedOperation)
 	var err error
 	if prepared == nil {
 		prepared, err = h.PrepareOperation(ctx, sessionID, tc, manager)

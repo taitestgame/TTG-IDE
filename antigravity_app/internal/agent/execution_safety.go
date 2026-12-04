@@ -260,10 +260,10 @@ func finishToolIntent(ctx context.Context, j *journaledTool, manager *capabiliti
 // Every host-dispatched call uses the same registry/schema/scope preflight as
 // runAgent. Context authority is supplied by the host, never by model args.
 func (h *AgentRuntime) preflightExecution(ctx context.Context, session string, tc ToolCall, manager *capabilities.Manager) error {
-	return h.preflightExecutionWithApprovalGate(ctx, session, tc, manager, h.GetPermissionMode() == "ask")
+	return h.preflightExecutionWithApprovalGate(ctx, session, tc, manager, h.GetPermissionMode() == "ask", "")
 }
 
-func (h *AgentRuntime) preflightExecutionWithApprovalGate(ctx context.Context, session string, tc ToolCall, manager *capabilities.Manager, allowDeferredApproval bool) error {
+func (h *AgentRuntime) preflightExecutionWithApprovalGate(ctx context.Context, session string, tc ToolCall, manager *capabilities.Manager, allowDeferredApproval bool, operationID string) error {
 	profile := profileFromContext(ctx)
 	if profile == HarnessMinimal {
 		name := tc.Name
@@ -296,7 +296,7 @@ func (h *AgentRuntime) preflightExecutionWithApprovalGate(ctx context.Context, s
 		return fmt.Errorf("WORKER_DEPTH_EXCEEDED: recursive worker dispatch is not allowed")
 	}
 	scope := ResolveTrustedActionScope(ctx, h.GetPermissionMode(), false, nil, h.effectiveWorkspaceRoot())
-	if pe := h.validateToolBatchWithManager(session, scope, []ToolCall{tc}, manager); pe != nil {
+	if pe := h.validateToolBatchWithManager(session, scope, []ToolCall{tc}, manager, operationID); pe != nil {
 		if !(pe.Code == "APPROVAL_REQUIRED" && allowDeferredApproval) {
 			return fmt.Errorf("%s", pe.FormattedMessage)
 		}

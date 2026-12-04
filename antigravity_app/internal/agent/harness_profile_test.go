@@ -33,7 +33,7 @@ func TestHarnessProfilePinsNativeAndScopesMinimal(t *testing.T) {
 	var h AgentRuntime
 	ctx := context.WithValue(context.Background(), harnessProfileContextKey{}, HarnessMinimal)
 	for _, tool := range []string{"write_file", "run_command", "execute_code", "tool_describe", "spawn_subagent"} {
-		err := h.preflightExecutionWithApprovalGate(ctx, "minimal", ToolCall{Name: tool}, cm, false)
+		err := h.preflightExecutionWithApprovalGate(ctx, "minimal", ToolCall{Name: tool}, cm, false, "")
 		if err == nil || !strings.Contains(err.Error(), "HARNESS_PROFILE_TOOL_DISABLED") {
 			t.Fatalf("%s denial: %v", tool, err)
 		}

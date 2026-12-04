@@ -249,7 +249,7 @@ func shouldRequireNativeToolChoice(transport string, reqOutputMode ertb.OutputMo
 //     hoặc nằm ngoài phạm vi ActionScope đã được người dùng/Orchestrator cấp quyền (`ACTION_OUT_OF_SCOPE` / `TARGET_OUT_OF_SCOPE`),
 //     toàn bộ batch của lượt bị từ chối nguyên tử (`turn_batch_executed=false`) và chuyển vào nhánh phục hồi có giới hạn.
 func (h *AgentRuntime) validateToolBatchBeforeExecution(sessionID string, scope ActionScope, calls []ToolCall) *ertb.ERTBProtocolError {
-	return h.validateToolBatchWithManager(sessionID, scope, calls, h.capManager)
+	return h.validateToolBatchWithManager(sessionID, scope, calls, h.capManager, "")
 }
 
 func formatBatchValidationError(transportERTB bool, code, toolName, reason string) *ertb.ERTBProtocolError {
@@ -265,9 +265,12 @@ func formatBatchValidationError(transportERTB bool, code, toolName, reason strin
 	}
 }
 
-func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope ActionScope, calls []ToolCall, manager *capabilities.Manager) *ertb.ERTBProtocolError {
+func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope ActionScope, calls []ToolCall, manager *capabilities.Manager, operationID string) *ertb.ERTBProtocolError {
 	if manager == nil || len(calls) == 0 {
 		return nil
+	}
+	if len(calls) != 1 {
+		operationID = ""
 	}
 	transportERTB := usesERTBTextTransport(h.GetConfig())
 	for callIndex, tc := range calls {
@@ -296,7 +299,7 @@ func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope Acti
 		effectiveTC := tc
 		effectiveTC.Arguments = dispatchArgs
 		effects := capabilities.ResolveToolCallEffects(manager, canonicalName, dispatchArgs)
-		if authCode, authErr := AuthorizeCall(scope, canonicalName, effects, effectiveTC); authErr != nil {
+		if authCode, authErr := authorizeCallWithOperation(scope, canonicalName, effects, effectiveTC, operationID); authErr != nil {
 			// M4 D06 closure: APPROVAL_REQUIRED defers cleanly to PreparedOperation -> RequestToolApproval
 			// (matching prepared_operation.go:176 and execution_safety.go:286) instead of atomically wiping
 			// ToolCalls before the approval UI can run. In plan mode or revoked scope it remains blocked.
