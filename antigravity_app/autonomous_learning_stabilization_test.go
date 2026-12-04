@@ -643,7 +643,9 @@ func TestTask4_ResearchLab_PersistentOpRecoveryOwnershipOracleAndLearningProvena
 	// 1. Run real controlled experiment with an OperationID in Process 1
 	opCompleted := "op_exp_completed_01"
 	ctxRun := capabilities.WithOperationExecutionMeta(sessA, capabilities.OperationExecutionMeta{OperationID: opCompleted, RequestID: "req_1"})
-	ctxTimeout, cancel := context.WithTimeout(ctxRun, 120*time.Second)
+	// Nine sequential trials have independent 30-second deadlines. Give the
+	// fixture time for those trials and setup without changing the Oracle gates.
+	ctxTimeout, cancel := context.WithTimeout(ctxRun, 5*time.Minute)
 	expOut, err := cm1.Execute(ctxTimeout, "experiment_run_controlled", map[string]any{"objective": "verify Mul baseline"})
 	cancel()
 	if err != nil {

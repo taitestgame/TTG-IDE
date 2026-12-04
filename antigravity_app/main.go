@@ -75,9 +75,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Application path unavailable:", err)
 		return
 	}
-	webviewBrowserPath, err := bundledWebviewBrowserPath(executable)
+	webviewBrowserPath, err := selectWebviewBrowserPath(executable)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Bundled WebView2 rejected:", err)
+		reportWebviewStartupError(err)
 		return
 	}
 
@@ -131,24 +131,4 @@ func main() {
 	if err != nil {
 		println("Lỗi khởi chạy TTG IDE:", err.Error())
 	}
-}
-
-// Bundled WebView2 is trusted at the executable's install location. A standalone
-// install without a sibling runtime continues to use the system WebView2.
-func bundledWebviewBrowserPath(executable string) (string, error) {
-	path := filepath.Join(filepath.Dir(executable), "WebView2")
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("%q must be a directory", path)
-	}
-	if err := capabilities.ValidateLocalStoragePath(path); err != nil {
-		return "", err
-	}
-	return path, nil
 }

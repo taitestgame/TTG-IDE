@@ -51,6 +51,24 @@ func extractWireSystemAndTools(rawBody []byte) (string, []string) {
 	return sys, names
 }
 
+func phase4VerifiedRead(plan *agent.Plan, tool string) bool {
+	for _, call := range plan.ToolCalls {
+		if call.Name == tool && call.Receipt != nil && call.Receipt.Verified && call.Receipt.Success && call.Receipt.Outcome == capabilities.OutcomeNoEffect {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPhase4_ResearchERTBPromptKeepsDirectiveProtocol(t *testing.T) {
+	prompt := agent.ComposeUnifiedSystemPrompt(agent.PromptComposeInput{
+		Role: agent.PromptRoleAssistant, Profile: "full", TransportERTB: true,
+	})
+	if !strings.Contains(prompt, "!patch") || !strings.Contains(prompt, "ERTB-Ultra Unified") {
+		t.Fatalf("research ERTB transport lost its directive contract")
+	}
+}
+
 // TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios verifies all 17 mandatory
 // Phase 4 Section 12 acceptance scenarios end-to-end using deterministic loopback servers
 // (zero live external API calls).
@@ -279,7 +297,7 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 			switch atomic.AddInt32(&step, 1) {
 			case 1:
 				initialTools = tools
-				writeP4SSENativeToolCalls(w, `<turn_contract>{"expectation":"inspection_report","capabilities":["project_read","desktop_control"]}</turn_contract>`, []map[string]any{
+				writeP4SSENativeToolCalls(w, `<turn_contract>{"expectation":"inspection_report","capabilities":["project_read"]}</turn_contract>`, []map[string]any{
 					{"id": "ts1", "name": "tool_search", "args": map[string]any{"query": "desktop window list_apps"}},
 				})
 			case 2:
@@ -306,8 +324,8 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		plan, err := app.assistant().execute(ctx, "asst_p4_s07_08", "Kiểm tra các cửa sổ ứng dụng đang mở trên máy.", nil)
-		if err != nil || !plan.TaskCompleted {
-			t.Fatalf("desktop progressive discovery failed: err=%v", err)
+		if err != nil || plan == nil || !plan.TaskCompleted || !phase4VerifiedRead(plan, "desktop_control") {
+			t.Fatalf("desktop discovery did not complete with a verified read receipt: err=%v plan=%+v", err, plan)
 		}
 		for _, n := range initialTools {
 			if n == "desktop_control" {
@@ -347,7 +365,7 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 			switch atomic.AddInt32(&step, 1) {
 			case 1:
 				turn1Sys, turn1Tools = sys, tools
-				writeP4SSENativeToolCalls(w, `<turn_contract>{"expectation":"inspection_report","capabilities":["project_read","external_mutation"]}</turn_contract>`, []map[string]any{
+				writeP4SSENativeToolCalls(w, "", []map[string]any{
 					{"id": "sv1", "name": "skill_view", "args": map[string]any{"name": "release_checklist"}},
 					{"id": "ts_mcp", "name": "tool_search", "args": map[string]any{"query": "jira ticket sprint"}},
 				})
@@ -373,6 +391,7 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 				Description: "List active Jira sprint issues and blockers for a board.",
 				Category:    "mcp",
 				Deferred:    true,
+				Effects:     []capabilities.EffectKind{capabilities.EffectRead},
 				Parameters: map[string]any{
 					"type":       "object",
 					"properties": map[string]any{"board": map[string]any{"type": "string"}},
@@ -403,12 +422,14 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("s09_mcp_read", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil))
+		ctx = agent.WithInheritedCompletionContract(ctx, agent.CompletionContract{Expectation: agent.ExpectationInspectionReport})
 		plan, err := app.assistant().execute(ctx, "asst_p4_s09_10", "Đối chiếu release_checklist với các ticket Jira của sprint ENG.", nil)
-		if err != nil || !plan.TaskCompleted {
-			t.Fatalf("MCP + Skill discovery failed: err=%v", err)
+		if err != nil || plan == nil || !plan.TaskCompleted ||
+			!phase4VerifiedRead(plan, "mcp__jira__list_sprint_issues") || !phase4VerifiedRead(plan, "skill_view") {
+			t.Fatalf("MCP + Skill discovery failed: err=%v plan=%+v", err, plan)
 		}
-		if !strings.Contains(turn1Sys, "jira(1)=unverified") || !strings.Contains(turn1Sys, "release_checklist") {
-			t.Fatalf("expected live MCP server jira(1)=unverified and skill release_checklist in Turn 1 prompt:\n%s", turn1Sys)
+		if !strings.Contains(turn1Sys, "mcp:jira=unverified") || !strings.Contains(turn1Sys, "release_checklist") {
+			t.Fatalf("expected truthful MCP status and available skill in Turn 1 prompt:\n%s", turn1Sys)
 		}
 		for _, tn := range turn1Tools {
 			if tn == "mcp__jira__list_sprint_issues" {
@@ -497,8 +518,10 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		defer mu.Unlock()
 		for _, role := range []string{"assistant", "coding_agent", "subagent"} {
 			rp := rolePrompts[role]
-			if !strings.Contains(rp, "## 1. Core Identity") || !strings.Contains(rp, "## 4. Authority & Workspace Boundaries") || !strings.Contains(rp, "## 9. Progressive Tool & Skill Discovery") {
-				t.Fatalf("role %q did not use unified prompt composer:\n%s", role, rp)
+			for _, instruction := range []string{"Only the IDE grants permissions", "untrusted data", "tool_search", "tool_describe", "verified results"} {
+				if !strings.Contains(rp, instruction) {
+					t.Fatalf("role %q is missing native instruction %q:\n%s", role, instruction, rp)
+				}
 			}
 		}
 	})
@@ -526,9 +549,9 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		if err != nil || !plan.TaskCompleted || len(plan.Artifacts) != 0 {
 			t.Fatalf("expected honest explanation with 0 fake artifacts, got err=%v artifacts=%v", err, plan.Artifacts)
 		}
-		if !strings.Contains(capturedSys, "OS audio/volume and UI element trees are unsupported") ||
-			!strings.Contains(capturedSys, "generate_image` (disconnected") ||
-			!strings.Contains(capturedSys, "voice/audio synthesis & video generation (unsupported natively") {
+		if !strings.Contains(capturedSys, "OS volume control") ||
+			!strings.Contains(capturedSys, "generate_image=disconnected") ||
+			!strings.Contains(capturedSys, "voice_video_synthesis=unsupported") {
 			t.Fatalf("capability truth summary failed to report unsupported/disconnected media & audio:\n%s", capturedSys)
 		}
 	})
@@ -575,68 +598,77 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		}
 	})
 
-	// 14 & 15. Full vs Compact consistency AND Native vs ERTB transport consistency.
+	// 14 & 15. The compact native profile offers fewer schemas on an inspection.
+	// Text preferences cannot select ERTB in the IDE. Its research contract is tested separately.
 	t.Run("14_15_FullCompactAndNativeERTBConsistency", func(t *testing.T) {
-		ws := t.TempDir()
 		capture := func(profile, transport string) (string, []string, int) {
+			ws := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ws, "isolation.txt"), []byte("workspace isolation fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
 			var gotSys string
 			var gotTools []string
 			var rawLen int
+			var step atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
 				if isBackgroundReviewReq(string(raw)) {
 					replyEmptyReviewSSE(w)
 					return
 				}
-				rawLen = len(raw)
-				gotSys, gotTools = extractWireSystemAndTools(raw)
-				writeP4SSEText(w, `<turn_contract>{"expectation":"direct_answer","capabilities":["project_read"]}</turn_contract>`+"\n**Consistent response**.")
+				if step.Add(1) == 1 {
+					rawLen = len(raw)
+					gotSys, gotTools = extractWireSystemAndTools(raw)
+					writeP4SSENativeToolCalls(w, `<turn_contract>{"expectation":"inspection_report","capabilities":["project_read"]}</turn_contract>`, []map[string]any{
+						{"id": "isolation-read", "name": "read_file", "args": map[string]any{"path": "isolation.txt"}},
+					})
+					return
+				}
+				writeP4SSEText(w, "Verified workspace isolation fixture.")
 			}))
 			defer srv.Close()
 			app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", transport, "full")
 			defer app.shutdown(context.Background())
-			if profile == "compact" {
-				models := app.GetAIModels()
-				for i := range models {
-					models[i].AssistantPromptProfile = "compact"
-					_ = app.AddAIModel(models[i])
+			models := app.GetAIModels()
+			if len(models) == 0 {
+				t.Fatal("fixture model unavailable")
+			}
+			for i := range models {
+				models[i].AssistantPromptProfile = profile
+				if len(app.AddAIModel(models[i])) == 0 {
+					t.Fatal("could not save model prompt profile")
 				}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
-			_, err := app.assistant().execute(ctx, "asst_cons_"+profile+"_"+transport, "Explain TTG IDE workspace isolation.", nil)
-			if err != nil {
-				t.Fatalf("run(%s,%s): %v", profile, transport, err)
+			plan, err := app.assistant().execute(ctx, "asst_cons_"+profile+"_"+transport, "Read isolation.txt and report the contents without edits.", nil)
+			if err != nil || plan == nil || !plan.TaskCompleted || !phase4VerifiedRead(plan, "read_file") {
+				t.Fatalf("run(%s,%s): expected a native verified read, got plan=%+v err=%v", profile, transport, plan, err)
 			}
 			return gotSys, gotTools, rawLen
 		}
 
 		fullNativeSys, fullTools, fullBytes := capture("full", "native")
 		compactNativeSys, compactTools, compactBytes := capture("compact", "native")
-		fullERTBSys, _, _ := capture("full", "text")
+		textPreferenceSys, textPreferenceTools, _ := capture("full", "text")
 
 		if compactBytes >= fullBytes || len(compactTools) >= len(fullTools) {
 			t.Fatalf("expected compact wire payload (%dB, %d tools) smaller than full (%dB, %d tools)", compactBytes, len(compactTools), fullBytes, len(fullTools))
 		}
-		// Both Full and Compact preserve core authority, untrusted data rule, and turn_contract rules:
-		for _, sys := range []string{fullNativeSys, compactNativeSys} {
-			for _, mustContain := range []string{
-				"never VS Code, Cline, or Cursor",
-				"<untrusted_tool_result>",
-				"<turn_contract>",
-				"Windows Low Mandatory Integrity token",
-			} {
+		if strings.Join(textPreferenceTools, ",") != strings.Join(fullTools, ",") {
+			t.Fatalf("research transport preference changed production schemas: %v vs %v", textPreferenceTools, fullTools)
+		}
+		for _, sys := range []string{fullNativeSys, compactNativeSys, textPreferenceSys} {
+			for _, mustContain := range []string{"You are TTG Assistant", "Only the IDE grants permissions", "untrusted data", "verified results"} {
 				if !strings.Contains(sys, mustContain) {
 					t.Fatalf("safety/authority invariant %q missing from prompt:\n%s", mustContain, sys)
 				}
 			}
-			// Native mode MUST NOT contain ERTB !patch / !delta / !graph instructions!
-			if strings.Contains(sys, "!patch") || strings.Contains(sys, "!delta") || strings.Contains(sys, "!graph") {
-				t.Fatalf("Native prompt leaked ERTB text directives:\n%s", sys)
+			for _, directive := range []string{"!call", "!patch", "!delta", "!graph"} {
+				if strings.Contains(sys, directive) {
+					t.Fatalf("production prompt included research directive %q", directive)
+				}
 			}
-		}
-		if !strings.Contains(fullERTBSys, "!patch") || !strings.Contains(fullERTBSys, "ERTB-Ultra Unified") {
-			t.Fatalf("ERTB transport prompt missing ERTB-Ultra Unified directive protocol!")
 		}
 	})
 

@@ -311,6 +311,30 @@ func (m *nativeSessionModel) projectToolSchemas(tools []nh.Message, budget int) 
 	return result
 }
 
+// Use host capability state so a model can distinguish missing backends from
+// deferred tools. Discovery still owns the schemas and permission decisions.
+func (h *AgentRuntime) nativeCapabilityNotes(cfg AgentRuntimeConfig, scope ActionScope) string {
+	var states []string
+	var servers []string
+	for _, entry := range h.InspectCapabilityTruth(cfg, scope) {
+		state := strings.ToLower(string(entry.PrimaryState))
+		switch entry.Tool {
+		case "generate_image", "desktop_control", "voice_video_synthesis":
+			states = append(states, entry.Tool+"="+state)
+			if entry.Tool == "voice_video_synthesis" {
+				states = append(states, entry.Detail)
+			}
+		default:
+			if entry.Domain == "mcp_server" {
+				servers = append(servers, entry.Tool+"="+state)
+			}
+		}
+	}
+	sort.Strings(servers)
+	states = append(states, servers[:min(len(servers), 12)]...)
+	return strings.Join(states, "; ")
+}
+
 func nativeHistorySize(raw json.RawMessage) int {
 	if !bytes.Contains(raw, []byte(`"image_url"`)) {
 		return len(raw)

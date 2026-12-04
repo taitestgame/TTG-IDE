@@ -18,24 +18,41 @@ import (
 	asstDisclosure "ttgide/internal/assistant/disclosure"
 )
 
-func writeSSETextWithUsageAndID(w http.ResponseWriter, chunkID, reqHdrID, content string, pt, ct int, includeUsage bool) {
+func accountingNativeCall(id, name, arguments string) map[string]any {
+	return map[string]any{
+		"index": 0, "id": "native-" + id, "type": "function",
+		"function": map[string]any{"name": name, "arguments": arguments},
+	}
+}
+
+func writeSSETextWithUsageAndID(w http.ResponseWriter, chunkID, reqHdrID, content string, pt, ct int, includeUsage bool, calls ...map[string]any) {
+	reason := "stop"
+	delta := map[string]any{}
+	if len(calls) > 0 {
+		delta["tool_calls"] = calls
+		reason = "tool_calls"
+	}
+	if content != "" {
+		delta["content"] = content
+	}
+
 	if reqHdrID != "" {
 		w.Header().Set("x-request-id", reqHdrID)
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	flusher, _ := w.(http.Flusher)
-	if content != "" {
+	if len(delta) != 0 {
 		p := map[string]any{
 			"id":      chunkID,
-			"choices": []map[string]any{{"index": 0, "delta": map[string]any{"content": content}}},
+			"choices": []map[string]any{{"index": 0, "delta": delta}},
 		}
 		b, _ := json.Marshal(p)
 		fmt.Fprintf(w, "data: %s\n\n", b)
 	}
 	fin := map[string]any{
 		"id":      chunkID,
-		"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+		"choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": reason}},
 	}
 	if includeUsage {
 		fin["usage"] = map[string]any{
@@ -72,9 +89,9 @@ func TestUnifiedAccounting_ParentChildSubagentDedupAndMissingUsage(t *testing.T)
 			switch atomic.AddInt32(&asstTurn, 1) {
 			case 1:
 				w.Header().Set("x-request-id", "hdr-parent-1")
-				writeSSETextWithUsageAndID(w, "chatcmpl-p1", "hdr-parent-1", "<turn_contract>{\"expectation\":\"state_change\",\"capabilities\":[\"project_read\",\"agent_delegation\",\"command_exec\"]}</turn_contract>\n!call ide_control {\"action\":\"run_task\",\"goal\":\"Fix Val in val.go to return 2\",\"wait\":true}", 100, 20, true)
+				writeSSETextWithUsageAndID(w, "chatcmpl-p1", "hdr-parent-1", "<turn_contract>{\"expectation\":\"state_change\",\"capabilities\":[\"project_read\",\"agent_delegation\",\"command_exec\"]}</turn_contract>", 100, 20, true, accountingNativeCall("chatcmpl-p1", "ide_control", `{"action":"run_task","goal":"Fix Val in val.go to return 2","wait":true}`))
 			case 2:
-				writeSSETextWithUsageAndID(w, "chatcmpl-p2", "hdr-parent-2", `!call run_command {"command":"go test ./..."}`, 150, 15, true)
+				writeSSETextWithUsageAndID(w, "chatcmpl-p2", "hdr-parent-2", "", 150, 15, true, accountingNativeCall("chatcmpl-p2", "run_command", `{"command":"go test ./..."}`))
 			default:
 				// Simulate provider omitting usage on final turn -> UsageProvided=false!
 				writeSSETextWithUsageAndID(w, "chatcmpl-p3", "hdr-parent-3", "UNIFIED_ACCOUNTING_VERIFIED", 0, 0, false)
@@ -83,18 +100,18 @@ func TestUnifiedAccounting_ParentChildSubagentDedupAndMissingUsage(t *testing.T)
 		}
 		switch atomic.AddInt32(&codeTurn, 1) {
 		case 1:
-			writeSSETextWithUsageAndID(w, "chatcmpl-c0", "hdr-child-0", `!call read_file {"path":"val.go"}`, 100, 10, true)
+			writeSSETextWithUsageAndID(w, "chatcmpl-c0", "hdr-child-0", "", 100, 10, true, accountingNativeCall("chatcmpl-c0", "read_file", `{"path":"val.go"}`))
 		case 2:
-			writeSSETextWithUsageAndID(w, "chatcmpl-c1", "hdr-child-1", `!call write_file {"path":"val.go","content":"package uacc\n\nfunc Val() int { return 2 }\n"}`, 200, 30, true)
+			writeSSETextWithUsageAndID(w, "chatcmpl-c1", "hdr-child-1", "", 200, 30, true, accountingNativeCall("chatcmpl-c1", "write_file", `{"path":"val.go","content":"package uacc\n\nfunc Val() int { return 2 }\n"}`))
 		case 3:
-			writeSSETextWithUsageAndID(w, "chatcmpl-c2", "hdr-child-2", `!call run_command {"command":"go test ./..."}`, 220, 10, true)
+			writeSSETextWithUsageAndID(w, "chatcmpl-c2", "hdr-child-2", "", 220, 10, true, accountingNativeCall("chatcmpl-c2", "run_command", `{"command":"go test ./..."}`))
 		default:
 			writeSSETextWithUsageAndID(w, "chatcmpl-c3", "hdr-child-3", "Fixed Val to return 2 and verified go test passes.", 240, 20, true)
 		}
 	}))
 	defer srv.Close()
 
-	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 	defer app.shutdown(context.Background())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
@@ -196,16 +213,16 @@ func TestGlobalBudgetEnforcement_StopsParentAndChildAcrossRuntimes(t *testing.T)
 		raw, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(raw), "TTG Assistant") {
 			// Turn 1 uses 150 tokens (below 200 budget) and delegates to Coding Agent
-			writeSSETextWithUsageAndID(w, "c-b1", "hdr-b1", `!call ide_control {"action":"run_task","goal":"Edit app.go","wait":true}`, 130, 20, true)
+			writeSSETextWithUsageAndID(w, "c-b1", "hdr-b1", "", 130, 20, true, accountingNativeCall("c-b1", "ide_control", `{"action":"run_task","goal":"Edit app.go","wait":true}`))
 			return
 		}
 		// Coding Agent turn 1 uses 100 tokens -> root total becomes 250 >= 200 budget!
-		writeSSETextWithUsageAndID(w, "c-b2", "hdr-b2", `!call read_file {"path":"app.go"}`, 80, 20, true)
+		writeSSETextWithUsageAndID(w, "c-b2", "hdr-b2", "", 80, 20, true, accountingNativeCall("c-b2", "read_file", `{"path":"app.go"}`))
 	}))
 	defer srv.Close()
 	_ = os.WriteFile(filepath.Join(ws, "app.go"), []byte("package app\n"), 0644)
 
-	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 	defer app.shutdown(context.Background())
 
 	rootID := "asst_global_budget_1"
@@ -234,7 +251,7 @@ func TestGlobalBudgetEnforcement_StopsParentAndChildAcrossRuntimes(t *testing.T)
 }
 
 // =============================================================================
-// WORKSTREAM 5: Coding Agent Optimization (Malformed !patch Fallback + Varying-Range Read Dedup on HTTP Payload)
+// WORKSTREAM 5: Coding Agent recovery and varying-range read deduplication on the provider wire
 // =============================================================================
 func TestCodingAgentEfficiency_InvalidPatchFallbackAndOutgoingHTTPPayloadDedup(t *testing.T) {
 	ws := t.TempDir()
@@ -251,33 +268,46 @@ func TestCodingAgentEfficiency_InvalidPatchFallbackAndOutgoingHTTPPayloadDedup(t
 		mu.Unlock()
 		switch atomic.AddInt32(&turn, 1) {
 		case 1:
-			writeSSETextWithUsageAndID(w, "e1", "h1", `!call read_file {"path":"eff.go"}`, 100, 10, true)
+			writeSSETextWithUsageAndID(w, "e1", "h1", "", 100, 10, true, accountingNativeCall("e1", "read_file", `{"path":"eff.go"}`))
 		case 2:
-			// Emit malformed !patch (unterminated) -> must get [RECOVERY_HINT] suggesting write_file/edit_file!
-			writeSSETextWithUsageAndID(w, "e2", "h2", "!patch eff.go @L1..L2#bad\nbroken without terminator", 120, 15, true)
+			// Send an invalid native argument frame. It must be rejected before dispatch.
+			writeSSETextWithUsageAndID(w, "e2", "h2", "", 120, 15, true, accountingNativeCall("e2", "edit_file", `[]`))
 		case 3:
 			// Re-read same file with explicit start_line/end_line covering same bytes -> must still deduplicate!
-			writeSSETextWithUsageAndID(w, "e3", "h3", `!call read_file {"path":"eff.go","start_line":1,"end_line":50}`, 130, 12, true)
+			writeSSETextWithUsageAndID(w, "e3", "h3", "", 130, 12, true, accountingNativeCall("e3", "read_file", `{"path":"eff.go","start_line":1,"end_line":50}`))
 		default:
 			writeSSETextWithUsageAndID(w, "e4", "h4", "EFFICIENCY_VERIFIED", 140, 10, true)
 		}
 	}))
 	defer srv.Close()
 
-	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 	defer app.shutdown(context.Background())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_, _ = app.assistant().execute(ctx, "asst_eff_test", "Inspect eff.go", nil)
+	ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("native-schema-regression", []agent.ActionCapability{agent.CapProjectWrite}, []string{"eff.go"}))
+	plan, err := app.assistant().execute(ctx, "asst_eff_test", "Inspect eff.go without changing it.", nil)
+	if err != nil || plan == nil || plan.UnknownOutcome || !strings.Contains(plan.Answer, "EFFICIENCY_VERIFIED") {
+		t.Fatalf("expected recovery and final synthesis, got plan=%+v err=%v", plan, err)
+	}
+	if actual, err := os.ReadFile(filepath.Join(ws, "eff.go")); err != nil || string(actual) != bigContent {
+		t.Fatalf("invalid edit changed the source file: %v", err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	if len(reqBodies) < 4 {
 		t.Fatalf("expected >=4 outgoing HTTP requests, got %d", len(reqBodies))
 	}
-	if !strings.Contains(reqBodies[2], "[RECOVERY_HINT]") || !strings.Contains(reqBodies[2], "write_file") {
-		t.Fatalf("expected [RECOVERY_HINT] suggesting write_file/edit_file after malformed !patch on turn 2")
+	if !strings.Contains(reqBodies[2], "Your previous response was incomplete or malformed") ||
+		!strings.Contains(reqBodies[2], "valid JSON arguments and all required fields") {
+		t.Fatal("expected the native protocol repair request after malformed edit arguments")
+	}
+	for _, call := range plan.ToolCalls {
+		if call.Name == "edit_file" {
+			t.Fatal("malformed native edit reached the execution broker")
+		}
 	}
 	if !strings.Contains(reqBodies[3], "[UNCHANGED_TOOL_RESULT") {
 		t.Fatalf("expected varying-range identical read_file to collapse to [UNCHANGED_TOOL_RESULT] in outgoing HTTP payload")
@@ -302,24 +332,24 @@ func TestBlockers_ExperimentReconcilerSubagentEmptyRecoveryAndSkillDisclosure(t 
 			body := string(raw)
 			switch atomic.AddInt32(&turn, 1) {
 			case 1:
-				writeSSETextWithUsageAndID(w, "r0", "hr0", "<turn_contract>{\"expectation\":\"inspection_report\",\"capabilities\":[\"project_read\",\"command_exec\"]}</turn_contract>\n!call tool_describe {\"names\":[\"experiment_run_controlled\"]}", 100, 15, true)
+				writeSSETextWithUsageAndID(w, "r0", "hr0", "<turn_contract>{\"expectation\":\"inspection_report\",\"capabilities\":[\"project_read\",\"command_exec\"]}</turn_contract>", 100, 15, true, accountingNativeCall("r0", "tool_describe", `{"names":["experiment_run_controlled"]}`))
 			case 2:
 				// Deliberately pass disallowed target_file to trigger CANDIDATE_POLICY_REJECTED!
-				writeSSETextWithUsageAndID(w, "r1", "hr1", `!call experiment_run_controlled {"objective":"test policy rejection","target_file":"nonexistent_outside.go","arm_a_source":"package x"}`, 100, 20, true)
+				writeSSETextWithUsageAndID(w, "r1", "hr1", "", 100, 20, true, accountingNativeCall("r1", "experiment_run_controlled", `{"objective":"test policy rejection","target_file":"nonexistent_outside.go","arm_a_source":"package x"}`))
 			case 3:
 				if strings.Contains(body, "UNKNOWN_OUTCOME: mutating tool") {
 					writeSSETextWithUsageAndID(w, "r2", "hr2", "FAILED_GOT_UNKNOWN_OUTCOME", 100, 10, true)
 					return
 				}
 				// Recover by omitting invalid candidate source to run baseline controlled oracle cleanly!
-				writeSSETextWithUsageAndID(w, "r2", "hr2", `!call experiment_run_controlled {"objective":"run clean baseline experiment"}`, 120, 20, true)
+				writeSSETextWithUsageAndID(w, "r2", "hr2", "", 120, 20, true, accountingNativeCall("r2", "experiment_run_controlled", `{"objective":"run clean baseline experiment"}`))
 			default:
 				writeSSETextWithUsageAndID(w, "r3", "hr3", "EXPERIMENT_RECONCILED_AND_RECOVERED", 130, 15, true)
 			}
 		}))
 		defer srv.Close()
 
-		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 		defer app.shutdown(context.Background())
 
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -330,7 +360,7 @@ func TestBlockers_ExperimentReconcilerSubagentEmptyRecoveryAndSkillDisclosure(t 
 		}
 	})
 
-	t.Run("SubagentERTBEmptyOrProtocolErrorRecoversAndRollsUpUsage", func(t *testing.T) {
+	t.Run("NativeSubagentEmptyResponseRecoversAndRollsUpUsage", func(t *testing.T) {
 		ws := t.TempDir()
 		_ = os.WriteFile(filepath.Join(ws, "cache.go"), []byte("package app\n\nconst MaxCacheEntries = 512\n"), 0644)
 
@@ -341,10 +371,10 @@ func TestBlockers_ExperimentReconcilerSubagentEmptyRecoveryAndSkillDisclosure(t 
 			if !strings.Contains(body, "TTG Assistant") {
 				switch atomic.AddInt32(&subTurn, 1) {
 				case 1:
-					// Simulate ERTB empty/stripped response on Turn 1 of subagent!
+					// Simulate a native provider stopping before emitting content or a tool call.
 					writeSSETextWithUsageAndID(w, "s1", "hs1", "", 80, 15, true)
 				case 2:
-					writeSSETextWithUsageAndID(w, "s2", "hs2", `!call read_file {"path":"cache.go"}`, 100, 12, true)
+					writeSSETextWithUsageAndID(w, "s2", "hs2", "", 100, 12, true, accountingNativeCall("s2", "read_file", `{"path":"cache.go"}`))
 				default:
 					writeSSETextWithUsageAndID(w, "s3", "hs3", "MaxCacheEntries = 512", 120, 10, true)
 				}
@@ -352,9 +382,9 @@ func TestBlockers_ExperimentReconcilerSubagentEmptyRecoveryAndSkillDisclosure(t 
 			}
 			switch atomic.AddInt32(&parentTurn, 1) {
 			case 1:
-				writeSSETextWithUsageAndID(w, "p0", "hp0", "<turn_contract>{\"expectation\":\"inspection_report\",\"capabilities\":[\"project_read\",\"agent_delegation\"]}</turn_contract>\n!call tool_describe {\"names\":[\"spawn_subagent\"]}", 100, 15, true)
+				writeSSETextWithUsageAndID(w, "p0", "hp0", "<turn_contract>{\"expectation\":\"inspection_report\",\"capabilities\":[\"project_read\",\"agent_delegation\"]}</turn_contract>", 100, 15, true, accountingNativeCall("p0", "tool_describe", `{"names":["spawn_subagent"]}`))
 			case 2:
-				writeSSETextWithUsageAndID(w, "p1", "hp1", `!call spawn_subagent {"tasks":[{"task":"Inspect cache.go and report MaxCacheEntries"}]}`, 100, 20, true)
+				writeSSETextWithUsageAndID(w, "p1", "hp1", "", 100, 20, true, accountingNativeCall("p1", "spawn_subagent", `{"tasks":[{"task":"Inspect cache.go and report MaxCacheEntries"}]}`))
 			default:
 				if strings.Contains(body, "512") {
 					writeSSETextWithUsageAndID(w, "p2", "hp2", "SUBAGENT_RECOVERED_512", 150, 15, true)
@@ -365,7 +395,7 @@ func TestBlockers_ExperimentReconcilerSubagentEmptyRecoveryAndSkillDisclosure(t 
 		}))
 		defer srv.Close()
 
-		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "text", "full")
+		app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
 		defer app.shutdown(context.Background())
 
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
