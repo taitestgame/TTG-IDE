@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -120,11 +121,24 @@ func TestChromeControllerGracefulCloseWindows(t *testing.T) {
 	if browser == nil || browser.socket == "" {
 		t.Fatal("the controller did not verify its browser process and DevTools endpoint")
 	}
+	defer func() {
+		exitCode := -1
+		select {
+		case <-browser.done:
+			exitCode = browser.cmd.ProcessState.ExitCode()
+		default:
+		}
+		t.Logf("owned PID=%d exit=%d mode=%s Browser.close=%v job_attachment=%v",
+			browser.cmd.Process.Pid, exitCode, browser.shutdown, browser.closeErr, browser.jobErr)
+	}()
 	if err := controller.Close(); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-browser.done:
+		if browser.shutdown != "graceful" && browser.shutdown != "already_exited" {
+			t.Fatalf("dedicated browser did not exit gracefully: %s", browser.shutdown)
+		}
 		if !browser.cmd.ProcessState.Success() {
 			t.Fatalf("the dedicated browser needed forced shutdown: %v", browser.cmd.ProcessState)
 		}
@@ -132,4 +146,35 @@ func TestChromeControllerGracefulCloseWindows(t *testing.T) {
 		t.Fatal("the dedicated browser process survived Close")
 	}
 	t.Log("Chrome CDP read isolated tabs and closed its owned browser with exit code 0")
+}
+
+func TestChromeControllerForcedCloseOwnedWindowsProcess(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows process handles")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(executable, "-test.run=^TestChromeLifecycleProcessProbe$")
+	cmd.Env = append(os.Environ(), "TTG_CHROME_WAIT_PROBE=1")
+	browser, err := startChrome(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := browser.close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("owned PID=%d exit=%d mode=%s job_attachment=%v wait=%v",
+		cmd.Process.Pid, cmd.ProcessState.ExitCode(), browser.shutdown, browser.jobErr, browser.waitErr)
+	if browser.shutdown != "forced_cleanup" || cmd.ProcessState.Success() {
+		t.Fatalf("expected forced cleanup and a nonzero exit code: mode=%s state=%s", browser.shutdown, cmd.ProcessState)
+	}
+}
+
+func TestChromeLifecycleProcessProbe(t *testing.T) {
+	if os.Getenv("TTG_CHROME_WAIT_PROBE") != "1" {
+		t.Skip("subprocess for Windows cleanup regression")
+	}
+	time.Sleep(45 * time.Second)
 }

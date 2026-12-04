@@ -74,6 +74,14 @@ func AttachProcessJob(pid int) (*ProcessJobHandle, error) {
 	return &ProcessJobHandle{handle: job}, nil
 }
 
+// Terminate stops every process in the job while keeping the ownership handle open.
+func (j *ProcessJobHandle) Terminate() error {
+	if j == nil || j.handle == 0 {
+		return nil
+	}
+	return windows.TerminateJobObject(j.handle, 1)
+}
+
 // TerminateAndClose forcefully terminates every process in the job tree and closes the job handle.
 func (j *ProcessJobHandle) TerminateAndClose() error {
 	if j == nil || j.handle == 0 {

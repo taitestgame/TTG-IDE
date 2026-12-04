@@ -566,6 +566,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			}
 		}
 		var checkpointMu sync.Mutex
+		ownsCheckpoint := resumed != nil
 		if resumed != nil {
 			snap.NativeSeq = resumed.ContextSnapshot.NativeSeq
 			snap.Turn = turnOffset
@@ -578,9 +579,13 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			before.Status = TaskStateResuming
 			before.UsedRequests, before.UsedTokens = usedReq+requests, usedTok+int(tokens)
 			before.ReservedRequests, before.ReservedTokens = reservedRequests, int(reservedTokens)
-			return h.saveResumableCheckpointWithSnapshot(before)
+			if err := h.saveResumableCheckpointWithSnapshot(before); err != nil {
+				return err
+			}
+			ownsCheckpoint = true
+			return nil
 		}
-		snapshot := func(state string, seq, turn int) error {
+		snapshot := func(state, reason string, seq, turn int) error {
 			r, t := budget.Snapshot()
 			checkpointMu.Lock()
 			defer checkpointMu.Unlock()
@@ -591,18 +596,23 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			snap.UsedTokens = usedTok + int(t)
 			snap.ExecutedToolCalls = plan.ToolCalls
 			snap.Status = state
-			return h.saveResumableCheckpointWithSnapshot(snap)
+			snap.LastError = reason
+			if err := h.saveResumableCheckpointWithSnapshot(snap); err != nil {
+				return err
+			}
+			ownsCheckpoint = true
+			return nil
 		}
 		savedInterruption := false
 		core.Checkpoint.AfterBatch = func(seq, turn int) error {
-			if err := snapshot(TaskStateResuming, seq, turn); err != nil {
+			if err := snapshot(TaskStateResuming, "", seq, turn); err != nil {
 				return err
 			}
 			if hook != nil {
 				hook(turnOffset+turn, taskID)
 			}
 			if ctx.Err() != nil {
-				if e := snapshot(TaskStateInterrupted, seq, turn); e != nil {
+				if e := snapshot(TaskStateInterrupted, "INTERRUPTED", seq, turn); e != nil {
 					return e
 				}
 				savedInterruption = true
@@ -611,11 +621,18 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			return nil
 		}
 		defer func() {
+			checkpointMu.Lock()
+			owned := ownsCheckpoint
+			checkpointMu.Unlock()
+			if !owned {
+				return
+			}
 			state := TaskStateFailed
+			var rateLimit *providerRateLimitError
 			switch {
 			case resultPlan != nil && resultPlan.UnknownOutcome:
 				state = TaskStateUnknownOutcome
-			case resultPlan != nil && ctx.Err() != nil && errors.Is(runErr, ctx.Err()):
+			case ctx.Err() != nil && errors.Is(runErr, ctx.Err()):
 				if savedInterruption {
 					return
 				}
@@ -623,17 +640,35 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 				// the last completed batch. Close our fenced lease using the
 				// persisted batch boundary and settled model usage.
 				state = TaskStateInterrupted
+			case errors.As(runErr, &rateLimit) || resultPlan != nil && resultPlan.StopReason == "PROVIDER_RATE_LIMITED":
+				state = TaskStateProviderRateLimited
+			case errors.Is(runErr, nh.ErrBudget):
+				state = TaskStateBudgetExhausted
 			case runErr != nil:
-				return
+				// Preserve the terminal failure and release the owned lease.
 			case resultPlan != nil && resultPlan.TaskCompleted && resultPlan.StopReason == "":
 				state = TaskStateCompleted
 			case resultPlan != nil && resultPlan.StopReason == StopResearchBudget:
 				state = TaskStateBudgetExhausted
-			case resultPlan != nil && resultPlan.StopReason != "" && resultPlan.StopReason != "REQUIRED_EVIDENCE_MISSING":
+			case resultPlan != nil && resultPlan.TaskStatus == "ANSWERED":
+				state = TaskStateAnswered
+			case resultPlan != nil && resultPlan.StopReason == "TASK_DEADLINE":
 				state = TaskStateInterrupted
 			}
-			if e := snapshot(state, 0, 0); e != nil {
+			reason := ""
+			if runErr != nil {
+				reason = state
+			}
+			if resultPlan != nil && resultPlan.StopReason != "" {
+				reason = string(resultPlan.StopReason)
+			}
+			if e := snapshot(state, reason, 0, 0); e != nil {
 				runErr = errors.Join(runErr, e)
+				// A failed write leaves the lease owned by this run. Retry
+				// the checkpoint only, never model or tool execution.
+				if retryErr := snapshot(state, reason, 0, 0); retryErr != nil {
+					runErr = errors.Join(runErr, retryErr)
+				}
 			}
 		}()
 	}
@@ -936,9 +971,6 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		contract.RequiresAction = contract.RequiresAction || isActionRequiredInContext(ctx)
 		inspection := contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
-		if contract.Expectation == ExpectationDefault && !contract.RequiresAction && len(plan.ToolCalls) == 0 {
-			plan.TaskCompleted = true
-		}
 		if inherited || model.proposal != nil || contract.RequiresAction {
 			plan.CompletionContract = &contract
 		}
@@ -947,10 +979,6 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			if call.Receipt != nil {
 				receipts = append(receipts, *call.Receipt)
 			}
-		}
-		if contract.Expectation == ExpectationDirectAnswer && !contract.RequiresAction && len(receipts) == 0 {
-			// A call rejected before dispatch leaves a direct answer tool-free.
-			plan.TaskCompleted = true
 		}
 		if contract.RequiresStateMutation || !plan.TaskCompleted && auth.HasExplicitTaskGrant {
 			plan.TaskCompleted = verifiedNativeStateChange(contract, scope, receipts)

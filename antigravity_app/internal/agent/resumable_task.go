@@ -18,6 +18,7 @@ import (
 	"time"
 	"ttgide/internal/capabilities"
 	"ttgide/internal/logger"
+	nh "ttgide/internal/nextharness"
 )
 
 // ResumeApprovalGrant is minted ONLY by the trusted Go host binding after validating
@@ -215,11 +216,31 @@ func (h *AgentRuntime) resumeNativeCheckpoint(ctx context.Context, rm *Resumable
 	}
 	resumeCtx = context.WithValue(resumeCtx, cronRuntimeConfigContextKey{}, cloneRuntimeConfig(cfg))
 	plan, execErr := RunNativeSession(resumeCtx, store.conn, h, leasedTask.SessionID, sysPrompt, leasedTask.Objective, verifyCmd, targetFiles, cfg)
-	// Reload latest durable task state from SQLite
-	latestTask := leasedTask
-	if rm.store != nil {
-		if fresh, gErr := rm.store.GetTask(taskID); gErr == nil {
-			latestTask = fresh
+	latestTask, loadErr := store.GetTask(taskID)
+	if loadErr != nil {
+		return plan, leasedTask, errors.Join(execErr, loadErr)
+	}
+	// A startup failure can happen before Native installs its finalizer.
+	// Only release the exact acquired lease when no checkpoint has advanced it.
+	if execErr != nil && latestTask.Status == TaskStateResuming &&
+		latestTask.FencingToken == leasedTask.FencingToken && latestTask.LeaseInstanceID == leasedTask.LeaseInstanceID {
+		latestTask.Status = TaskStateFailed
+		switch {
+		case errors.Is(execErr, nh.ErrBudget):
+			latestTask.Status = TaskStateBudgetExhausted
+		case errors.Is(execErr, context.Canceled), errors.Is(execErr, context.DeadlineExceeded):
+			latestTask.Status = TaskStateInterrupted
+		}
+		latestTask.LastError = latestTask.Status
+		latestTask.LeaseOwnerPID = 0
+		latestTask.LeaseInstanceID = ""
+		latestTask.LeaseAcquiredAt = time.Time{}
+		latestTask.FencingToken++
+		latestTask.UpdatedAt = time.Now().UTC()
+		latestTask.AppendJournal("LEASE_RELEASED_STARTUP_FAILURE", "", "", latestTask.Status)
+		latestTask.Checksum = computeTaskChecksum(latestTask)
+		if saveErr := store.SaveTaskCAS(latestTask, leasedTask.FencingToken); saveErr != nil {
+			return plan, leasedTask, errors.Join(execErr, saveErr)
 		}
 	}
 	return plan, latestTask, execErr
@@ -749,6 +770,8 @@ func newLeaseInstanceID(pid int) string {
 // Resumable task lifecycle states (mapped conservatively to existing TTG outcomes).
 const (
 	TaskStateCompleted               = "COMPLETED"
+	TaskStateAnswered                = "ANSWERED"
+	TaskStateProviderRateLimited     = "PROVIDER_RATE_LIMITED"
 	TaskStatePaused                  = "PAUSED"
 	TaskStateInterrupted             = "INTERRUPTED"
 	TaskStateResuming                = "RESUMING"
@@ -1339,7 +1362,7 @@ func (rm *ResumableManager) PlanRecovery(taskID, currentSourceFingerprint string
 	}
 
 	// Terminal states or an active cross-process RESUMING lease cannot be resumed concurrently
-	if task.Status == TaskStateCompleted || task.Status == TaskStateCanceled {
+	if task.Status == TaskStateCompleted || task.Status == TaskStateAnswered || task.Status == TaskStateCanceled {
 		plan.Eligibility = EligibilityNotResumable
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf("TASK_TERMINAL_%s: resume disabled", task.Status))
 		plan.ReconcileDurationMS = time.Since(start).Milliseconds()
@@ -2093,7 +2116,7 @@ func (rm *ResumableManager) PauseTask(taskID, reason string) (ResumableTask, err
 	if err != nil {
 		return ResumableTask{}, err
 	}
-	if task.Status == TaskStateCompleted || task.Status == TaskStateCanceled {
+	if task.Status == TaskStateCompleted || task.Status == TaskStateAnswered || task.Status == TaskStateCanceled {
 		return task, fmt.Errorf("TASK_TERMINAL_%s: cannot pause", task.Status)
 	}
 	if task.Status == TaskStateResuming {
@@ -2165,7 +2188,7 @@ func (rm *ResumableManager) RecordBudgetUsage(taskID string, addTokens, addReque
 		task.Budget = &TaskBudgetState{}
 	}
 	task.Budget.Accumulate(addTokens, addRequests, addCostUSD)
-	if task.Budget.IsExhausted() && task.Status != TaskStateCompleted && task.Status != TaskStateCanceled {
+	if task.Budget.IsExhausted() && task.Status != TaskStateCompleted && task.Status != TaskStateAnswered && task.Status != TaskStateCanceled {
 		task.Status = TaskStateBudgetExhausted
 		task.RecoveryEligibility = EligibilityBlockedBudgetExhausted
 		task.AppendJournal("BUDGET_EXHAUSTED", "", "", fmt.Sprintf("used_tokens=%d/%d used_req=%d/%d", task.Budget.UsedTokens, task.Budget.MaxTokens, task.Budget.UsedRequests, task.Budget.MaxRequests))

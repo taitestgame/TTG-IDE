@@ -462,6 +462,19 @@ func TestNativeCheckpointRequiresVerificationBeforeCompletion(t *testing.T) {
 }
 
 func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {
+	for _, startupFailure := range []bool{false, true} {
+		name := "restart-and-resume"
+		if startupFailure {
+			name = "pre-Core-startup-failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			testNativeResumeAfterRecoverableFailure(t, startupFailure)
+		})
+	}
+}
+
+func testNativeResumeAfterRecoverableFailure(t *testing.T, startupFailure bool) {
+	t.Helper()
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "result.txt"), []byte("Result: DUNE-84\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -479,7 +492,11 @@ func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
-	defer app.shutdown(context.Background())
+	defer func() {
+		if app != nil {
+			app.shutdown(context.Background())
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ctx = agent.WithActionScope(ctx, agent.NewActionScope("native read-only replay", []agent.EffectKind{agent.EffectRead}, nil, ws))
@@ -500,6 +517,26 @@ func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {
 	if err != nil || !recovery.CanResumeAutomatically || len(recovery.SafePendingSteps) != 0 {
 		t.Fatalf("a recorded failed read must not block resume: %#v %v", recovery, err)
 	}
+	cfg := app.agentRuntime.GetConfig()
+	if startupFailure {
+		cfg.HarnessProfile = "invalid-fixture-profile"
+		app.agentRuntime.SetConfig(cfg)
+		failed, runErr := app.ResumeTaskSafe(taskID, fingerprint, recovery.FencingToken)
+		if runErr == nil || !strings.Contains(runErr.Error(), "unknown Harness profile") ||
+			failed.Status != agent.TaskStateFailed || failed.LeaseInstanceID != "" || failed.LeaseOwnerPID != 0 ||
+			failed.FencingToken <= recovery.FencingToken || requests.Load() != 2 ||
+			len(failed.Receipts) == 0 || failed.ContextSnapshot == nil {
+			t.Fatalf("startup failure must release just its own lease: %+v requests=%d err=%v", failed, requests.Load(), runErr)
+		}
+		return
+	}
+	app.shutdown(context.Background())
+	app = NewApp()
+	if err := app.SetWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+	app.agentRuntime.SetConfig(cfg)
+	app.agentRuntime.SetPermissionMode("full")
 	resumed, err := app.ResumeTaskSafe(taskID, fingerprint, recovery.FencingToken)
 	if err != nil || resumed.Status != agent.TaskStateCompleted || requests.Load() != 3 {
 		t.Fatalf("expected one synthesis request and no replay: status=%s requests=%d err=%v", resumed.Status, requests.Load(), err)
@@ -555,6 +592,62 @@ func TestNativeCancellationDuringResponseReleasesCheckpointLease(t *testing.T) {
 	}
 }
 
+func TestNativeProviderExitReleasesCheckpointLease(t *testing.T) {
+	cases := []struct {
+		name       string
+		httpStatus int
+		readFirst  bool
+		state      string
+	}{
+		{"rate-limit-first", http.StatusTooManyRequests, false, agent.TaskStateProviderRateLimited},
+		{"rate-limit-after-read", http.StatusTooManyRequests, true, agent.TaskStateProviderRateLimited},
+		{"bad-request", http.StatusBadRequest, false, agent.TaskStateFailed},
+		{"server-error", http.StatusInternalServerError, false, agent.TaskStateFailed},
+		{"answered-after-read", http.StatusOK, true, agent.TaskStateAnswered},
+		{"answered-without-tools", http.StatusOK, false, agent.TaskStateAnswered},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws := t.TempDir()
+			if err := os.WriteFile(filepath.Join(ws, "result.txt"), []byte("DUNE-84\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 && tc.readFirst {
+					writeSSENativeToolCall(w, "read", "read_file", map[string]any{"path": "result.txt"})
+					return
+				}
+				if tc.httpStatus == http.StatusOK {
+					writeSSEChunks(w, []string{"DUNE-84"})
+					return
+				}
+				http.Error(w, "fixture provider rejection", tc.httpStatus)
+			}))
+			defer srv.Close()
+			app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+			defer app.shutdown(context.Background())
+			ctx := agent.WithActionScope(context.Background(), agent.NewActionScope("read-only", []agent.EffectKind{agent.EffectRead}, nil, ws))
+			plan, runErr := app.triggerAgent(ctx, "sess_native_provider_exit", "What identifier is listed?", "", nil)
+			tasks, err := app.ListResumableTasks()
+			if err != nil || len(tasks) != 1 {
+				t.Fatalf("missing checkpoint: count=%d error=%v (run error %v)", len(tasks), err, runErr)
+			}
+			task := tasks[0]
+			if task.Status != tc.state || task.LeaseInstanceID != "" || task.LeaseOwnerPID != 0 ||
+				task.Budget == nil || task.Budget.UsedRequests != int(requests.Load()) || task.Budget.ReservedRequests != 0 {
+				t.Fatalf("wrong terminal state or accounting: state=%s lease=%q budget=%+v (run error %v)", task.Status, task.LeaseInstanceID, task.Budget, runErr)
+			}
+			if tc.readFirst && len(task.Receipts) != 1 {
+				t.Fatalf("lost verified read: %+v", task.Receipts)
+			}
+			if tc.state == agent.TaskStateAnswered && (plan == nil || plan.TaskCompleted || plan.TaskStatus != "ANSWERED") {
+				t.Fatalf("ordinary answer must not certify task completion: %+v", plan)
+			}
+		})
+	}
+}
+
 func TestNativeVibeBindingUsesExistingTaskApproval(t *testing.T) {
 	for _, allow := range []bool{true, false} {
 		name := "denied"
@@ -604,5 +697,61 @@ func TestNativeVibeBindingUsesExistingTaskApproval(t *testing.T) {
 				t.Fatalf("approval widened the target boundary: %v", err)
 			}
 		})
+	}
+}
+
+func TestNativeTerminalCheckpointRetriesOnlyPersistence(t *testing.T) {
+	ws := t.TempDir()
+	var requests atomic.Int32
+	var pendingFault atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		pendingFault.Store(true)
+		writeSSEChunks(w, []string{"The identifier is DUNE-84."})
+	}))
+	defer srv.Close()
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	rm, release, err := app.resumableManager()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var faults atomic.Int32
+	rm.SetPersistFault(func() error {
+		if pendingFault.Swap(false) {
+			faults.Add(1)
+			return errors.New("fixture terminal checkpoint write failed")
+		}
+		return nil
+	})
+	app.agentRuntime.SetResumableManager(rm)
+	release()
+	ctx := agent.WithActionScope(context.Background(), agent.NewActionScope("read-only", []agent.EffectKind{agent.EffectRead}, nil, ws))
+	_, err = app.triggerAgent(ctx, "sess_native_terminal_persist", "What does the identifier mean?", "", nil)
+	if err == nil || !strings.Contains(err.Error(), "CHECKPOINT_PERSIST_FAILED") || requests.Load() != 1 || faults.Load() != 1 {
+		t.Fatalf("expected a visible persistence fault without model replay: requests=%d faults=%d error=%v", requests.Load(), faults.Load(), err)
+	}
+	tasks, err := app.ListResumableTasks()
+	if err != nil || len(tasks) != 1 || tasks[0].Status != agent.TaskStateAnswered ||
+		tasks[0].LeaseInstanceID != "" || tasks[0].LeaseOwnerPID != 0 ||
+		tasks[0].Budget == nil || tasks[0].Budget.UsedRequests != 1 || tasks[0].Budget.ReservedRequests != 0 {
+		t.Fatalf("terminal CAS did not settle the original attempt: %+v %v", tasks, err)
+	}
+}
+
+func TestNativeProviderDNSFailureReleasesCheckpointLease(t *testing.T) {
+	ws := t.TempDir()
+	app := bootScriptedHardeningApp(t, ws, "http://ttg-native-checkpoint.invalid/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	ctx := agent.WithActionScope(context.Background(), agent.NewActionScope("read-only", []agent.EffectKind{agent.EffectRead}, nil, ws))
+	_, err := app.triggerAgent(ctx, "sess_native_dns_failure", "What identifier is listed?", "", nil)
+	if err == nil || !strings.Contains(err.Error(), "lookup ") {
+		t.Fatalf("expected the DNS lookup to fail: %v", err)
+	}
+	tasks, err := app.ListResumableTasks()
+	if err != nil || len(tasks) != 1 || tasks[0].Status != agent.TaskStateFailed ||
+		tasks[0].LeaseInstanceID != "" || tasks[0].LeaseOwnerPID != 0 ||
+		tasks[0].Budget == nil || tasks[0].Budget.ReservedRequests != 0 {
+		t.Fatalf("DNS failure left a reservation or lease behind: %+v %v", tasks, err)
 	}
 }

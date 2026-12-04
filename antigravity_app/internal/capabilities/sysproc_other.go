@@ -21,6 +21,8 @@ type ProcessJobHandle struct {
 	pid int
 }
 
+func (j *ProcessJobHandle) Terminate() error { return nil }
+
 func AttachProcessJob(pid int) (*ProcessJobHandle, error) {
 	if pid <= 0 {
 		return nil, fmt.Errorf("invalid pid %d", pid)

@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 	"ttgide/internal/capabilities"
+	"ttgide/internal/logger"
 	"unicode"
 )
 
@@ -62,20 +63,26 @@ func (c *ChromeController) closeLocked() error {
 	clear(c.sessionTargets)
 	c.baseURL = ""
 	if c.browser != nil {
-		if err := c.browser.close(); err != nil {
+		err := c.browser.close()
+		if c.browser.shutdown == "survived" {
 			return err
 		}
 		c.browser = nil
+		return err
 	}
 	return nil
 }
 
 type chromeProcess struct {
-	cmd    *exec.Cmd
-	done   chan struct{}
-	job    *capabilities.ProcessJobHandle
-	client *cdpClient
-	socket string
+	cmd      *exec.Cmd
+	done     chan struct{}
+	job      *capabilities.ProcessJobHandle
+	client   *cdpClient
+	socket   string
+	waitErr  error
+	jobErr   error
+	closeErr error
+	shutdown string
 }
 
 func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
@@ -86,46 +93,70 @@ func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
 	if runtime.GOOS == "windows" {
 		// Some hosts already constrain process jobs. The original process
 		// handle still lets us stop the browser we launched on those hosts.
-		browser.job, _ = capabilities.AttachProcessJob(cmd.Process.Pid)
+		browser.job, browser.jobErr = capabilities.AttachProcessJob(cmd.Process.Pid)
+		if browser.jobErr != nil {
+			logger.Log("WARN", "Chrome", fmt.Sprintf("Owned process %d job attachment failed: %v", cmd.Process.Pid, browser.jobErr))
+		}
 	}
 	go func() {
-		_ = cmd.Wait()
+		browser.waitErr = cmd.Wait()
 		close(browser.done)
 	}()
 	return browser, nil
 }
 
 func (b *chromeProcess) close() error {
-	defer b.job.Close()
+	finish := func(mode string) error {
+		b.shutdown = mode
+		exitCode := b.cmd.ProcessState.ExitCode()
+		jobClose := b.job.Close()
+		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d shutdown=%s exit=%d wait=%v CDP=%v job_close=%v",
+			b.cmd.Process.Pid, mode, exitCode, b.waitErr, b.closeErr, jobClose))
+		return jobClose
+	}
 	select {
 	case <-b.done:
-		return nil
+		return finish("already_exited")
 	default:
 	}
 	if b.socket != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = b.client.call(ctx, b.socket, "Browser.close", map[string]any{})
+		_, b.closeErr = b.client.call(ctx, b.socket, "Browser.close", map[string]any{})
 		cancel()
 		b.socket = ""
+		logger.Log("INFO", "Chrome", fmt.Sprintf("Owned process %d Browser.close acknowledged=%t error=%v",
+			b.cmd.Process.Pid, b.closeErr == nil, b.closeErr))
 		// Chrome acknowledges CDP before it finishes shutting down. Wait
 		// for its profile writes before escalating to process termination.
 		grace := time.NewTimer(20 * time.Second)
 		defer grace.Stop()
 		select {
 		case <-b.done:
-			return nil
+			return finish("graceful")
 		case <-grace.C:
 		}
 	}
-	jobErr := b.job.TerminateAndClose()
-	processErr := b.cmd.Process.Kill()
+	// Use one ownership handle. Terminating the job and then terminating its
+	// root races Windows process teardown and can return ACCESS_DENIED.
+	var forceErr error
+	if b.job != nil {
+		forceErr = b.job.Terminate()
+	} else {
+		forceErr = b.cmd.Process.Kill()
+	}
+	logger.Log("WARN", "Chrome", fmt.Sprintf("Escalated owned process %d shutdown with job=%t error=%v",
+		b.cmd.Process.Pid, b.job != nil, forceErr))
 	forced := time.NewTimer(12 * time.Second)
 	defer forced.Stop()
 	select {
 	case <-b.done:
-		return nil
+		return finish("forced_cleanup")
 	case <-forced.C:
-		return fmt.Errorf("owned Chrome process did not exit: %w", errors.Join(context.DeadlineExceeded, jobErr, processErr))
+		b.shutdown = "survived"
+		err := fmt.Errorf("owned Chrome process %d did not exit: %w", b.cmd.Process.Pid,
+			errors.Join(context.DeadlineExceeded, b.jobErr, b.closeErr, forceErr))
+		logger.Log("ERROR", "Chrome", err.Error())
+		return err
 	}
 }
 
