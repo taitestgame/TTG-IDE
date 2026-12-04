@@ -51,7 +51,9 @@ func TestChromeControllerCloseDetachesExternalCDP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	controller.Close()
+	if err := controller.Close(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-disconnected:
 	case <-ctx.Done():
@@ -91,20 +93,21 @@ func TestChromeControllerGracefulCloseWindows(t *testing.T) {
 	if _, err := controller.Control(ctx, controller.workspaceRoot, "first", "new_tab", map[string]any{"url": server.URL}); err != nil {
 		t.Fatal(err)
 	}
-	var snapshot string
-	for range 10 {
-		var err error
-		snapshot, err = controller.Control(ctx, controller.workspaceRoot, "first", "snapshot", nil)
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		snapshot, err := controller.Control(ctx, controller.workspaceRoot, "first", "snapshot", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(snapshot, "TTG_BROWSER_CLOSE_PROBE") {
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
-	}
-	if !strings.Contains(snapshot, "TTG_BROWSER_CLOSE_PROBE") {
-		t.Fatal("the dedicated browser did not return the probe DOM")
+		select {
+		case <-ctx.Done():
+			t.Fatal("the dedicated browser did not return the probe DOM before the deadline")
+		case <-ticker.C:
+		}
 	}
 	if _, err := controller.Control(ctx, controller.workspaceRoot, "second", "new_tab", map[string]any{"url": "about:blank"}); err != nil {
 		t.Fatal(err)
@@ -117,7 +120,9 @@ func TestChromeControllerGracefulCloseWindows(t *testing.T) {
 	if browser == nil || browser.socket == "" {
 		t.Fatal("the controller did not verify its browser process and DevTools endpoint")
 	}
-	controller.Close()
+	if err := controller.Close(); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-browser.done:
 		if !browser.cmd.ProcessState.Success() {

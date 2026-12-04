@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/gorilla/websocket"
 	"net/http"
@@ -46,13 +47,13 @@ func NewChromeController(profileDir, workspaceRoot string) *ChromeController {
 	return &ChromeController{profileDir: profileDir, workspaceRoot: workspaceRoot, sessionTargets: make(map[string]string)}
 }
 
-func (c *ChromeController) Close() {
+func (c *ChromeController) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.closeLocked()
+	return c.closeLocked()
 }
 
-func (c *ChromeController) closeLocked() {
+func (c *ChromeController) closeLocked() error {
 	c.generation++
 	if c.session != nil {
 		c.session.Close()
@@ -61,9 +62,12 @@ func (c *ChromeController) closeLocked() {
 	clear(c.sessionTargets)
 	c.baseURL = ""
 	if c.browser != nil {
-		c.browser.close()
+		if err := c.browser.close(); err != nil {
+			return err
+		}
 		c.browser = nil
 	}
+	return nil
 }
 
 type chromeProcess struct {
@@ -91,32 +95,37 @@ func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
 	return browser, nil
 }
 
-func (b *chromeProcess) close() {
+func (b *chromeProcess) close() error {
 	defer b.job.Close()
 	select {
 	case <-b.done:
-		return
+		return nil
 	default:
 	}
 	if b.socket != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_, _ = b.client.call(ctx, b.socket, "Browser.close", map[string]any{})
 		cancel()
-		grace := time.NewTimer(8 * time.Second)
+		b.socket = ""
+		// Chrome acknowledges CDP before it finishes shutting down. Wait
+		// for its profile writes before escalating to process termination.
+		grace := time.NewTimer(20 * time.Second)
 		defer grace.Stop()
 		select {
 		case <-b.done:
-			return
+			return nil
 		case <-grace.C:
 		}
 	}
-	_ = b.job.TerminateAndClose()
-	_ = b.cmd.Process.Kill()
-	forced := time.NewTimer(4 * time.Second)
+	jobErr := b.job.TerminateAndClose()
+	processErr := b.cmd.Process.Kill()
+	forced := time.NewTimer(12 * time.Second)
 	defer forced.Stop()
 	select {
 	case <-b.done:
+		return nil
 	case <-forced.C:
+		return fmt.Errorf("owned Chrome process did not exit: %w", errors.Join(context.DeadlineExceeded, jobErr, processErr))
 	}
 }
 
@@ -148,7 +157,11 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		c.closeLocked()
+	}
+	if c.browser != nil || c.baseURL != "" {
+		if err := c.closeLocked(); err != nil {
+			return nil, err
+		}
 	}
 	if c.profileDir == "" {
 		return nil, fmt.Errorf("Chrome profile directory is not configured")
@@ -200,14 +213,11 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			c.closeLocked()
-			return nil, ctx.Err()
+			return nil, errors.Join(ctx.Err(), c.closeLocked())
 		case <-deadline.C:
-			c.closeLocked()
-			return nil, fmt.Errorf("Chrome did not expose its DevTools port within 12 seconds")
+			return nil, errors.Join(fmt.Errorf("Chrome did not expose its DevTools port within 12 seconds"), c.closeLocked())
 		case <-browser.done:
-			c.closeLocked()
-			return nil, fmt.Errorf("Chrome exited before exposing its DevTools port")
+			return nil, errors.Join(fmt.Errorf("Chrome exited before exposing its DevTools port"), c.closeLocked())
 		case <-ticker.C:
 			data, err := os.ReadFile(activePort)
 			if err != nil {

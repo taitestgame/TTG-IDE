@@ -1463,7 +1463,9 @@ func (a *App) shutdown(ctx context.Context) {
 	}
 	stopBackgroundProcesses()
 	if a.browserControl != nil {
-		a.browserControl.Close()
+		if err := a.browserControl.Close(); err != nil {
+			logger.Log("WARN", "Browser", err.Error())
+		}
 	}
 	if a.cronWebhook != nil {
 		webhookCtx, cancelWebhook := context.WithTimeout(context.Background(), 5*time.Second)
