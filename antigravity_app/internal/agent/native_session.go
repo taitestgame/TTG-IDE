@@ -105,6 +105,10 @@ func (m *nativeSessionModel) exploratoryLatency() time.Duration {
 func (m *nativeSessionModel) synthesisReserve() time.Duration {
 	task := timeoutSeconds(m.cfg.Timeouts.TaskSeconds, 300)
 	latency := m.exploratoryLatency()
+	if m.webEvidence {
+		// Generating the answer can take longer than asking for the next read.
+		return max(researchSynthesisReserve(m.cfg.Timeouts), min(task*2/3, latency+3*latency/4))
+	}
 	return max(researchSynthesisReserve(m.cfg.Timeouts), min(task*2/3, latency+latency/2))
 }
 
@@ -336,9 +340,9 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 		slug := strings.ToLower(cfg.Model)
 		slug = slug[strings.LastIndex(slug, "/")+1:]
 		if slug == "deepseek-flash" || strings.HasPrefix(slug, "deepseek-v4") {
-			// Evidence and tool history stay intact. The final tool-free
-			// request uses DeepSeek's documented non-thinking mode.
-			cfg.ReasoningEffort = "none"
+			// The tool-free request uses the low effort supported by both
+			// DeepSeek Chat Completions and compatible gateways.
+			cfg.ReasoningEffort = "low"
 			for _, message := range messages {
 				delete(message, "reasoning_content")
 			}

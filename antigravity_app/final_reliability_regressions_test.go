@@ -297,7 +297,7 @@ func TestNativeExplorationCannotConsumeFinalSynthesisWindow(t *testing.T) {
 		case 3:
 			for _, message := range request.Messages {
 				if strings.Contains(string(message), finding) {
-					finalOnly.Store(len(request.Tools) == 0 && request.Effort == "none")
+					finalOnly.Store(len(request.Tools) == 0 && request.Effort == "low")
 				}
 			}
 			writeSSEChunks(w, []string{finding})
