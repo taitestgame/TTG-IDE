@@ -648,7 +648,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 				// Preserve the terminal failure and release the owned lease.
 			case resultPlan != nil && resultPlan.TaskCompleted && resultPlan.StopReason == "":
 				state = TaskStateCompleted
-			case resultPlan != nil && resultPlan.StopReason == StopResearchBudget:
+			case resultPlan != nil && (resultPlan.StopReason == StopResearchBudget || resultPlan.StopReason == "SYNTHESIS_UNAVAILABLE"):
 				state = TaskStateBudgetExhausted
 			case resultPlan != nil && resultPlan.TaskStatus == "ANSWERED":
 				state = TaskStateAnswered

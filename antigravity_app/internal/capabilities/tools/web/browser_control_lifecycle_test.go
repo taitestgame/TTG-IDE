@@ -122,6 +122,14 @@ func TestChromeControllerGracefulCloseWindows(t *testing.T) {
 	if browser == nil || browser.socket == "" {
 		t.Fatal("the controller did not verify its browser process and DevTools endpoint")
 	}
+	client := controller.newClient(controller.baseURL)
+	persistent, err := controller.browserSession(ctx, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enableAutoAttach(ctx, persistent); err != nil {
+		t.Fatal(err)
+	}
 	defer func() {
 		t.Logf("owned PID=%d exit=%d mode=%s Browser.close=%v job_attachment=%v reaped=%t",
 			browser.cmd.Process.Pid, browser.exitCode, browser.shutdown, browser.closeErr, browser.jobErr, browser.reaped)
@@ -153,7 +161,7 @@ func TestChromeControllerForcedCloseOwnedWindowsProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := browser.close(nil); err != nil {
+	if err := browser.close(); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("owned PID=%d exit=%d mode=%s job_attachment=%v reaped=%t",

@@ -56,18 +56,14 @@ func (c *ChromeController) Close() error {
 
 func (c *ChromeController) closeLocked() error {
 	c.generation++
-	session, sessionURL := c.session, c.sessionURL
-	if session != nil {
-		defer session.Close()
+	if c.session != nil {
+		c.session.Close()
 	}
 	c.session, c.sessionURL = nil, ""
 	clear(c.sessionTargets)
 	c.baseURL = ""
 	if c.browser != nil {
-		if sessionURL != c.browser.socket {
-			session = nil
-		}
-		err := c.browser.close(session)
+		err := c.browser.close()
 		if c.browser.shutdown == "survived" {
 			return err
 		}
@@ -111,7 +107,7 @@ func startChrome(cmd *exec.Cmd) (*chromeProcess, error) {
 	return browser, nil
 }
 
-func (b *chromeProcess) close(session *cdpSession) error {
+func (b *chromeProcess) close() error {
 	finish := func(mode string) error {
 		b.shutdown = mode
 		active, countErr := b.job.ActiveProcessCount()
@@ -159,15 +155,12 @@ func (b *chromeProcess) close(session *cdpSession) error {
 	}
 	if b.socket != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		// Keep the Browser.close socket alive throughout shutdown. This
-		// avoids tearing down a CDP connection while Chrome handles the command.
-		if session == nil {
-			session, b.closeErr = openCDPSession(ctx, b.socket)
-			if session != nil {
-				defer session.Close()
-			}
-		}
+		// Use a dedicated socket so the acknowledgement cannot queue behind
+		// event handlers using the controller lock. Keep it alive until exit.
+		session, err := openCDPSession(ctx, b.socket)
+		b.closeErr = err
 		if session != nil {
+			defer session.Close()
 			_, b.closeErr = session.call(ctx, "", "Browser.close", nil)
 		}
 		cancel()
@@ -1567,7 +1560,13 @@ func (s *cdpSession) call(ctx context.Context, sessionID, method string, params 
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-s.done:
-		return nil, fmt.Errorf("Chrome DevTools session closed")
+		// The peer may close immediately after sending its acknowledgement.
+		select {
+		case result := <-reply:
+			return result.result, result.err
+		default:
+			return nil, fmt.Errorf("Chrome DevTools session closed")
+		}
 	case result := <-reply:
 		return result.result, result.err
 	}
