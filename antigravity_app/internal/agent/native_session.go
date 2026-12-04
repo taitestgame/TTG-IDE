@@ -796,7 +796,10 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			}
 			if c.hostEvidence != nil && c.hostEvidence.Process != nil {
 				proc := c.hostEvidence.Process
-				tested = changed && r.Verified && r.Success && proc.ExitCode != nil && *proc.ExitCode == 0 && r.Metadata["boundary_kind"] == "windows_low_integrity_hermetic_go_test"
+				boundary := c.hostEvidence.Boundary
+				tested = changed && r.Verified && r.Success && proc.ExitCode != nil && *proc.ExitCode == 0 &&
+					boundary != nil && boundary.Enforced && boundary.ExternalEffectsBlocked &&
+					(boundary.Kind == "windows_low_integrity_hermetic_go_test" || boundary.Kind == capabilities.NodeTestBoundary)
 			}
 		}
 		plan.ExecutionEvidenceVerified = tested

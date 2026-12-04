@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,9 @@ import (
 // =============================================================================
 func TestReliability_Task1_CheckpointPostimageAndDelegatedWorkspaceOwnership(t *testing.T) {
 	t.Run("ExactNewTSQueryParserReproduction_EditBounceThenIdeControlSucceeds", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("the delegated Node incident uses the Windows terminal sandbox")
+		}
 		ws := t.TempDir()
 		_ = os.WriteFile(filepath.Join(ws, "qparse.mjs"), []byte("export function parseQuery(qs) { return {}; }\n"), 0644)
 		_ = os.WriteFile(filepath.Join(ws, "qparse.test.mjs"), []byte("import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { parseQuery } from './qparse.mjs';\ntest('decodes query', () => { assert.deepEqual(parseQuery('?a=1&b=hello+world'), { a: '1', b: 'hello world' }); });\n"), 0644)
@@ -92,7 +96,7 @@ func TestReliability_Task1_CheckpointPostimageAndDelegatedWorkspaceOwnership(t *
 		if !strings.Contains(plan.Answer, "TASK1_DELEGATED_POSTIMAGE_VERIFIED_E2E") {
 			t.Fatalf("expected verified final answer, got: %s", plan.Answer)
 		}
-		foundIDE := false
+		foundIDE, verifiedParentTest := false, false
 		for _, tc := range plan.ToolCalls {
 			if tc.Name == "ide_control" {
 				foundIDE = true
@@ -102,10 +106,24 @@ func TestReliability_Task1_CheckpointPostimageAndDelegatedWorkspaceOwnership(t *
 				if strings.Contains(tc.Result, "checkpoint postimage changed") {
 					t.Fatalf("regression: checkpoint postimage error resurfaced: %s", tc.Result)
 				}
+				var delegation struct {
+					Verified bool `json:"worker_completion_verified"`
+				}
+				if err := json.Unmarshal([]byte(tc.Result), &delegation); err != nil || !delegation.Verified {
+					t.Fatalf("Coding Agent did not complete its sandboxed test: %s", tc.Result)
+				}
+			}
+			if tc.Name == "run_command" && tc.Receipt != nil {
+				verifiedParentTest = tc.Receipt.Verified && tc.Receipt.Success &&
+					tc.Receipt.Metadata["boundary_kind"] == capabilities.NodeTestBoundary &&
+					tc.Receipt.Metadata["external_side_effects"] == "blocked_by_host_boundary"
 			}
 		}
 		if !foundIDE {
 			t.Fatalf("expected ide_control call in tool trace")
+		}
+		if !verifiedParentTest {
+			t.Fatalf("Assistant did not independently verify node --test in the sandbox")
 		}
 		if ok, _, out := runOracleCmd(ws, "node", "--test"); !ok {
 			t.Fatalf("oracle failed: %s", out)

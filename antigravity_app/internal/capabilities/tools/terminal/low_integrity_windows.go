@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"ttgide/internal/capabilities"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var (
@@ -579,6 +581,32 @@ func startReadOnlyProjectProcess(
 		return nil, nil, nil, envErr
 	}
 
+	return startWindowsTerminalChild(taskCtx, cmd, output, cleanup, func(si *syscall.StartupInfo, pi *syscall.ProcessInformation) error {
+		si.Desktop = deskUTF16
+		ok, _, createErr := procCreateProcessAsUserW.Call(
+			uintptr(lowTok), uintptr(unsafe.Pointer(appUTF16)), uintptr(unsafe.Pointer(cmdLineUTF16)),
+			0, 0, 1, uintptr(createNoWindowFlag|createUnicodeEnvFlag|createSuspendedFlag),
+			uintptr(unsafe.Pointer(&envBlock[0])), uintptr(unsafe.Pointer(dirUTF16)),
+			uintptr(unsafe.Pointer(si)), uintptr(unsafe.Pointer(pi)),
+		)
+		runtime.KeepAlive(envBlock)
+		runtime.KeepAlive(appUTF16)
+		runtime.KeepAlive(cmdLineUTF16)
+		runtime.KeepAlive(dirUTF16)
+		runtime.KeepAlive(deskUTF16)
+		if ok == 0 {
+			return fmt.Errorf("CreateProcessAsUserW(LowIntegrity): %w", createErr)
+		}
+		return nil
+	})
+}
+
+// The launcher creates a suspended process. Every terminal sandbox shares the
+// same job ownership, stream capture, cancellation and exit handling.
+func startWindowsTerminalChild(
+	taskCtx context.Context, cmd *exec.Cmd, output io.Writer, cleanup func(),
+	launch func(*syscall.StartupInfo, *syscall.ProcessInformation) error,
+) (io.WriteCloser, func() (int, error), func(), error) {
 	inRead, inWrite, pErr1 := os.Pipe()
 	if pErr1 != nil {
 		cleanup()
@@ -599,44 +627,25 @@ func startReadOnlyProjectProcess(
 
 	var si syscall.StartupInfo
 	si.Cb = uint32(unsafe.Sizeof(si))
-	si.Desktop = deskUTF16
 	si.Flags = syscall.STARTF_USESTDHANDLES | syscall.STARTF_USESHOWWINDOW
 	si.ShowWindow = syscall.SW_HIDE
 	si.StdInput = syscall.Handle(inRead.Fd())
 	si.StdOutput = syscall.Handle(outWrite.Fd())
 	si.StdErr = syscall.Handle(outWrite.Fd())
 
-	rCreate, _, createErr := procCreateProcessAsUserW.Call(
-		uintptr(lowTok),
-		uintptr(unsafe.Pointer(appUTF16)),
-		uintptr(unsafe.Pointer(cmdLineUTF16)),
-		0,
-		0,
-		1, // bInheritHandles = TRUE
-		uintptr(createNoWindowFlag|createUnicodeEnvFlag),
-		uintptr(unsafe.Pointer(&envBlock[0])),
-		uintptr(unsafe.Pointer(dirUTF16)),
-		uintptr(unsafe.Pointer(&si)),
-		uintptr(unsafe.Pointer(&pi)),
-	)
+	createErr := launch(&si, &pi)
 	_ = syscall.SetHandleInformation(syscall.Handle(inRead.Fd()), syscall.HANDLE_FLAG_INHERIT, 0)
 	_ = syscall.SetHandleInformation(syscall.Handle(outWrite.Fd()), syscall.HANDLE_FLAG_INHERIT, 0)
 	syscall.ForkLock.Unlock()
 
-	runtime.KeepAlive(envBlock)
-	runtime.KeepAlive(appUTF16)
-	runtime.KeepAlive(cmdLineUTF16)
-	runtime.KeepAlive(dirUTF16)
-	runtime.KeepAlive(deskUTF16)
-
 	_ = inRead.Close()
 	_ = outWrite.Close()
 
-	if rCreate == 0 {
+	if createErr != nil {
 		_ = inWrite.Close()
 		_ = outRead.Close()
 		cleanup()
-		return nil, nil, nil, fmt.Errorf("CreateProcessAsUserW(LowIntegrity): %v", createErr)
+		return nil, nil, nil, createErr
 	}
 	jobHandle, jobErr := createKillOnCloseJobObject()
 	if jobErr != nil {
@@ -657,6 +666,15 @@ func startReadOnlyProjectProcess(
 		_ = outRead.Close()
 		cleanup()
 		return nil, nil, nil, fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: AssignProcessToJobObject: %v", aErr)
+	}
+	if _, err := windows.ResumeThread(windows.Handle(pi.Thread)); err != nil {
+		_ = syscall.CloseHandle(jobHandle)
+		_ = syscall.CloseHandle(pi.Process)
+		_ = syscall.CloseHandle(pi.Thread)
+		_ = inWrite.Close()
+		_ = outRead.Close()
+		cleanup()
+		return nil, nil, nil, fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: ResumeThread: %w", err)
 	}
 	_ = syscall.CloseHandle(pi.Thread)
 
@@ -704,9 +722,9 @@ func startReadOnlyProjectProcess(
 
 	wait := func() (int, error) {
 		defer cleanup()
-		_, _ = syscall.WaitForSingleObject(pi.Process, syscall.INFINITE)
+		status, waitErr := syscall.WaitForSingleObject(pi.Process, syscall.INFINITE)
 		var exitCode uint32
-		_ = syscall.GetExitCodeProcess(pi.Process, &exitCode)
+		exitErr := syscall.GetExitCodeProcess(pi.Process, &exitCode)
 		// Synchronize cancellation goroutine before closing Win32 handles.
 		close(procDone)
 		closeJob()
@@ -717,6 +735,9 @@ func startReadOnlyProjectProcess(
 		}
 		handleMu.Unlock()
 		<-copyDone
+		if waitErr != nil || status != syscall.WAIT_OBJECT_0 || exitErr != nil {
+			return -1, fmt.Errorf("could not observe sandboxed process exit: wait status %#x, wait error %v, exit error %v", status, waitErr, exitErr)
+		}
 		code := int(exitCode)
 		if code != 0 {
 			return code, fmt.Errorf("exit status %d", code)

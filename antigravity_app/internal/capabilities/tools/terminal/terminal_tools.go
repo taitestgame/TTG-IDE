@@ -1437,7 +1437,10 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			var compiledPS5Script string
 			managedArgv, managedEnv, managedRoot, typedProcess := capabilities.ManagedProcessFromContext(ctx)
 			hermeticGoTest := false
+			nodeTest := false
 			if runtime.GOOS == "windows" && !typedProcess && strings.TrimSpace(scriptPathArg) == "" && strings.TrimSpace(shellArg) == "" {
+				fields := strings.Fields(cmdStr)
+				nodeTest = len(fields) == 2 && (strings.EqualFold(fields[0], "node") || strings.EqualFold(fields[0], "node.exe")) && fields[1] == "--test"
 				if goArgs, okGo := parseHermeticGoTestArgv(cmdStr); okGo {
 					if pureOK, _ := verifyHermeticPureGoTestModule(targetCwd); pureOK {
 						if goExe, lookErr := exec.LookPath("go"); lookErr == nil && strings.TrimSpace(goExe) != "" {
@@ -1453,7 +1456,14 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			// treat Low-MIC or Job Object alone as proof of blocked external effects.
 			strictBoundaryPolicy := capabilities.IsStrictExecutionBoundaryEnforced(ctx) || strings.TrimSpace(os.Getenv("TTG_LIVE_CANARY")) == "1"
 			hermeticHostExperiment, candidateExperimentHermetic, expBoundaryReason := isHermeticHostExperimentProcess(ctx, typedProcess, managedArgv, managedEnv, managedRoot)
-			if strictBoundaryPolicy && !hermeticGoTest && !hermeticHostExperiment {
+			if nodeTest {
+				nodeExe, err := nodeTestInterpreter()
+				if err != nil {
+					return "", fmt.Errorf("locate Node test interpreter: %w", err)
+				}
+				directArgv = []string{nodeExe, "--test"}
+			}
+			if strictBoundaryPolicy && !hermeticGoTest && !hermeticHostExperiment && !nodeTest {
 				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
 					WorkspaceRoot: targetCwd,
 					Boundary: &capabilities.ExecutionBoundaryEvidence{
@@ -1587,7 +1597,26 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				boundaryEv.Kind = "host_fixture_toolchain_setup"
 			}
 
-			if roBoundary, active := capabilities.ReadOnlyProjectBoundaryFromContext(ctx); active {
+			if nodeTest {
+				inPipe, waitFn, cleanup, err := startNodeTestSandbox(ctx, taskCtx, cmd, outputCapture, workspaceRoot)
+				if err != nil {
+					cancel()
+					releaseTaskSlot()
+					_, _, _, _ = outputCapture.Finalize(workspaceRoot)
+					capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{Boundary: &capabilities.ExecutionBoundaryEvidence{
+						Enforced: true, Kind: "pre_launch_boundary_refusal", PreLaunchBlocked: true,
+					}})
+					return "", fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: Node test sandbox: %w", err)
+				}
+				if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
+					startedCmdOps.Store(strings.TrimSpace(meta.OperationID), true)
+				}
+				stdinPipe, lowMICWait, lowMICCleanup = inPipe, waitFn, cleanup
+				boundaryEv = &capabilities.ExecutionBoundaryEvidence{
+					Enforced: true, Kind: capabilities.NodeTestBoundary, DirectArgv: true, LowIntegrityToken: true,
+					JobObjectIsolated: true, SanitizedEnv: true, ExternalEffectsBlocked: true,
+				}
+			} else if roBoundary, active := capabilities.ReadOnlyProjectBoundaryFromContext(ctx); active {
 				// Pure-Go verified hermeticGoTest needs zero scratch write access; drop AllowedScratchDir
 				// so Assistant and Vibe share identical hermetic isolation (tighter security, closes FI_01/FI_14).
 				effectiveScratch := roBoundary.AllowedScratchDir
@@ -1802,6 +1831,23 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 
 	m.RegisterAlias("execute_command", "run_command")
 	m.RegisterAlias("Bash", "run_command")
+}
+
+func nodeTestInterpreter() (string, error) {
+	ide, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	bundled := filepath.Join(filepath.Dir(ide), "NodeRuntime", "node.exe")
+	if info, err := os.Lstat(bundled); err == nil {
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("bundled Node interpreter must be a regular file")
+		}
+		return bundled, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return exec.LookPath("node.exe")
 }
 
 // --- manage_task.go ---

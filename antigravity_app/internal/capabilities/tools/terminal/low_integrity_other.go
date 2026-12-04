@@ -12,6 +12,10 @@ import (
 // SetForceTerminalIsolationFailureForTest is a test hook mirroring the Windows signature.
 func SetForceTerminalIsolationFailureForTest(_ string) {}
 
+func startNodeTestSandbox(_, _ context.Context, _ *exec.Cmd, _ io.Writer, _ string) (io.WriteCloser, func() (int, error), func(), error) {
+	return nil, nil, nil, fmt.Errorf("Windows AppContainer is unavailable")
+}
+
 func startReadOnlyProjectProcess(
 	_ context.Context,
 	_ *exec.Cmd,

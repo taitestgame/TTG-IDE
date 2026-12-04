@@ -27,6 +27,8 @@ type ToolEvidence struct {
 	StateReadbackSHA256   string // Verified host state that is not a user artifact.
 }
 
+const NodeTestBoundary = "windows_lpac_node_test"
+
 // Authoritative host verdict kinds (domain-agnostic; produced only by host tools/oracles).
 const (
 	VerdictKindVerifiedImproved   = "VERIFIED_IMPROVED"
