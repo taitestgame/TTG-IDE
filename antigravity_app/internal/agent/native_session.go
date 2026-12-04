@@ -82,10 +82,18 @@ type nativeSessionModel struct {
 	privacySession  string
 	query           string
 	peakLatency     time.Duration
+	verifiedResult  bool
 	proposal        *TurnExecutionProposal
 	attempts        int
 	scaledOutput    bool
 	escalated       bool
+}
+
+var errNativeSynthesisWindow = errors.New("exploratory request reached the reserved synthesis window")
+
+func (m *nativeSessionModel) synthesisReserve() time.Duration {
+	task := timeoutSeconds(m.cfg.Timeouts.TaskSeconds, 300)
+	return max(researchSynthesisReserve(m.cfg.Timeouts), min(task*2/3, m.peakLatency+m.peakLatency/2))
 }
 
 func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
@@ -101,6 +109,9 @@ func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 		// Continuing with tools requires time for both the next inference
 		// and the final answer. A fast response does not erase a slow sample.
 		reserve := max(researchSynthesisReserve(m.cfg.Timeouts), min(task/2, 2*m.peakLatency))
+		if m.verifiedResult {
+			reserve = m.synthesisReserve() + m.peakLatency
+		}
 		if time.Until(deadline) <= reserve {
 			return 1
 		}
@@ -278,11 +289,13 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 		}
 		messages = append(messages, v)
 	}
+	finalSynthesis := false
 	if len(history) > 0 && len(tools) == 0 {
 		var first struct{ Role string }
 		_ = json.Unmarshal(history[0], &first)
 		if first.Role == "system" {
-			messages = append(messages, map[string]any{"role": "user", "content": "Please give your final answer now using the results already obtained. State any pending checks."})
+			finalSynthesis = true
+			messages = append(messages, map[string]any{"role": "user", "content": "Answer the original request directly from the available evidence. Include the verified facts and sources, and identify any missing checks."})
 		}
 	}
 	for _, raw := range tools {
@@ -292,18 +305,44 @@ func (m *nativeSessionModel) completeRoute(ctx context.Context, history, tools [
 		}
 		defs = append(defs, v)
 	}
+	requestCtx := ctx
+	if len(tools) > 0 {
+		requestCtx = reserveSynthesisRequest(requestCtx)
+		if deadline, ok := ctx.Deadline(); ok && m.verifiedResult {
+			cutoff := deadline.Add(-m.synthesisReserve())
+			if !time.Now().Before(cutoff) {
+				return nil, "", nh.ErrSynthesisOnly
+			}
+			var cancel context.CancelFunc
+			requestCtx, cancel = context.WithDeadlineCause(requestCtx, cutoff, errNativeSynthesisWindow)
+			defer cancel()
+		}
+	}
+	cfg := m.cfg
+	if finalSynthesis && m.verifiedResult {
+		slug := strings.ToLower(cfg.Model)
+		slug = slug[strings.LastIndex(slug, "/")+1:]
+		if slug == "deepseek-flash" || strings.HasPrefix(slug, "deepseek-v4") {
+			// Evidence and tool history stay intact. The final tool-free
+			// request uses DeepSeek's documented non-thinking mode.
+			cfg.ReasoningEffort = "none"
+			for _, message := range messages {
+				delete(message, "reasoning_content")
+			}
+		}
+	}
 	tracker, _ := ctx.Value(subagentUsageContextKey{}).(*subagentUsageTracker)
 	if tracker != nil {
 		tracker.recordCall()
 	}
-	if len(tools) > 0 {
-		ctx = reserveSynthesisRequest(ctx)
-	}
 	m.attempts++
 	start := time.Now()
-	out, err := m.host.callModelOrFallbackWithConfig(ctx, m.session, m.cfg, messages, defs)
+	out, err := m.host.callModelOrFallbackWithConfig(requestCtx, m.session, cfg, messages, defs)
 	if err == nil {
 		m.peakLatency = max(m.peakLatency, time.Since(start))
+	}
+	if err != nil && ctx.Err() == nil && errors.Is(context.Cause(requestCtx), errNativeSynthesisWindow) {
+		return nil, "", nh.ErrSynthesisOnly
 	}
 	if errors.Is(err, errReservedSynthesisRequest) {
 		if len(tools) > 0 {
@@ -623,6 +662,10 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			}
 		}
 		plan.ToolCalls = append(plan.ToolCalls, result)
+		if r := result.Receipt; err == nil && r != nil && r.Verified && r.Success && strings.TrimSpace(result.Result) != "" &&
+			r.Outcome == capabilities.OutcomeNoEffect && call.Name != "tool_search" && call.Name != "tool_describe" {
+			model.verifiedResult = true
+		}
 		if errors.Is(err, errOperationReconciliation) {
 			plan.UnknownOutcome = true
 			return "", err

@@ -256,16 +256,36 @@ func isBoilerplateAuxiliaryURLField(key string, val any) bool {
 	return false
 }
 
-func compactGenericJSONItem(m map[string]any, requestedFields map[string]bool) map[string]any {
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		if len(requestedFields) > 0 {
-			if !requestedFields[strings.ToLower(k)] {
-				continue
-			}
-			out[k] = v
+func selectJSONFields(item map[string]any, fields map[string]bool, prefix string) map[string]any {
+	selected := make(map[string]any)
+	for key, value := range item {
+		path := prefix + strings.ToLower(key)
+		if fields[path] {
+			selected[key] = value
 			continue
 		}
+		child, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		for field := range fields {
+			if strings.HasPrefix(field, path+".") {
+				if projected := selectJSONFields(child, fields, path+"."); len(projected) > 0 {
+					selected[key] = projected
+				}
+				break
+			}
+		}
+	}
+	return selected
+}
+
+func compactGenericJSONItem(m map[string]any, requestedFields map[string]bool) map[string]any {
+	if len(requestedFields) > 0 {
+		return selectJSONFields(m, requestedFields, "")
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
 		if v == nil || isBoilerplateAuxiliaryURLField(k, v) {
 			continue
 		}
@@ -531,7 +551,7 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 					"timeout":     map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Maximum request timeout in seconds (optional, default: 15, max: 30)"},
 					"max_items":   map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "For JSON collections, maximum items to return on clean item boundaries (optional, default: 20, max: 50)"},
 					"offset":      map[string]any{"type": "integer", "minimum": 0, "description": "For JSON collections, zero-based item offset for pagination (optional, default: 0)"},
-					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of JSON field names to retain per item when compacting large JSON arrays"},
+					"json_fields": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Fields to keep per item, including dotted paths for nested fields. Include the identifier and the fields needed to compare or rank records."},
 				},
 				"required": []string{"url"},
 			},

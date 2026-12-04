@@ -274,6 +274,52 @@ func TestNativeProviderDeadlineKeepsVerifiedProgress(t *testing.T) {
 	}
 }
 
+func TestNativeExplorationCannotConsumeFinalSynthesisWindow(t *testing.T) {
+	ws := t.TempDir()
+	const finding = "verified sample 7618"
+	if err := os.WriteFile(filepath.Join(ws, "sample.txt"), []byte(finding), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	var finalOnly atomic.Bool
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Tools    []json.RawMessage `json:"tools"`
+			Effort   string            `json:"reasoning_effort"`
+			Messages []json.RawMessage
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		switch requests.Add(1) {
+		case 1:
+			writeSSENativeToolCall(w, "observed", "read_file", map[string]any{"path": "sample.txt"})
+		case 2:
+			<-r.Context().Done()
+		case 3:
+			for _, message := range request.Messages {
+				if strings.Contains(string(message), finding) {
+					finalOnly.Store(len(request.Tools) == 0 && request.Effort == "none")
+				}
+			}
+			writeSSEChunks(w, []string{finding})
+		}
+	}))
+	defer provider.Close()
+	app := bootScriptedHardeningApp(t, ws, provider.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	cfg := app.agentRuntime.GetConfig()
+	cfg.Model, cfg.MaxTurns = "deepseek-v4-fixture", 5
+	cfg.Timeouts.TaskSeconds, cfg.Timeouts.SynthesisReserveSeconds = 9, 2
+	cfg.Timeouts.RequestSeconds = 20
+	plan, err := app.assistant().executeConfigured(context.Background(), "asst_reserved_synthesis", "Read sample.txt and report the sample.", nil, &cfg)
+	if err != nil || plan == nil {
+		t.Fatalf("expected synthesis after the exploratory deadline: %v", err)
+	}
+	if requests.Load() != 3 || !finalOnly.Load() || plan.StopReason != "" || !strings.Contains(plan.Answer, finding) ||
+		len(plan.ToolCalls) != 1 || plan.ToolCalls[0].Receipt == nil || !plan.ToolCalls[0].Receipt.Verified {
+		t.Fatalf("verified read was not synthesized once: requests=%d final_only=%t stop=%s answer=%q", requests.Load(), finalOnly.Load(), plan.StopReason, plan.Answer)
+	}
+}
+
 func TestNativeFinalizationRetainsVerifiedResult(t *testing.T) {
 	for _, tt := range []struct {
 		name  string

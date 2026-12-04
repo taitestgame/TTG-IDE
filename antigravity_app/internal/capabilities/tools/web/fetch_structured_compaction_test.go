@@ -103,6 +103,29 @@ func parseFetchMetaFromOutput(t *testing.T, out string) FetchWebMetadata {
 	return meta
 }
 
+func TestFetchWebRequestProjectsNestedComparisonFields(t *testing.T) {
+	const data = `{"observations":[{"id":"one","measures":{"score":4.2,"observed_at":1700000000,"extra":"omit"}},{"id":"two","measures":{"score":6.3,"observed_at":1700000002}}]}`
+	content, metadata, ok := compactStructuredJSONPayload(data, 4096, 0, 20,
+		[]string{"id", "measures.Score", "measures.observed_at"})
+	var projected struct {
+		Observations []struct {
+			ID       string
+			Measures map[string]float64
+		}
+	}
+	if !ok || metadata.Truncated || metadata.ItemsDelivered != 2 || json.Unmarshal([]byte(content), &projected) != nil ||
+		len(projected.Observations) != 2 {
+		t.Fatalf("invalid collection projection: %s", content)
+	}
+	for i, expected := range []float64{4.2, 6.3} {
+		measure := projected.Observations[i]
+		if measure.ID == "" || len(measure.Measures) != 2 || measure.Measures["score"] != expected ||
+			measure.Measures["observed_at"] != float64(1700000000+2*i) {
+			t.Fatalf("row %d lost its comparison fields: %+v", i, measure)
+		}
+	}
+}
+
 func TestFetchWebRequest_Incident55KBJSONCompactsAll10ItemsIntact(t *testing.T) {
 	raw55KB := buildBloatedAPIPayload(10, 40)
 	if len(raw55KB) < 25000 {
