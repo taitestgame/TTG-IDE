@@ -55,22 +55,26 @@ func TestAssistantCanContinueWithUnresolvedMCPReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	const session = "asst_unresolved_mcp_followup"
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("isolated MCP receipt fixture", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil))
-	first, err := app.assistant().execute(agent.WithRequestID(ctx, "first"), session, "Run the MCP query", nil)
+	grant := agent.NewHostTaskGrant("isolated MCP receipt fixture", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil)
+	execute := func(request, prompt string) (*agent.Plan, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		ctx = agent.WithHostTaskGrant(agent.WithRequestID(ctx, request), grant)
+		return app.assistant().execute(ctx, session, prompt, nil)
+	}
+	first, err := execute("first", "Run the MCP query")
 	if err == nil || first == nil || !first.UnknownOutcome || dispatches.Load() != 1 {
 		t.Fatalf("expected one unresolved dispatch, got count=%d plan=%+v err=%v", dispatches.Load(), first, err)
 	}
-	next, err := app.assistant().execute(agent.WithRequestID(ctx, "followup"), session, "What happened?", nil)
+	next, err := execute("followup", "What happened?")
 	if err != nil || next == nil || !strings.Contains(next.Answer, "I can continue") || followUpHasDanglingCall.Load() {
 		t.Fatalf("ordinary follow-up did not recover, plan=%+v err=%v", next, err)
 	}
-	read, err := app.assistant().execute(agent.WithRequestID(ctx, "readonly"), session, "List the available MCP tools", nil)
+	read, err := execute("readonly", "List the available MCP tools")
 	if err != nil || read == nil || len(read.ToolCalls) != 1 || read.ToolCalls[0].IsError || !strings.Contains(read.ToolCalls[0].Result, "flaky_query") {
 		t.Fatalf("read-only tool was unable to run, plan=%+v err=%v", read, err)
 	}
-	retry, err := app.assistant().execute(agent.WithRequestID(ctx, "retry"), session, "Run the query again", nil)
+	retry, err := execute("retry", "Run the query again")
 	if err == nil || retry == nil || !retry.UnknownOutcome || modelRequests.Load() < 5 || dispatches.Load() != 1 {
 		t.Fatalf("unreconciled mutation was not reported as blocked, requests=%d dispatches=%d err=%v", modelRequests.Load(), dispatches.Load(), err)
 	}
