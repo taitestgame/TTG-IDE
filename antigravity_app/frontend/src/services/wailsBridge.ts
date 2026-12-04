@@ -968,9 +968,9 @@ export const WailsService = {
 
   getMCPServers: async (): Promise<any[]> => {
     if (isWails && getApp()?.GetMCPServers) {
-      return getApp().GetMCPServers();
+      return (await getApp().GetMCPServers()) ?? [];
     }
-    return JSON.parse(localStorage.getItem('antigravity_mcp_servers') || '[]');
+    return JSON.parse(localStorage.getItem('antigravity_mcp_servers') || '[]') ?? [];
   },
 
   saveMCPServer: async (name: string, command: string, args: string[], env: Record<string, string>): Promise<void> => {

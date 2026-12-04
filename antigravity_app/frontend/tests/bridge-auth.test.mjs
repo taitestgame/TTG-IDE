@@ -32,3 +32,17 @@ for (const status of [401, 403]) {
   await assert.rejects(WailsService.callAIModel({ apiKey: key, model: 'fixture-model' }, '', 'fixture'), /API HTTP/);
 }
 console.log('Bridge browser fallback: explicit auth forwarded, free is not auth, auth failures remain visible');
+
+globalThis.localStorage = { getItem: () => 'null' };
+assert.deepEqual(await WailsService.getMCPServers(), []);
+const servers = [{ name: 'configured-mcp', status: 'configured' }];
+globalThis.window = { go: { main: { App: {
+  GetMCPServers: async () => null,
+  GetIDEConnectors: async () => [{ name: 'catalog-entry' }],
+} } } };
+const { WailsService: desktop } = load(new URL('../src/services/wailsBridge.ts', import.meta.url));
+assert.deepEqual(await desktop.getMCPServers(), []);
+assert.deepEqual(await desktop.getIDEConnectors(), [{ name: 'catalog-entry' }]);
+window.go.main.App.GetMCPServers = async () => servers;
+assert.deepEqual(await desktop.getMCPServers(), servers);
+console.log('MCP settings can load an empty desktop profile and preserve configured servers');
