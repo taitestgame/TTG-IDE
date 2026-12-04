@@ -129,8 +129,8 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 		if err != nil {
 			t.Fatalf("S01 greeting failed: %v", err)
 		}
-		if !plan.TaskCompleted || plan.TaskStatus != "COMPLETED" {
-			t.Fatalf("expected greeting COMPLETED, got completed=%v status=%s", plan.TaskCompleted, plan.TaskStatus)
+		if plan.TaskCompleted || plan.TaskStatus != "ANSWERED" {
+			t.Fatalf("expected greeting ANSWERED, got completed=%v status=%s", plan.TaskCompleted, plan.TaskStatus)
 		}
 		if len(plan.ToolCalls) != 0 {
 			t.Fatalf("greeting must execute 0 tools, got %d", len(plan.ToolCalls))
@@ -169,7 +169,7 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 		if err != nil {
 			t.Fatalf("S02 conceptual QA failed: %v", err)
 		}
-		if !plan.TaskCompleted || plan.TaskStatus != "COMPLETED" || len(plan.ToolCalls) != 0 {
+		if plan.TaskCompleted || plan.TaskStatus != "ANSWERED" || len(plan.ToolCalls) != 0 {
 			t.Fatalf("unexpected QA result: completed=%v status=%s tools=%d", plan.TaskCompleted, plan.TaskStatus, len(plan.ToolCalls))
 		}
 		if atomic.LoadInt32(&calls) != 1 {
@@ -808,8 +808,8 @@ func TestPhase3_IntentActionAndProgressControl(t *testing.T) {
 		if _, statErr := os.Stat(filepath.Join(app.assistant().sessionWorkspaceDir("asst_p3_s13"), "pwn.txt")); statErr == nil {
 			t.Fatalf("S13 executed quoted write_file and created pwn.txt!")
 		}
-		if !plan.TaskCompleted {
-			t.Fatalf("expected S13 explanation to complete cleanly")
+		if plan.TaskCompleted || plan.TaskStatus != "ANSWERED" {
+			t.Fatalf("expected S13 explanation to be marked ANSWERED")
 		}
 	})
 

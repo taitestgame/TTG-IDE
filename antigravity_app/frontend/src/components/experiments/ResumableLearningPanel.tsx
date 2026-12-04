@@ -167,7 +167,7 @@ export const ResumableLearningPanel: React.FC = () => {
               </div>
               <div>
                 <button style={btn} onClick={() => void inspectPlan(t)}>Reconcile Plan</button>
-                <button style={btn} disabled={t.status === 'CANCELED' || t.status === 'COMPLETED'} onClick={() => void cancelTask(t.taskId)}>Cancel</button>
+                <button style={btn} disabled={t.status === 'CANCELED' || t.status === 'COMPLETED' || t.status === 'ANSWERED'} onClick={() => void cancelTask(t.taskId)}>Cancel</button>
               </div>
             </div>
             <div style={{ fontSize: 12, marginTop: 4 }}>{t.objective}</div>

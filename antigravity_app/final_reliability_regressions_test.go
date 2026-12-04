@@ -450,8 +450,8 @@ func TestNativeCheckpointRequiresVerificationBeforeCompletion(t *testing.T) {
 	for _, task := range tasks {
 		switch task.SessionID {
 		case "sess_native_required_verification", "sess_native_required_action":
-			if task.Status != agent.TaskStateFailed {
-				t.Fatalf("unverified result for %s was persisted as %s", task.SessionID, task.Status)
+			if task.Status != agent.TaskStatePartial || task.LeaseInstanceID != "" || task.LeaseOwnerPID != 0 {
+				t.Fatalf("unverified result for %s should be PARTIAL with a released lease: %+v", task.SessionID, task)
 			}
 			found++
 		}
@@ -641,8 +641,14 @@ func TestNativeProviderExitReleasesCheckpointLease(t *testing.T) {
 			if tc.readFirst && len(task.Receipts) != 1 {
 				t.Fatalf("lost verified read: %+v", task.Receipts)
 			}
-			if tc.state == agent.TaskStateAnswered && (plan == nil || plan.TaskCompleted || plan.TaskStatus != "ANSWERED") {
-				t.Fatalf("ordinary answer must not certify task completion: %+v", plan)
+			if tc.state == agent.TaskStateAnswered {
+				if plan == nil || plan.TaskCompleted || plan.TaskStatus != agent.TaskStateAnswered {
+					t.Fatalf("ordinary answer must not certify task completion: %+v", plan)
+				}
+				after, cancelErr := app.CancelResumableTask(task.TaskID)
+				if cancelErr == nil || after.Status != agent.TaskStateAnswered || after.FencingToken != task.FencingToken {
+					t.Fatalf("cancel must preserve an answered checkpoint: %+v err=%v", after, cancelErr)
+				}
 			}
 		})
 	}

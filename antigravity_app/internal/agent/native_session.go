@@ -650,10 +650,12 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 				state = TaskStateCompleted
 			case resultPlan != nil && (resultPlan.StopReason == StopResearchBudget || resultPlan.StopReason == "SYNTHESIS_UNAVAILABLE"):
 				state = TaskStateBudgetExhausted
-			case resultPlan != nil && resultPlan.TaskStatus == "ANSWERED":
-				state = TaskStateAnswered
 			case resultPlan != nil && resultPlan.StopReason == "TASK_DEADLINE":
 				state = TaskStateInterrupted
+			case resultPlan != nil && resultPlan.TaskStatus == TaskStateAnswered:
+				state = TaskStateAnswered
+			case resultPlan != nil && resultPlan.TaskStatus == TaskStatePartial && resultPlan.ProviderFailure == nil:
+				state = TaskStatePartial
 			}
 			reason := ""
 			if runErr != nil {
@@ -933,7 +935,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		if model.partialFinal != "" {
 			answer += "\n\nIncomplete model response (not verified as final):\n" + model.partialFinal
 		}
-		plan.TaskStatus = "PARTIAL"
+		plan.TaskStatus = TaskStatePartial
 		err = nil
 	}
 	// A verified edit followed by a successful, host-confined test provides
@@ -1028,13 +1030,13 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		if !plan.TaskCompleted && (contract.RequiresAction || contract.GateCommand != "") {
 			plan.StopReason = "REQUIRED_EVIDENCE_MISSING"
-			plan.TaskStatus = "PARTIAL"
+			plan.TaskStatus = TaskStatePartial
 		}
 	}
 	if plan.TaskCompleted {
 		plan.TaskStatus = "COMPLETED"
 	} else if err == nil && plan.TaskStatus == "" && strings.TrimSpace(answer) != "" {
-		plan.TaskStatus = "ANSWERED"
+		plan.TaskStatus = TaskStateAnswered
 	}
 	if err == nil && len(plan.ToolCalls) == 0 && plan.StopReason == "" {
 		attribution := "model_direct"

@@ -4,7 +4,7 @@
 // LIÊN KẾT: Được main.tsx render; dùng TitleBar, StatusBar, VibeMode, IDEMode, MultiAIMode, AssistantWindow, CommandPalette, SettingsModal và WailsService.
 // ============================================================================
 
-import { retractTurnText, finalizeTurnTrajectory, isTransientOrDirectiveText } from './services/turnState';
+import { retractTurnText, finalizeTurnTrajectory, isTransientOrDirectiveText, isIncompleteTurn } from './services/turnState';
 import { THEME_PRESETS, resolveEffectiveAppearance } from './services/themes';
 import { extractFileMentions } from './services/fileMentions';
 import { isBinaryFile } from './services/fileKinds';
@@ -1717,7 +1717,7 @@ export const App: React.FC = () => {
         throw new Error(planAns);
       }
 
-      const incomplete = plan.taskCompleted === false;
+      const incomplete = isIncompleteTurn(plan);
       answerText = planAns || (incomplete ? '' : streamedAns);
 
       if (!answerText && incomplete) {

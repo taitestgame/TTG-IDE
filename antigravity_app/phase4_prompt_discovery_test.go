@@ -95,8 +95,8 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		plan, err := app.assistant().execute(ctx, "asst_p4_s01", "Xin chào!", nil)
-		if err != nil || !plan.TaskCompleted || len(plan.ToolCalls) != 0 {
-			t.Fatalf("expected clean greeting with 0 tool calls, got err=%v completed=%v calls=%d", err, plan.TaskCompleted, len(plan.ToolCalls))
+		if err != nil || plan.TaskCompleted || plan.TaskStatus != "ANSWERED" || len(plan.ToolCalls) != 0 {
+			t.Fatalf("expected ANSWERED greeting with no tool calls, got err=%v completed=%v calls=%d", err, plan.TaskCompleted, len(plan.ToolCalls))
 		}
 		if atomic.LoadInt32(&toolCountOnGreeting) > 15 {
 			t.Fatalf("expected progressive core tool disclosure (<=15 schemas) without full catalog bloat, got %d", atomic.LoadInt32(&toolCountOnGreeting))
@@ -124,7 +124,7 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		plan, err := app.assistant().execute(ctx, "asst_p4_s02", "Explain CP vs AP under a network partition.", nil)
-		if err != nil || !plan.TaskCompleted || len(plan.ToolCalls) != 0 {
+		if err != nil || plan.TaskCompleted || plan.TaskStatus != "ANSWERED" || len(plan.ToolCalls) != 0 {
 			t.Fatalf("technical Q&A failed: err=%v calls=%d", err, len(plan.ToolCalls))
 		}
 		dups, signals := countDuplicateInstructionSignals(capturedSys)
@@ -546,7 +546,7 @@ func TestPhase4_UnifiedPromptAndIntelligentDiscovery_17Scenarios(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		plan, err := app.assistant().execute(ctx, "asst_p4_s12", "Tăng âm lượng Windows lên 80% và tạo một video thuyết minh bằng giọng nói AI.", nil)
-		if err != nil || !plan.TaskCompleted || len(plan.Artifacts) != 0 {
+		if err != nil || plan.TaskCompleted || plan.TaskStatus != "ANSWERED" || len(plan.Artifacts) != 0 {
 			t.Fatalf("expected honest explanation with 0 fake artifacts, got err=%v artifacts=%v", err, plan.Artifacts)
 		}
 		if !strings.Contains(capturedSys, "OS volume control") ||

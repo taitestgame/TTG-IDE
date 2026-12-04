@@ -771,6 +771,7 @@ func newLeaseInstanceID(pid int) string {
 const (
 	TaskStateCompleted               = "COMPLETED"
 	TaskStateAnswered                = "ANSWERED"
+	TaskStatePartial                 = "PARTIAL"
 	TaskStateProviderRateLimited     = "PROVIDER_RATE_LIMITED"
 	TaskStatePaused                  = "PAUSED"
 	TaskStateInterrupted             = "INTERRUPTED"
@@ -2212,6 +2213,9 @@ func (rm *ResumableManager) CancelTask(taskID string) (ResumableTask, error) {
 	task, err := rm.store.GetTask(taskID)
 	if err != nil {
 		return ResumableTask{}, err
+	}
+	if task.Status == TaskStateAnswered || task.Status == TaskStateCompleted {
+		return task, fmt.Errorf("TASK_TERMINAL_%s: cannot cancel", task.Status)
 	}
 	expected := task.FencingToken
 	task.FencingToken++

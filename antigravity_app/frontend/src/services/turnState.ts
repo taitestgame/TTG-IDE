@@ -4,7 +4,13 @@
 // LIÊN KẾT: Được App.tsx gọi (retractTurnText, finalizeTurnTrajectory); dùng kiểu TrajectoryItem.
 // ============================================================================
 
-import { TrajectoryItem } from '../types';
+import type { Plan, TrajectoryItem } from '../types';
+
+export function isIncompleteTurn(plan: Pick<Plan, 'taskCompleted' | 'taskStatus'>): boolean {
+  if (plan.taskStatus === 'ANSWERED' || plan.taskStatus === 'COMPLETED') return false;
+  if (plan.taskStatus === 'PARTIAL') return true;
+  return plan.taskCompleted === false;
+}
 
 const ERTB_DIRECTIVE_LINE_RE = /^\s*(?:\*\*|__|~~|`+|[-*+]\s+|>\s+)*[A-Za-z0-9_]*!(?:call|patch|delta|graph)(?:\b|\s|$)/i;
 const HAS_ALPHANUM_RE = /[\p{L}\p{N}]/u;

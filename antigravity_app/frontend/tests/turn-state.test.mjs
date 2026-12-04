@@ -11,4 +11,8 @@ assert.equal(final.at(-1).text,'Verified project answer');
 assert.equal(final.filter(item=>item.type==='text'&&item.text==='Verified project answer').length,1);
 assert.equal(final[0].text,'hello');
 assert.equal(items.length,3);
+assert.equal(exports.isIncompleteTurn({taskStatus:'ANSWERED',taskCompleted:false}),false);
+assert.equal(exports.isIncompleteTurn({taskStatus:'COMPLETED',taskCompleted:true}),false);
+assert.equal(exports.isIncompleteTurn({taskStatus:'PARTIAL'}),true);
+assert.equal(exports.isIncompleteTurn({taskCompleted:false}),true);
 console.log('Turn response lifecycle checks passed');

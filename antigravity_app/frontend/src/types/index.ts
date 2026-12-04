@@ -89,6 +89,7 @@ export interface Plan {
   currentStep: number;
   checkpointId?: string;
   taskCompleted?: boolean;
+  taskStatus?: string;
   providerFailure?: ProviderFailureDetails;
   answer?: string;
   thinking?: string;
