@@ -593,6 +593,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			snap.Status = state
 			return h.saveResumableCheckpointWithSnapshot(snap)
 		}
+		savedInterruption := false
 		core.Checkpoint.AfterBatch = func(seq, turn int) error {
 			if err := snapshot(TaskStateResuming, seq, turn); err != nil {
 				return err
@@ -604,18 +605,26 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 				if e := snapshot(TaskStateInterrupted, seq, turn); e != nil {
 					return e
 				}
+				savedInterruption = true
 				return ctx.Err()
 			}
 			return nil
 		}
 		defer func() {
-			if runErr != nil && (resultPlan == nil || !resultPlan.UnknownOutcome) {
-				return
-			}
 			state := TaskStateFailed
 			switch {
 			case resultPlan != nil && resultPlan.UnknownOutcome:
 				state = TaskStateUnknownOutcome
+			case resultPlan != nil && ctx.Err() != nil && errors.Is(runErr, ctx.Err()):
+				if savedInterruption {
+					return
+				}
+				// Cancellation can arrive while the provider streams, after
+				// the last completed batch. Close our fenced lease using the
+				// persisted batch boundary and settled model usage.
+				state = TaskStateInterrupted
+			case runErr != nil:
+				return
 			case resultPlan != nil && resultPlan.TaskCompleted && resultPlan.StopReason == "":
 				state = TaskStateCompleted
 			case resultPlan != nil && resultPlan.StopReason == StopResearchBudget:

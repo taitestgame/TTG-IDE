@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -505,6 +506,52 @@ func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {
 	}
 	if resumed.ContextSnapshot == nil || recovery.RestoredContext == nil || resumed.ContextSnapshot.RequestID == "" || resumed.ContextSnapshot.RequestID != recovery.RestoredContext.RequestID {
 		t.Fatal("resume lost the original WAL request identity")
+	}
+}
+
+func TestNativeCancellationDuringResponseReleasesCheckpointLease(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "result.txt"), []byte("Result: DUNE-84\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			writeSSENativeToolCall(w, "read", "read_file", map[string]any{"path": "result.txt"})
+		case 2:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Verified result: \"}}]}\n\n"))
+			w.(http.Flusher).Flush()
+			cancel()
+			<-r.Context().Done()
+		default:
+			writeSSEChunks(w, []string{"DUNE-84"})
+		}
+	}))
+	defer srv.Close()
+	app := bootScriptedHardeningApp(t, ws, srv.URL+"/v1", "native", "full")
+	defer app.shutdown(context.Background())
+	readOnly := agent.NewActionScope("native read-only replay", []agent.EffectKind{agent.EffectRead}, nil, ws)
+	ctx = agent.WithActionScope(ctx, readOnly)
+	var taskID string
+	app.agentRuntime.SetAfterTurnCheckpointHook(func(_ int, id string) { taskID = id })
+	_, err := app.triggerAgent(ctx, "sess_native_cancel_during_response", "Read result.txt and return its reference.", "", nil)
+	app.agentRuntime.SetAfterTurnCheckpointHook(nil)
+	if !errors.Is(err, context.Canceled) || taskID == "" || requests.Load() != 2 {
+		t.Fatalf("expected cancellation during synthesis: task=%q requests=%d err=%v", taskID, requests.Load(), err)
+	}
+	recovery, err := app.PlanTaskRecovery(taskID, agent.ComputeWorkspaceSourceFingerprint(ws))
+	if err != nil || recovery.CurrentStatus != agent.TaskStateInterrupted || !recovery.CanResumeAutomatically ||
+		recovery.BudgetSnapshot == nil || recovery.BudgetSnapshot.UsedRequests < 2 ||
+		len(recovery.UnknownEffectSteps) != 0 || len(recovery.SafePendingSteps) != 0 {
+		t.Fatalf("expected a released lease and retained model usage: %#v %v", recovery, err)
+	}
+	resumed, err := app.ResumeTaskSafe(taskID, agent.ComputeWorkspaceSourceFingerprint(ws), recovery.FencingToken)
+	if err != nil || resumed.Status != agent.TaskStateCompleted || requests.Load() != 3 {
+		t.Fatalf("resume should synthesize once without repeating the read: state=%s requests=%d err=%v", resumed.Status, requests.Load(), err)
 	}
 }
 
