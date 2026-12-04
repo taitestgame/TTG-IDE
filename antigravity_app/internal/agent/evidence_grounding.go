@@ -315,6 +315,36 @@ func ValidateAuthoritativeVerdictReceipts(receipts []ExecutionReceipt) Authorita
 	return integrity
 }
 
+func verifiedNativeAuthoritativeAction(scope ActionScope, receipts []ExecutionReceipt) bool {
+	hasVerdict := false
+	for _, receipt := range receipts {
+		if len(receipt.AuthoritativeVerdicts) == 0 {
+			continue
+		}
+		if receipt.Outcome == capabilities.OutcomeUnknown || !receiptMatchesActionScopeLineage(scope, receipt) {
+			return false
+		}
+		hasVerdict = true
+	}
+	if !hasVerdict {
+		return false
+	}
+	report := BuildHostAuthoritativeReport(receipts, "", "")
+	if !report.AuthoritativeBindingOK {
+		return false
+	}
+	for _, finding := range report.Findings {
+		if finding.Stale || !finding.ReceiptVerified {
+			continue
+		}
+		switch finding.HostVerdictKind {
+		case capabilities.VerdictKindVerifiedImproved, capabilities.VerdictKindVerifiedRegressed, capabilities.VerdictKindVerifiedEquivalent:
+			return true
+		}
+	}
+	return false
+}
+
 // BuildHostAuthoritativeReport constructs the authoritative, host-rendered report
 // directly from ExecutionReceipts and physically separates verified host findings
 // from unverified AI interpretation. Returns nil when no authoritative verdicts

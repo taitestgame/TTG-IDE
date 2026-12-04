@@ -817,6 +817,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		} else if verify != "" && contract.GateCommand == "" {
 			contract.GateCommand = verify
 		}
+		contract.RequiresAction = contract.RequiresAction || isActionRequiredInContext(ctx)
 		inspection := contract.Expectation == ExpectationInspectionReport && !contract.RequiresStateMutation
 		if (contract.Expectation == ExpectationDirectAnswer || contract.Expectation == ExpectationDefault) && !contract.RequiresAction && len(plan.ToolCalls) == 0 {
 			plan.TaskCompleted = true
@@ -832,6 +833,11 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		}
 		if contract.RequiresStateMutation || !plan.TaskCompleted && auth.HasExplicitTaskGrant {
 			plan.TaskCompleted = verifiedNativeStateChange(contract, scope, receipts)
+			plan.ExecutionEvidenceVerified = plan.TaskCompleted
+		}
+		if !plan.TaskCompleted && contract.Expectation == ExpectationDefault && contract.RequiresAction &&
+			!contract.RequiresStateMutation && !contract.RequiresDeliverableArtifact && len(contract.TargetFiles) == 0 {
+			plan.TaskCompleted = verifiedNativeAuthoritativeAction(scope, receipts)
 			plan.ExecutionEvidenceVerified = plan.TaskCompleted
 		}
 		if inspection || !contract.RequiresStateMutation && resumed != nil && resumed.PermissionScope != nil && resumed.PermissionScope.PermissionMode == "read-only" {

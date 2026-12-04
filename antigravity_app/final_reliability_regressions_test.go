@@ -324,24 +324,35 @@ func TestNativeCheckpointRequiresVerificationBeforeCompletion(t *testing.T) {
 	defer srv.Close()
 	app := bootScriptedHardeningApp(t, t.TempDir(), srv.URL+"/v1", "native", "full")
 	defer app.shutdown(context.Background())
-	const id = "sess_native_required_verification"
-	plan, err := app.triggerAgent(context.Background(), id, "Verify this workspace.", "go test ./...", nil)
-	if err != nil || plan == nil || plan.TaskCompleted || plan.StopReason != "REQUIRED_EVIDENCE_MISSING" {
-		t.Fatalf("unverified model claim completed the task: plan=%+v err=%v", plan, err)
+	for _, requirement := range []struct {
+		session, command string
+		ctx              context.Context
+	}{
+		{"sess_native_required_verification", "go test ./...", context.Background()},
+		{"sess_native_required_action", "", agent.WithActionRequired(context.Background(), true)},
+	} {
+		plan, err := app.triggerAgent(requirement.ctx, requirement.session, "Verify this workspace.", requirement.command, nil)
+		if err != nil || plan == nil || plan.TaskCompleted || plan.StopReason != "REQUIRED_EVIDENCE_MISSING" {
+			t.Fatalf("unverified model claim completed %s: plan=%+v err=%v", requirement.session, plan, err)
+		}
 	}
 	tasks, err := app.ListResumableTasks()
 	if err != nil {
 		t.Fatal(err)
 	}
+	found := 0
 	for _, task := range tasks {
-		if task.SessionID == id {
+		switch task.SessionID {
+		case "sess_native_required_verification", "sess_native_required_action":
 			if task.Status != agent.TaskStateFailed {
-				t.Fatalf("unverified result was persisted as %s", task.Status)
+				t.Fatalf("unverified result for %s was persisted as %s", task.SessionID, task.Status)
 			}
-			return
+			found++
 		}
 	}
-	t.Fatal("missing durable checkpoint for the incomplete task")
+	if found != 2 {
+		t.Fatalf("missing durable checkpoints for incomplete tasks: got %d", found)
+	}
 }
 
 func TestNativeResumeKeepsVerifiedReadsAfterRecoverableFailure(t *testing.T) {
