@@ -4012,14 +4012,8 @@ func (a *App) configureAgentModel(model agent.MultiAIConfig) {
 // [App.agentRuntimeConfigForModel] Tác dụng: Xử lý nghiệp vụ Agent tự hành bộ thực thi AgentRuntime cấu hình hệ thống for Model AI | Gọi tới: agent.ExplicitVisionCapability, agent.DefaultAgentRuntimeConfig, agent.DefaultOutputTokenLimit, a.configuredFallbackModels, a.configuredSubagentModel, a.configuredSubagentWorktreeIsolation.
 func (a *App) agentRuntimeConfigForModel(cfg agent.AgentRuntimeConfig, model agent.MultiAIConfig) agent.AgentRuntimeConfig {
 	// Native-First Stabilization: production Assistant & Vibe default to Native JSON Tool Calling.
-	// Legacy persisted settings or model configs with "text" MUST NOT silently re-enable ERTB
-	// unless the ERTB Canary feature flag is explicitly enabled.
 	cfg.ERTBToolTransport = "native"
-	if agent.IsERTBCanaryEnabled(cfg) {
-		if transport, err := a.GetSetting("ertb_tool_transport"); err == nil && (transport == "native" || transport == "text") {
-			cfg.ERTBToolTransport = transport
-		}
-	}
+
 	cfg.Model = model.Model
 	cfg.ModelConfigID = model.ID
 	cfg.ProviderID = model.ProviderID
@@ -4043,9 +4037,7 @@ func (a *App) agentRuntimeConfigForModel(cfg agent.AgentRuntimeConfig, model age
 	if model.Timeouts != nil {
 		cfg.Timeouts = *model.Timeouts
 	}
-	if model.ToolTransport == "native" || (model.ToolTransport == "text" && agent.IsERTBCanaryEnabled(cfg)) {
-		cfg.ERTBToolTransport = model.ToolTransport
-	}
+
 	cfg.AssistantPromptProfile = model.AssistantPromptProfile
 	cfg.LocalOnly = model.LocalOnly
 	cfg.AllowedRedirectHosts = append([]string(nil), model.AllowedRedirectHosts...)
@@ -4643,19 +4635,10 @@ func (a *App) applyImageInputMode(mode string) error {
 // SaveSetting lưu cấu hình vào SQLite
 // [App.SaveSetting] Tác dụng: Lưu trữ dữ liệu cài đặt người dùng | Gọi tới: json.Unmarshal, a.GetAIModels, json.Marshal, a.database, db.SetSetting, release, a.applyImageInputMode, a.GetSetting, a.SetAgentModel.
 func (a *App) SaveSetting(key, value string) error {
-	if key == "ertb_tool_transport" {
-		value = strings.ToLower(strings.TrimSpace(value))
-		if value != "text" && value != "native" {
-			return fmt.Errorf("giao thức gọi công cụ không hợp lệ: %q", value)
-		}
-		cfg := agent.DefaultAgentRuntimeConfig()
-		if a.agentRuntime != nil {
-			cfg = a.agentRuntime.GetConfig()
-		}
-		if value == "text" && !agent.IsERTBCanaryEnabled(cfg) {
-			return fmt.Errorf("cần bật cờ thử nghiệm ERTB Canary trước khi chọn ERTB text transport")
-		}
+	if key == "ertb_tool_transport" && strings.TrimSpace(value) != "native" {
+		return fmt.Errorf("IDE chỉ hỗ trợ Native JSON tool calling")
 	}
+
 	if key == "model_fallback_chain" {
 		var ids []string
 		if err := json.Unmarshal([]byte(value), &ids); err != nil {
@@ -4701,26 +4684,7 @@ func (a *App) SaveSetting(key, value string) error {
 	if err != nil {
 		return err
 	}
-	if key == "ertb_tool_transport" {
-		if a.agentRuntime != nil {
-			cfg := a.agentRuntime.GetConfig()
-			cfg.ERTBToolTransport = value
-			a.agentRuntime.SetConfig(cfg)
-		}
-		a.assistantMu.Lock()
-		svc := a.assistantSvc
-		a.assistantMu.Unlock()
-		if svc != nil {
-			svc.mu.Lock()
-			rt := svc.runtime
-			svc.mu.Unlock()
-			if rt != nil {
-				cfg := rt.GetConfig()
-				cfg.ERTBToolTransport = value
-				rt.SetConfig(cfg)
-			}
-		}
-	}
+
 	if key == "image_input_mode" {
 		return a.applyImageInputMode(value)
 	}

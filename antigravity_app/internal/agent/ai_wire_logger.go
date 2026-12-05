@@ -159,19 +159,12 @@ func LogAIWireTraffic(
 	}
 	lastLoggedWireSig = sig
 
-	// Phân tích trạng thái [PROTOCOL ROUTER] từ gói tin gửi đi
-	canaryEnabled := !IsERTBCanaryKillSwitchTripped()
 	hasNativeToolsField := strings.Contains(reqFormatted, "\"tools\": [") || strings.Contains(reqFormatted, "\"tool_choice\":")
-	hasERTBDirectivePrompt := strings.Contains(reqFormatted, "[ERTB-ULTRA UNIFIED WIRE PROTOCOL")
-	hasExtractedERTBCalls := output != nil && len(output.ToolCalls) > 0 && !hasNativeToolsField && canaryEnabled
-	selectedProtocol := "ERTB_ULTRA_UNIFIED"
-	routerReason := "ERTB-Ultra Unified active for all tool calls (!call, !patch, !delta, !graph); 46 verbose Native JSON schemas omitted from HTTP wire"
-	if hasNativeToolsField && !hasERTBDirectivePrompt {
+	selectedProtocol := "DIRECT_CHAT_NO_TOOLS"
+	routerReason := "Turn did not require tool schemas"
+	if hasNativeToolsField {
 		selectedProtocol = "NATIVE_JSON"
 		routerReason = "Native JSON tool schemas sent in request body"
-	} else if !hasNativeToolsField && !hasERTBDirectivePrompt && !hasExtractedERTBCalls {
-		selectedProtocol = "DIRECT_CHAT_NO_TOOLS"
-		routerReason = "Turn did not require tool schemas"
 	}
 
 	if currentWireLogMode() != WireLogModeDiagnostic {
@@ -288,9 +281,7 @@ func LogAIWireTraffic(
 	sb.WriteString("[PROTOCOL ROUTER]\n")
 	sb.WriteString("Requested: AUTO\n")
 	sb.WriteString(fmt.Sprintf("Selected: %s\n", selectedProtocol))
-	sb.WriteString("Harness: NATIVE_2_0 (hanesstool2.0 / ResearchHarness20)\n")
-	sb.WriteString(fmt.Sprintf("CanaryEnabled: %v\n", canaryEnabled))
-	sb.WriteString(fmt.Sprintf("EligibleForERTB: %v\n", hasERTBDirectivePrompt))
+	sb.WriteString("Harness: Native JSON\n")
 	sb.WriteString(fmt.Sprintf("NativeSchemasOmitted: %v\n", !hasNativeToolsField))
 	if output != nil && output.RequestedOutputMode != "" {
 		sb.WriteString(fmt.Sprintf("OrchestratorOutputMode: %s (source=%s)\n", output.RequestedOutputMode, output.OrchestratorModeSource))

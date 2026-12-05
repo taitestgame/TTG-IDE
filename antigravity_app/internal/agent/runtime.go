@@ -21,7 +21,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"ttgide/hanesstool"
 	"ttgide/internal/agent/commands"
 	"ttgide/internal/agent/ertb"
 	"ttgide/internal/agent/safety"
@@ -1285,10 +1284,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	loopCtx = context.WithValue(loopCtx, sessionIDContextKey{}, sessionID)
 	failureGuard := &toolFailureGuard{}
 	loopCtx = context.WithValue(loopCtx, toolFailureGuardKey{}, failureGuard)
+	runConfig.ERTBCanaryEnabled = false
+	runConfig.ERTBShadowEnabled = false
+	runConfig.ERTBToolTransport = "native"
 	if harnessProfile.enabled() {
 		runConfig.HarnessProfile = harnessProfile
-		runConfig.ERTBCanaryEnabled = false
-		runConfig.ERTBToolTransport = "native"
 		loopCtx = context.WithValue(loopCtx, harnessProfileContextKey{}, harnessProfile)
 	}
 	loopCtx, stopTask := context.WithTimeout(loopCtx, timeoutSeconds(runConfig.Timeouts.TaskSeconds, 300))
@@ -2290,9 +2290,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		allowProseAfterDuplicate := duplicateActionNudged
 		duplicateActionNudged = false
 		var runtimeNotice string
-		if reqOutputMode == ertb.OutputToolDirective && usesERTBTextTransport(runConfig) {
-			runtimeNotice = "[TTG_RUNTIME_ORCHESTRATION_METADATA]\nOUTPUT_MODE=tool_directive. Return ONLY valid ERTB directives in this response. The first byte must be ASCII !. Do NOT emit `<turn_contract>`, introduction, promise, prose, Markdown, or fabricated tool results. Stop after the directive(s); wait for execution.\n[/TTG_RUNTIME_ORCHESTRATION_METADATA]"
-		}
+
 		evidenceReady, evidenceReason := VerifyEvidenceAgainstContract(contract, actionScope, currentTurnReceipts)
 		if evidenceReady {
 			runtimeNotice = fmt.Sprintf("[TTG_RUNTIME_ORCHESTRATION_METADATA]\n%s\nTool evidence is ready for synthesis, but the task is not completed. If the evidence is sufficient and fair for the user's goal, provide the final natural-language answer with concrete supported facts; otherwise request the next required tool using the active protocol. The runtime will verify the final answer separately.\n[/TTG_RUNTIME_ORCHESTRATION_METADATA]", evidenceReason)
@@ -2350,33 +2348,26 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		recoveredConfig := runConfig
 		var callErr error
 		phase := "model_call"
-		if turn == 1 && contract.RequestedPatch != nil && !planningRequest && IsERTBCanaryEnabled(runConfig) {
-			// The user supplied a complete operation; never ask a model to rewrite its bytes.
-			parsedOutput = &ParsedModelOutput{ERTBWire: ExtractCleanERTBWireBlock(activeUserGoal), FinishReason: "stop", ResolvedOutputMode: ertb.OutputToolDirective.String(), GatewayModeSource: "validated_user_wire"}
-			phase = "validated_user_wire"
-			h.emit("execution_source", sessionID, "validated_user_wire")
-		} else {
-			requireNativeCall := shouldRequireNativeToolChoice(
-				runConfig.ERTBToolTransport,
-				reqOutputMode,
-				requirePlanTool,
-				actionRequired,
-				hasTurnEvidence,
-				evidenceReady,
-				allowProseAfterDuplicate,
-			)
-			if len(activeTurnTools) == 0 || (currentResearch && researchSynthesis) {
-				requireNativeCall = false
-			}
-			cancelTurn := func() {}
-			if currentResearch && observedStructuredResearch && !researchSynthesis {
-				if deadline, ok := loopCtx.Deadline(); ok {
-					turnCtx, cancelTurn = context.WithDeadline(turnCtx, deadline.Add(-researchSynthesisReserve(runConfig.Timeouts)))
-				}
-			}
-			parsedOutput, recoveredConfig, callErr = orch.ExecuteModelTurn(turnCtx, h, turn, sessionID, modelHistory, activeTurnTools, requireNativeCall, runConfig, runtimeNotice)
-			cancelTurn()
+		requireNativeCall := shouldRequireNativeToolChoice(
+			runConfig.ERTBToolTransport,
+			reqOutputMode,
+			requirePlanTool,
+			actionRequired,
+			hasTurnEvidence,
+			evidenceReady,
+			allowProseAfterDuplicate,
+		)
+		if len(activeTurnTools) == 0 || (currentResearch && researchSynthesis) {
+			requireNativeCall = false
 		}
+		cancelTurn := func() {}
+		if currentResearch && observedStructuredResearch && !researchSynthesis {
+			if deadline, ok := loopCtx.Deadline(); ok {
+				turnCtx, cancelTurn = context.WithDeadline(turnCtx, deadline.Add(-researchSynthesisReserve(runConfig.Timeouts)))
+			}
+		}
+		parsedOutput, recoveredConfig, callErr = orch.ExecuteModelTurn(turnCtx, h, turn, sessionID, modelHistory, activeTurnTools, requireNativeCall, runConfig, runtimeNotice)
+		cancelTurn()
 		runConfig = recoveredConfig
 		if callErr == nil && loopCtx.Err() != nil {
 			callErr = loopCtx.Err()
@@ -2858,135 +2849,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			finalAnswer = message
 			hasCallError = true
 			break
-		}
-
-		// ====================================================================
-		// [CHÚ THÍCH NÂNG CẤP ERTB] Điểm nối thực thi trực tiếp ERTB-Ultra Unified Canary (`hanesstool`)
-		// trong vòng lặp ReAct dùng chung cho cả Coding Agent (IDE/Vibe) và Trợ lý (Assistant/OmniCore):
-		//   - Nếu phản hồi của AI chứa khối lệnh ERTB (`!delta`, `!patch`, `!graph`) khi chưa có Native ToolCalls,
-		//     `tryExecuteERTBLegacyCanaryTrusted` sẽ kiểm tra Go AST `EXPECT`, mã băm `#hash`, chống thoát Symlink,
-		//     khóa liên tiến trình `.ertb.lock` có Heartbeat, ghi file tạm duy nhất + `fsync` + `os.Rename`.
-		//   - Nếu ghi đĩa nguyên tử thành công: phát sự kiện `tool_start`/`tool_end` lên giao diện UI,
-		//     lưu lịch sử `executedToolCalls` và tiếp tục vòng lặp ReAct.
-		//   - Nếu phát hiện xung đột (user vừa sửa file hoặc sai `EXPECT`): chặn Fail-Closed (không chạy lặp Native)
-		//     và báo cho AI đọc lại file bằng `read_file`.
-		// ====================================================================
-		if len(parsedOutput.ToolCalls) == 0 && !planningRequest && IsERTBCanaryEnabled(runConfig) && ExtractCleanERTBWireBlock(parsedOutput.ERTBWire) != "" {
-			cleanWire := ExtractCleanERTBWireBlock(parsedOutput.ERTBWire)
-			if err := enforceDomainAuthority(loopCtx, workspaceRoot, runConfig.SessionDir, sessionID, requestID); err != nil {
-				return nil, err
-			}
-			if _, controlled := loopCtx.Value(domainAttemptContextKey{}).(*DomainAttempt); controlled {
-				return nil, fmt.Errorf("UNSUPPORTED_DOMAIN_EFFECT: raw ERTB checkpoint handoff is not implemented")
-			}
-			if err := checkDomainAttemptScope(loopCtx, workspaceRoot, sessionID, requestID); err != nil {
-				return nil, err
-			}
-			canaryTel := h.executeApprovedRawMutation(loopCtx, runConfig, workspaceRoot, sessionID, requestID, cleanWire, actionScope)
-			h.emit("ertb_canary", sessionID, canaryTel)
-			if strings.HasPrefix(canaryTel.AbortReason, "RAW_APPROVAL_") {
-				return nil, fmt.Errorf("%s", canaryTel.AbortReason)
-			}
-			if canaryTel.CanaryActive && !canaryTel.FellBackToNative {
-				// A raw commit changes the file state; an abort can reveal an external edit.
-				// Both require fresh observations, just like native mutation tools.
-				invalidateInspectionKeys(executedKeys)
-				loopDetector.reset()
-				history.Add(map[string]any{
-					"role":    "assistant",
-					"content": cleanWire,
-				})
-				if canaryTel.DiskCommitSucceeded {
-					var summaryLines []string
-					for _, tc := range canaryTel.CompiledCalls {
-						EnrichToolCallMetadata(&tc)
-						if tc.Arguments == nil {
-							tc.Arguments = make(map[string]any)
-						}
-						tc.Arguments["ertb_raw_wire"] = cleanWire
-						targetPath := extractPathArg(tc.Arguments)
-						tc.Result = fmt.Sprintf("[ERTB-Ultra Unified Atomic Commit] Đã cập nhật nguyên tử file %q (Capabilities=%v, Phase=%s)", targetPath, canaryTel.UsedCapabilities, canaryTel.CommitPhase)
-						meta := capabilities.ExecutionProfile(loopCtx, sessionID, "ertb_raw")
-						meta.RequestID = requestID
-						meta.OperationID = canaryTel.TransactionID
-						meta.AttemptID = canaryTel.AttemptID
-						tc.hostExecution = &meta
-						tc.hostHandlerSuccess = true
-						tc.hostOutcome = capabilities.OutcomeCommitted
-						tc.hostEvidence = &capabilities.ToolEvidence{WorkspaceRoot: workspaceRoot, Files: canaryTel.VerifiedFileSHA256}
-						rec := BuildExecutionReceipt(tc, h.capManager)
-						if digest := canaryTel.VerifiedFileSHA256[scopeTargetPath(workspaceRoot, targetPath)]; digest != "" {
-							rec.Metadata["postcondition_sha256"] = digest
-							rec.Metadata["transaction_id"] = canaryTel.TransactionID
-							rec.Metadata["before_sha256"] = canaryTel.BeforeFileSHA256[scopeTargetPath(workspaceRoot, targetPath)]
-						}
-						tc.Receipt = &rec
-						h.emit("tool_start", sessionID, tc)
-						h.emit("tool_end", sessionID, tc)
-						if targetPath != "" {
-							resolved := h.resolveSessionArtifactPath(sessionID, targetPath, tc.Result)
-							h.sessions.recordTouchedFile(sessionID, resolved)
-						}
-						executedToolCalls = append(executedToolCalls, tc)
-						summaryLines = append(summaryLines, tc.Result)
-					}
-					history.Add(map[string]any{
-						"role":    "user",
-						"content": "[ERTB-Ultra Unified Tool Result]:\n" + strings.Join(summaryLines, "\n"),
-					})
-					consecutiveNoToolTurns = 0
-					continue
-				}
-				// Trường hợp Fail-Closed (xung đột EXPECT/#hash, bị chặn bởi ActionScope, hoặc lỗi giữa giao dịch đã rollback):
-				if canaryTel.CommitPhase == hanesstool.CommitPhaseMidTxUnknownConflict {
-					hasCallError, haltedUncertain = true, true
-					finalAnswer = "Đã dừng tự động: UNKNOWN_OUTCOME trong giao dịch ERTB. Không xác định chắc chắn kết quả ghi/rollback; không thực thi lại hoặc chạy bước phụ thuộc. " + canaryTel.AbortReason
-					break
-				}
-				if strings.Contains(canaryTel.AbortReason, "ACTION_OUT_OF_SCOPE") ||
-					strings.Contains(canaryTel.AbortReason, "TARGET_OUT_OF_SCOPE") ||
-					strings.Contains(canaryTel.AbortReason, "ACTION_SCOPE_EXPIRED") ||
-					strings.Contains(canaryTel.AbortReason, "APPROVAL_REQUIRED") {
-					scopeCode := "ACTION_OUT_OF_SCOPE"
-					if strings.Contains(canaryTel.AbortReason, "TARGET_OUT_OF_SCOPE") {
-						scopeCode = "TARGET_OUT_OF_SCOPE"
-					} else if strings.Contains(canaryTel.AbortReason, "ACTION_SCOPE_EXPIRED") {
-						scopeCode = "ACTION_SCOPE_EXPIRED"
-					} else if strings.Contains(canaryTel.AbortReason, "APPROVAL_REQUIRED") {
-						scopeCode = "APPROVAL_REQUIRED"
-					}
-					pe := ertb.FormatERTBProtocolError(scopeCode, "edit_file", canaryTel.AbortReason)
-					blockedCall := ToolCall{
-						ID:      fmt.Sprintf("ertb_scope_%d", turn),
-						Name:    "edit_file",
-						IsError: true,
-						Result:  pe.FormattedMessage,
-						hostExecution: &capabilities.OperationExecutionMeta{
-							TaskID:    sessionID,
-							RequestID: requestID,
-							Origin:    "scope_gate",
-						},
-					}
-					executedToolCalls = append(executedToolCalls, blockedCall)
-					parsedOutput.ERTBWire = ""
-					parsedOutput.ProtocolErrors = append(parsedOutput.ProtocolErrors, pe)
-					if strings.TrimSpace(parsedOutput.ProtocolError) == "" {
-						parsedOutput.ProtocolError = pe.FormattedMessage
-					} else {
-						parsedOutput.ProtocolError += "\n\n" + pe.FormattedMessage
-					}
-				} else {
-					// Tuyệt đối không tự động fallback sang Native JSON để bảo vệ code người dùng.
-					abortMsg := fmt.Sprintf("[ERTB-Ultra Unified Fail-Closed Abort (Phase=%s)]: %s. Read the latest file contents with read_file before editing.", canaryTel.CommitPhase, canaryTel.AbortReason)
-					h.emit("status", sessionID, abortMsg)
-					history.Add(map[string]any{
-						"role":    "user",
-						"content": abortMsg,
-					})
-					consecutiveNoToolTurns = 0
-					continue
-				}
-			}
 		}
 
 		// Bước ValidatingToolBatch (Registry + Schema Validator + ActionScope Authorization):
@@ -3640,7 +3502,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 
 		// Thực thi Tool Calls theo phân đoạn song song / tuần tự an toàn (TTG OmniCore)
-		h.observeERTBShadowTurn(sessionID, turn, runConfig, workspaceRoot, parsedOutput)
 		executableCalls, shadowHandled := orch.ReplayOrSuppressToolBatch(h, turn, parsedOutput.ToolCalls)
 		for _, sup := range shadowHandled {
 			if sup.Receipt == nil {
@@ -3736,15 +3597,8 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						h.emit("tool_end", sessionID, call)
 						return call
 					}
-					// Áp dụng đầy đủ BeforeTool hook, authorization và AfterTool hook thông qua Native Harness 2.0 (ResearchHarness20)
 					var res ToolCall
-					if IsERTBCanaryEnabled(runConfig) {
-						res, _, _ = ExecuteERTBDirectCallViaHarness20WithManager(call, h.capManager, func(c ToolCall) (ToolCall, bool, error) {
-							return h.executeToolCallWithHook(opCtx, sessionID, sessionID, "", c, nil, true)
-						})
-					} else {
-						res, _, _ = h.executeToolCallWithHook(opCtx, sessionID, sessionID, "", call, nil, true)
-					}
+					res, _, _ = h.executeToolCallWithHook(opCtx, sessionID, sessionID, "", call, nil, true)
 					rec := BuildExecutionReceipt(res, h.capManager)
 					rec.Metadata["op_key"] = tcKey
 					res.Receipt = &rec
@@ -4133,16 +3987,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				}
 				var didExecute bool
 				var execErr error
-				if IsERTBCanaryEnabled(runConfig) {
-					didExecute = false // Registry rejection does not mean the handler started.
-					tc, _, execErr = ExecuteERTBDirectCallViaHarness20WithManager(tc, h.capManager, func(c ToolCall) (ToolCall, bool, error) {
-						outTC, did, errE := h.executeToolCallAfterHook(opCtx, sessionID, sessionID, "Checkpoint before: "+cleanGoal, c, &turnCP)
-						didExecute = did
-						return outTC, did, errE
-					})
-				} else {
-					tc, didExecute, execErr = h.executeToolCallAfterHook(opCtx, sessionID, sessionID, "Checkpoint before: "+cleanGoal, tc, &turnCP)
-				}
+				tc, didExecute, execErr = h.executeToolCallAfterHook(opCtx, sessionID, sessionID, "Checkpoint before: "+cleanGoal, tc, &turnCP)
 				if execErr != nil && strings.Contains(execErr.Error(), "UNKNOWN_OUTCOME") {
 					return nil, execErr
 				}

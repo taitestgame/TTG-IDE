@@ -1664,19 +1664,19 @@ const (
 
 // PersistedOpRecord lưu trạng thái bền vững của từng thao tác có tác dụng phụ.
 type PersistedOpRecord struct {
-	Continuation  *DomainContinuation  `json:"continuation,omitempty"` // existing journal control record, never a task dispatcher
-	WorkerClaim   json.RawMessage      `json:"workerClaim,omitempty"`  // native dispatch observation, not task authority
-	ERTBCommit    *ERTBCanaryTelemetry `json:"ertbCommit,omitempty"`
-	RequestID     string               `json:"requestId"`
-	OperationID   string               `json:"operationId"`
-	AttemptID     string               `json:"attemptId,omitempty"`
-	OpKey         string               `json:"opKey"`
-	Tool          string               `json:"tool"`
-	Arguments     map[string]any       `json:"arguments,omitempty"`
-	Status        string               `json:"status"` // PREPARED, EXECUTING, UNKNOWN_OUTCOME, COMMITTED, FAILED
-	AttemptCount  int                  `json:"attemptCount"`
-	ResultSummary string               `json:"resultSummary,omitempty"`
-	UpdatedAt     string               `json:"updatedAt"`
+	Continuation  *DomainContinuation `json:"continuation,omitempty"` // existing journal control record, never a task dispatcher
+	WorkerClaim   json.RawMessage     `json:"workerClaim,omitempty"`  // native dispatch observation, not task authority
+	ERTBCommit    json.RawMessage     `json:"ertbCommit,omitempty"`
+	RequestID     string              `json:"requestId"`
+	OperationID   string              `json:"operationId"`
+	AttemptID     string              `json:"attemptId,omitempty"`
+	OpKey         string              `json:"opKey"`
+	Tool          string              `json:"tool"`
+	Arguments     map[string]any      `json:"arguments,omitempty"`
+	Status        string              `json:"status"` // PREPARED, EXECUTING, UNKNOWN_OUTCOME, COMMITTED, FAILED
+	AttemptCount  int                 `json:"attemptCount"`
+	ResultSummary string              `json:"resultSummary,omitempty"`
+	UpdatedAt     string              `json:"updatedAt"`
 }
 
 type persistedOpLedger struct {

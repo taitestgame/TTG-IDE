@@ -1516,9 +1516,7 @@ func (h *AgentRuntime) callModel(ctx context.Context, sessionID string, messages
 
 // [AgentRuntime.callModelWithConfig] Tác dụng: Gọi kết nối tới Model AI with cấu hình hệ thống | Gọi tới: h.prepareMessagesForVision, h.callModelWithConfigRaw.
 func (h *AgentRuntime) callModelWithConfig(ctx context.Context, sessionID string, cfg AgentRuntimeConfig, messages, tools []map[string]any, requireToolChoice ...bool) (*ParsedModelOutput, error) {
-	if err := validateERTBTransport(cfg); err != nil {
-		return nil, err
-	}
+
 	prepared, err := h.prepareMessagesForVision(ctx, sessionID, cfg, messages)
 	if err != nil {
 		return nil, err
@@ -1528,9 +1526,8 @@ func (h *AgentRuntime) callModelWithConfig(ctx context.Context, sessionID string
 
 // [AgentRuntime.callModelWithConfigRaw] Tác dụng: Gọi kết nối tới Model AI with cấu hình hệ thống raw | Gọi tới: GetWorkspaceRoot, defaultModelProviders, provider.Supports, ctx.Value, activeSession, stream.Touch, Swap, reportProgress, h.emit, touchedFiles, provider.Complete, provider.Name.
 func (h *AgentRuntime) callModelWithConfigRaw(ctx context.Context, sessionID string, cfg AgentRuntimeConfig, messages, tools []map[string]any, requireToolChoice ...bool) (*ParsedModelOutput, error) {
-	if err := validateERTBTransport(cfg); err != nil {
-		return nil, err
-	}
+	cfg.ERTBToolTransport = "native"
+
 	// Project ephemeral per-turn dynamic envelopes ONLY onto the outgoing API request copy;
 	// original user messages in history, checkpoints, and SQLite remain 100% immutable (M2 P0 closure).
 	messages = ProjectMessagesForAPIRequest(messages)
@@ -1649,9 +1646,7 @@ func (h *AgentRuntime) callModelWithConfigRaw(ctx context.Context, sessionID str
 			if provider.Name() != "openai-compatible" {
 				ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 				loggedMessages := formatOpenAIMessages(messages, !ertbActive, cfg.WorkspaceRoot)
-				if ertbActive {
-					loggedMessages = addERTBUltraToolProtocol(loggedMessages, tools)
-				}
+
 				reqMap := map[string]any{
 					"provider": provider.Name(),
 					"model":    cfg.Model,
@@ -1907,9 +1902,7 @@ func anthropicRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]a
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
 	messages = formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
-	if ertbActive {
-		messages = addERTBUltraToolProtocol(messages, tools)
-	}
+
 	outputLimit := cfg.MaxOutputTokens
 	if outputLimit <= 0 {
 		outputLimit = DefaultOutputTokenLimit(cfg.BaseURL)
@@ -2080,7 +2073,7 @@ func readAnthropicEventStream(ctx context.Context, sessionID string, body io.Rea
 }
 
 func readAnthropicEventStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
-	ertbActive := len(ertbActiveOpt) > 0 && ertbActiveOpt[0]
+	const ertbActive = false
 	acc := NewStreamAccumulatorForTransport(sessionID, callbacks.emit, ertbActive)
 	acc.requireNativeIdentity = !ertbActive
 	blocks := make(map[int]map[string]any)
@@ -2511,9 +2504,7 @@ func geminiRequestBody(cfg AgentRuntimeConfig, messages, tools []map[string]any,
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
 	formatted := formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
-	if ertbActive {
-		formatted = addERTBUltraToolProtocol(formatted, tools)
-	}
+
 	contents := make([]map[string]any, 0, len(messages))
 	toolNames := make(map[string]string)
 	includeToolIDs := geminiRequiresToolCallIDs(cfg.Model)
@@ -2891,7 +2882,7 @@ func readGeminiEventStream(ctx context.Context, sessionID string, source io.Read
 }
 
 func readGeminiEventStreamWithCapture(ctx context.Context, sessionID string, source io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
-	ertbActive := len(ertbActiveOpt) > 0 && ertbActiveOpt[0]
+	const ertbActive = false
 	output := &ParsedModelOutput{RawMessage: map[string]any{}, Usage: &ModelUsage{}}
 	reqMode, _ := TurnOutputModeFromContext(ctx)
 	streamFilter := newIncrementalStreamFilterForTransport(reqMode, ertbActive)
@@ -3214,9 +3205,7 @@ func callOpenAIResponses(ctx context.Context, cfg AgentRuntimeConfig, sessionID 
 	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
 	useNativeTools := len(tools) > 0 && !ertbActive
 	formatted := formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
-	if ertbActive {
-		formatted = addERTBUltraToolProtocol(formatted, tools)
-	}
+
 	input, err := responsesInput(formatted)
 	if err != nil {
 		return nil, err
@@ -3508,7 +3497,7 @@ func readOpenAIResponsesStream(ctx context.Context, sessionID string, body io.Re
 }
 
 func readOpenAIResponsesStreamWithCapture(ctx context.Context, sessionID string, body io.Reader, callbacks modelCallbacks, capture *streamAttemptCapture, ertbActiveOpt ...bool) (*ParsedModelOutput, error) {
-	ertbActive := len(ertbActiveOpt) > 0 && ertbActiveOpt[0]
+	const ertbActive = false
 	reqMode, _ := TurnOutputModeFromContext(ctx)
 	var text strings.Builder
 	var thinking strings.Builder
@@ -3896,24 +3885,22 @@ type incrementalStreamFilter struct {
 }
 
 func newIncrementalStreamFilter() *incrementalStreamFilter {
-	return newIncrementalStreamFilterForTransport(ertb.OutputModeAuto, true)
+	return newIncrementalStreamFilterForTransport(ertb.OutputModeAuto, false)
 }
 
 func newIncrementalStreamFilterWithMode(mode ertb.OutputMode) *incrementalStreamFilter {
-	return newIncrementalStreamFilterForTransport(mode, true)
+	return newIncrementalStreamFilterForTransport(mode, false)
 }
 
 // newIncrementalStreamFilterForTransport creates an O(N) incremental SSE filter.
 // When ertbEnabled is false (Native JSON Tool Calling mode), ertbGateway is NEVER
 // instantiated or called — streaming only strips <think> and <turn_contract> tags.
-func newIncrementalStreamFilterForTransport(mode ertb.OutputMode, ertbEnabled bool) *incrementalStreamFilter {
+func newIncrementalStreamFilterForTransport(_ ertb.OutputMode, _ bool) *incrementalStreamFilter {
 	f := &incrementalStreamFilter{
-		ertbEnabled: ertbEnabled,
+
 		atLineStart: true,
 	}
-	if ertbEnabled {
-		f.ertbGateway = ertb.NewERTBStreamingGatewayWithMode(mode)
-	}
+
 	return f
 }
 
@@ -4334,7 +4321,7 @@ type StreamAccumulator struct {
 // NewStreamAccumulator khởi tạo bộ tích lũy stream
 // [NewStreamAccumulator] Tác dụng: Khởi tạo đối tượng mới cho luồng dữ liệu SSE Stream accumulator | Tệp: internal/agent/providers.go.
 func NewStreamAccumulator(activeSessID string, emit func(evtType string, sessionID string, payload any)) *StreamAccumulator {
-	return NewStreamAccumulatorForTransport(activeSessID, emit, true)
+	return NewStreamAccumulatorForTransport(activeSessID, emit, false)
 }
 
 // NewStreamAccumulatorForTransport creates a StreamAccumulator scoped to the active transport.
@@ -4342,13 +4329,13 @@ func NewStreamAccumulator(activeSessID string, emit func(evtType string, session
 func NewStreamAccumulatorForTransport(activeSessID string, emit func(evtType string, sessionID string, payload any), ertbActive bool) *StreamAccumulator {
 	sf := newIncrementalStreamFilterForTransport(ertb.OutputModeAuto, ertbActive)
 	return &StreamAccumulator{
-		byIndex:      make(map[int]*rawToolCallDelta),
-		byID:         make(map[string]*rawToolCallDelta),
-		activeSessID: activeSessID,
-		startTime:    time.Now(),
-		eventEmitter: emit,
-		ertbGateway:  sf.ertbGateway,
-		streamFilter: sf,
+		byIndex:               make(map[int]*rawToolCallDelta),
+		byID:                  make(map[string]*rawToolCallDelta),
+		activeSessID:          activeSessID,
+		startTime:             time.Now(),
+		eventEmitter:          emit,
+		requireNativeIdentity: true,
+		streamFilter:          sf,
 	}
 }
 
@@ -4785,7 +4772,7 @@ func extractUserStreamText(full string) string {
 		return ""
 	}
 	userText = StripTurnContractBlocks(userText)
-	return ertb.NewERTBStreamingGateway().IngestChunk(userText)
+	return stripBareDirectiveLinesPure(userText)
 }
 
 // Finalize ráp nối toàn bộ dữ liệu hoàn chỉnh sau khi kết thúc stream (data: [DONE])
@@ -5265,11 +5252,7 @@ func runtimeConfigForFallback(current AgentRuntimeConfig, model MultiAIConfig, r
 	if model.Timeouts != nil {
 		current.Timeouts = *model.Timeouts
 	}
-	if model.ToolTransport == "native" || (model.ToolTransport == "text" && IsERTBCanaryEnabled(current)) {
-		current.ERTBToolTransport = model.ToolTransport
-	} else {
-		current.ERTBToolTransport = "native"
-	}
+
 	current.AssistantPromptProfile = model.AssistantPromptProfile
 	current.LocalOnly = model.LocalOnly
 	current.AllowedRedirectHosts = append([]string(nil), model.AllowedRedirectHosts...)

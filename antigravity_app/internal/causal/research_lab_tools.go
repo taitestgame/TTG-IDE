@@ -574,14 +574,6 @@ func RegisterResearchLabTools(cm *capabilities.Manager, deps ResearchLabToolDeps
 		return
 	}
 	// Register Research Lab tool IDs in Harness 2.0's official dynamic registry with exact EffectKinds.
-	agent.RegisterDynamicHarness20Tool("living_codebase_analyze", agent.EffectRead)
-	agent.RegisterDynamicHarness20Tool("causal_analyze_failure", agent.EffectRead)
-	agent.RegisterDynamicHarness20Tool("experiment_run_controlled", agent.EffectSystem)
-	agent.RegisterDynamicHarness20Tool("experiment_run_workspace", agent.EffectSystem)
-	agent.RegisterDynamicHarness20Tool("causal_verify_experiment", agent.EffectRead)
-	agent.RegisterDynamicHarness20Tool("learning_record_verified", agent.EffectFileWrite)
-	agent.RegisterDynamicHarness20Tool("learning_query_verified", agent.EffectRead)
-	agent.RegisterDynamicHarness20Tool("research_manage_hypotheses", agent.EffectExternal)
 	var (
 		mu        sync.Mutex
 		refreshMu sync.Mutex

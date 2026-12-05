@@ -21,20 +21,11 @@ func ResetNativeModeERTBParserHits() {
 	nativeModeERTBParserHits.Store(0)
 }
 
-func usesERTBTextTransport(cfg AgentRuntimeConfig) bool {
-	if !IsERTBCanaryEnabled(cfg) {
-		return false
-	}
-	t := strings.ToLower(strings.TrimSpace(cfg.ERTBToolTransport))
-	if t == "native" {
-		return false
-	}
-	return t == "text" || t == ""
-}
+// The application has one provider tool transport. Persisted transport
+// values are retained only for reopening data with an earlier release.
+func usesERTBTextTransport(AgentRuntimeConfig) bool { return false }
 
-func isNativeToolTransport(cfg AgentRuntimeConfig) bool {
-	return !usesERTBTextTransport(cfg)
-}
+func isNativeToolTransport(AgentRuntimeConfig) bool { return true }
 
 func validateNativeCallIdentity(calls []ToolCall) error {
 	seen := make(map[string]bool, len(calls))
@@ -48,17 +39,6 @@ func validateNativeCallIdentity(calls []ToolCall) error {
 		seen[call.ID] = true
 	}
 	return nil
-}
-
-func validateERTBTransport(cfg AgentRuntimeConfig) error {
-	switch strings.ToLower(strings.TrimSpace(cfg.ERTBToolTransport)) {
-	case "", "native":
-		return nil
-	case "text":
-		return nil
-	default:
-		return fmt.Errorf("unsupported ERTB tool transport %q", cfg.ERTBToolTransport)
-	}
 }
 
 // isPureTextualDirectiveOnly detects responses consisting EXCLUSIVELY of raw textual
@@ -121,4 +101,33 @@ func stripBareDirectiveLinesPure(text string) string {
 		out = append(out, ln)
 	}
 	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
+// stripUnverifiedToolResultText truncates model-authored result envelopes while
+// leaving quoted examples and fenced code intact. Real results enter history
+// through the tool receipt path.
+func stripUnverifiedToolResultText(text string) (string, bool) {
+	markers := []string{"[tool result]", "<tool_result>", "<tool-result>", "[ertb-ultra unified tool result]", "<untrusted_tool_result"}
+	var fence string
+	offset := 0
+	for _, line := range strings.SplitAfter(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case fence != "":
+			if strings.HasPrefix(trimmed, fence) {
+				fence = ""
+			}
+		case strings.HasPrefix(trimmed, "```"), strings.HasPrefix(trimmed, "~~~"):
+			fence = trimmed[:3]
+		case !strings.HasPrefix(trimmed, ">"):
+			lower := strings.ToLower(trimmed)
+			for _, marker := range markers {
+				if strings.HasPrefix(lower, marker) {
+					return strings.TrimRight(text[:offset], " \t\r\n"), true
+				}
+			}
+		}
+		offset += len(line)
+	}
+	return text, false
 }

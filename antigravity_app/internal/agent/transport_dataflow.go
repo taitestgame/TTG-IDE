@@ -6,14 +6,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
-	"ttgide/internal/agent/ertb"
 	"ttgide/internal/capabilities"
 )
 
-// DataflowInput is host metadata for a batch. A Native call ID or an ERTB
-// step ID identifies the already-declared producer. Wire arguments are literals.
+// DataflowInput is host metadata for a batch. A Native call ID identifies the already-declared producer. Wire arguments are literals.
 type DataflowInput struct {
 	From  string
 	Field string
@@ -23,33 +20,6 @@ type DataflowInput struct {
 // It is an opt-in dispatch entry for a host, outside the default model loop.
 func (h *AgentRuntime) ExecuteNativeDataflow(ctx context.Context, session string, calls []ToolCall, edges map[string]map[string]DataflowInput) ([]ToolCall, error) {
 	return h.executeDataflowBatch(ctx, session, calls, edges, nil)
-}
-
-// ExecuteERTBGraphDataflow accepts the existing read-only search/MCP graph
-// subset. Transactional graphs remain on the existing guarded mutation path.
-func (h *AgentRuntime) ExecuteERTBGraphDataflow(ctx context.Context, session, wire string, edges map[string]map[string]DataflowInput) ([]ToolCall, error) {
-	if !utf8.ValidString(wire) || !strings.HasSuffix(strings.TrimSpace(wire), "\n>>>") {
-		return nil, fmt.Errorf("DATAFLOW_INVALID_GRAPH")
-	}
-	env, err := ertb.DecodeERTBUltraUnified(wire)
-	if err != nil || env.Graph == nil || env.Graph.RollbackOnFail || env.Graph.CommitIfVerifyID != "" {
-		return nil, fmt.Errorf("DATAFLOW_INVALID_GRAPH")
-	}
-	graph := env.Graph
-	calls := make([]ToolCall, 0, len(graph.Nodes))
-	after := make(map[string][]string, len(graph.Nodes))
-	for _, node := range graph.Nodes {
-		if node.Kind != "WEB_SEARCH" && (node.Kind != "MCP_CALL" || !strings.HasPrefix(node.ToolName, "mcp__")) {
-			return nil, fmt.Errorf("DATAFLOW_UNSUPPORTED_GRAPH_NODE")
-		}
-		args := make(map[string]any, len(node.ToolArgs))
-		for name, value := range node.ToolArgs {
-			args[name] = value
-		}
-		calls = append(calls, ToolCall{ID: node.StepID, Name: node.ToolName, Arguments: args})
-		after[node.StepID] = node.DependsOn
-	}
-	return h.executeDataflowBatch(ctx, session, calls, edges, after)
 }
 
 func (h *AgentRuntime) executeDataflowBatch(ctx context.Context, session string, calls []ToolCall, edges map[string]map[string]DataflowInput, after map[string][]string) ([]ToolCall, error) {

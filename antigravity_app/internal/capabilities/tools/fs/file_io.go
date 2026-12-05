@@ -26,7 +26,6 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
-	"ttgide/internal/agent/ertb"
 	"ttgide/internal/capabilities"
 )
 
@@ -58,7 +57,7 @@ func RegisterReadFileTool(m *capabilities.Manager, workspaceRoot string) {
 			return "", err
 		}
 		var contentStr string
-		var rawPatchable bool
+
 		if strings.EqualFold(filepath.Ext(fullPath), ".docx") {
 			extracted, dErr := extractDocxText(fullPath)
 			if dErr != nil {
@@ -78,7 +77,7 @@ func RegisterReadFileTool(m *capabilities.Manager, workspaceRoot string) {
 				return "", fmt.Errorf("cannot open file to read: %w", err)
 			}
 			contentStr = DecodeToUTF8(rawBytes)
-			rawPatchable = utf8.Valid(rawBytes) && bytes.Equal(rawBytes, []byte(contentStr))
+
 		}
 
 		startLine := max(1, parseIntArg(args["start_line"], args["StartLine"]))
@@ -122,9 +121,7 @@ func RegisterReadFileTool(m *capabilities.Manager, workspaceRoot string) {
 		}
 
 		result := strings.Join(lines, "\n")
-		if rawPatchable && len(lines) > 0 {
-			result = fmt.Sprintf("[ERTB_ANCHOR @L%d..L%d#%s]\n[RESOLVED_PATH: %s]\n", startLine, endLine, ertb.ComputeExactAnchorHash(contentStr, startLine, endLine), fullPath) + result
-		} else if len(lines) > 0 {
+		if len(lines) > 0 {
 			result = fmt.Sprintf("[RESOLVED_PATH: %s]\n", fullPath) + result
 		}
 		if totalLines > endLine {
@@ -137,7 +134,7 @@ func RegisterReadFileTool(m *capabilities.Manager, workspaceRoot string) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:        "read_file",
-			Description: "Read file contents with line numbers and an ERTB anchor hash for the displayed UTF-8 range. Detects binary files. Use start_line/end_line to obtain the exact range needed for a guarded patch.",
+			Description: "Read file contents with line numbers and the resolved path. Detects binary files. Use start_line/end_line to inspect the exact range before editing.",
 			Category:    "fs",
 			Parameters: map[string]any{
 				"type": "object",
@@ -288,8 +285,8 @@ var (
 )
 
 type ooxmlContentTypes struct {
-	XMLName   xml.Name `xml:"Types"`
-	Defaults  []struct {
+	XMLName  xml.Name `xml:"Types"`
+	Defaults []struct {
 		Extension   string `xml:"Extension,attr"`
 		ContentType string `xml:"ContentType,attr"`
 	} `xml:"Default"`
