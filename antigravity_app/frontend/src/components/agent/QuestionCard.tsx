@@ -13,6 +13,7 @@ export interface PendingQuestionData {
   options: string[];
   allowCustom?: boolean;
   isMultiSelect?: boolean;
+  approvalId?: string;
   modelName?: string;
 }
 

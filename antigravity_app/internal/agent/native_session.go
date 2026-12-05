@@ -489,13 +489,14 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	}
 	promptAllowed, _ := ctx.Value(nativeInteractiveApprovalKey{}).(bool)
 	executionTime := timeoutSeconds(cfg.Timeouts.TaskSeconds, 300)
-	turnTime := executionTime
+	var cancel context.CancelFunc
 	if promptAllowed {
-		budget := &nativeApprovalTime{executionDeadline: time.Now().Add(executionTime), waitRemaining: nativeApprovalWait}
+		budget := &nativeApprovalTime{executionDeadline: time.Now().Add(executionTime)}
 		ctx = context.WithValue(ctx, nativeApprovalTimeKey{}, budget)
-		turnTime += nativeApprovalWait
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, executionTime)
 	}
-	ctx, cancel := context.WithTimeout(ctx, turnTime)
 	defer cancel()
 	h.sessions.lifecycle.setCancel(id, cancel)
 	defer h.sessions.lifecycle.removeCancel(id)
@@ -660,8 +661,6 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			switch {
 			case resultPlan != nil && resultPlan.UnknownOutcome:
 				state = TaskStateUnknownOutcome
-			case errors.Is(runErr, errNativeApprovalTimeout):
-				state = TaskStateInterrupted
 			case ctx.Err() != nil && errors.Is(runErr, ctx.Err()):
 				if savedInterruption {
 					return
@@ -748,7 +747,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 					})
 					return approved, err
 				})
-				if approvalErr != nil && (ctx.Err() != nil || errors.Is(approvalErr, errNativeApprovalTimeout) || errors.Is(approvalErr, context.DeadlineExceeded)) {
+				if approvalErr != nil && (ctx.Err() != nil || errors.Is(approvalErr, context.DeadlineExceeded)) {
 					return "", approvalErr
 				}
 				if !granted || approvalErr != nil {
@@ -940,10 +939,6 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	var provider *nativeProviderFailure
 	deadline, hasDeadline := nativeExecutionDeadline(ctx)
 	taskDeadline := errors.Is(err, context.DeadlineExceeded) && (errors.Is(ctx.Err(), context.DeadlineExceeded) || hasDeadline && !time.Now().Before(deadline))
-	if errors.Is(err, errNativeApprovalTimeout) {
-		plan.StopReason = "APPROVAL_TIMEOUT"
-		plan.TaskStatus = TaskStateInterrupted
-	}
 	providerFailed := errors.As(err, &provider) && !errors.Is(err, context.Canceled) && !errors.Is(err, nh.ErrSynthesisOnly)
 	if plan.UnknownOutcome {
 		plan.StopReason = "UNKNOWN_OUTCOME"

@@ -523,6 +523,7 @@ func (pn *PermissionNegotiator) NegotiateCapabilities(
 
 	reqCopy := req
 	reqCopy.RequestedCapabilities = withinCeiling
+	workspaceGeneration := h.currentWorkspaceGeneration()
 	grant, ok, authErr := authHandler(ctx, reqCopy)
 
 	// Re-check revocation, cancellation, and expiration AFTER waiting on authHandler!
@@ -533,8 +534,19 @@ func (pn *PermissionNegotiator) NegotiateCapabilities(
 		return false, nil, ctx.Err()
 	}
 	nowAfter := time.Now()
+	interactive, _ := ctx.Value(nativeApprovalTimeKey{}).(*nativeApprovalTime)
+	if interactive != nil && (h.currentWorkspaceGeneration() != workspaceGeneration || h.GetPermissionMode() != req.PermissionMode) {
+		return false, nil, fmt.Errorf("ACTION_OUT_OF_SCOPE: workspace or permission mode changed while awaiting approval")
+	}
 	if isActionScopeExpiredAt(taskAuth.HostCeiling, nowAfter) || isActionScopeExpiredAt(taskAuth.TrustedTaskScope, nowAfter) {
-		return false, nil, fmt.Errorf("ACTION_SCOPE_EXPIRED: scope expired while awaiting approval")
+		if interactive == nil || authErr != nil || !ok || taskAuth.HasExplicitTaskGrant || taskAuth.Provenance != "ungranted_default_readonly" {
+			return false, nil, fmt.Errorf("ACTION_SCOPE_EXPIRED: scope expired while awaiting approval")
+		}
+		// A first grant is issued at the operator's decision. Refresh only the
+		// ungranted baseline's expiry, preserving its targets and restrictions.
+		fresh := ResolveHostCeilingScope(req.PermissionMode, false, nil, req.WorkspaceRoot)
+		taskAuth.HostCeiling.ExpiresAt = fresh.ExpiresAt
+		taskAuth.TrustedTaskScope.ExpiresAt = fresh.ExpiresAt
 	}
 	if authErr != nil || !ok {
 		pn.mu.Lock()

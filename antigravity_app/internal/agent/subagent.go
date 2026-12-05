@@ -8,6 +8,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -190,17 +191,41 @@ func HasQuestionResponder(ctx context.Context) bool {
 	return ok
 }
 
-// AskQuestion gửi câu hỏi tương tác lên giao diện người dùng qua Wails và chờ phản hồi (Antigravity/Cline parity)
-// [AgentRuntime.AskQuestion] Tác dụng: Xử lý nghiệp vụ ask question | Gọi tới: ctx.Value, reportProgress, ask, activeSession, h.emit, ctx.Err.
-func (h *AgentRuntime) AskQuestion(ctx context.Context, question string, options []string, allowCustom bool) (string, error) {
-	return h.askQuestion(ctx, question, options, allowCustom, true)
-}
-
+// AskSingleChoiceQuestion binds a capability decision to the active prompt ID.
 func (h *AgentRuntime) AskSingleChoiceQuestion(ctx context.Context, question string, options []string) (string, error) {
-	return h.askQuestion(ctx, question, options, false, false)
+	if ask, ok := ctx.Value(questionResponderKey{}).(func(context.Context, string, []string, bool) (string, error)); ok {
+		return ask(ctx, question, options, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	session, _ := ctx.Value(sessionIDContextKey{}).(string)
+	if session == "" || os.Getenv("TTG_ASSISTANT_TEST") == "1" || os.Getenv("TTG_LIVE_CANARY") == "1" {
+		return "", errors.New("interactive approval requires an active IDE session")
+	}
+	id := rand.Text()
+	if len(options) != 2 {
+		return "", errors.New("task approval requires approve and deny options")
+	}
+	answer := h.sessions.lifecycle.registerApproval(id)
+	defer h.sessions.lifecycle.removeApproval(id)
+	h.emit("ask_question", session, map[string]any{
+		"question": question, "options": options, "allowCustom": false, "isMultiSelect": false, "approvalId": id,
+	})
+	defer h.emit("question_resolved", session, map[string]string{"approvalId": id})
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case approved := <-answer:
+		if approved {
+			return options[0], ctx.Err()
+		}
+		return options[1], ctx.Err()
+	}
 }
 
-func (h *AgentRuntime) askQuestion(ctx context.Context, question string, options []string, allowCustom, multiSelect bool) (string, error) {
+// AskQuestion gửi câu hỏi tương tác lên giao diện người dùng qua Wails và chờ phản hồi.
+func (h *AgentRuntime) AskQuestion(ctx context.Context, question string, options []string, allowCustom bool) (string, error) {
 	if ask, ok := ctx.Value(questionResponderKey{}).(func(context.Context, string, []string, bool) (string, error)); ok {
 		reportProgress(ctx, "Đang chờ bạn trả lời")
 		return ask(ctx, question, options, allowCustom)
@@ -231,10 +256,9 @@ func (h *AgentRuntime) askQuestion(ctx context.Context, question string, options
 		default:
 		}
 		h.emit("ask_question", sessID, map[string]any{
-			"question":      question,
-			"options":       options,
-			"allowCustom":   allowCustom,
-			"isMultiSelect": multiSelect,
+			"question":    question,
+			"options":     options,
+			"allowCustom": allowCustom,
 		})
 		h.emit("question_resolved", sessID, nil)
 		return "Interactive user prompt is unavailable in this non-interactive session; proceed directly using the information and constraints already provided, and state any irreducible assumptions explicitly.", nil
@@ -246,10 +270,9 @@ func (h *AgentRuntime) askQuestion(ctx context.Context, question string, options
 	}
 
 	h.emit("ask_question", sessID, map[string]any{
-		"question":      question,
-		"options":       options,
-		"allowCustom":   allowCustom,
-		"isMultiSelect": multiSelect,
+		"question":    question,
+		"options":     options,
+		"allowCustom": allowCustom,
 	})
 	defer h.emit("question_resolved", sessID, nil)
 

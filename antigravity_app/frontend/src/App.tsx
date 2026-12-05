@@ -102,10 +102,17 @@ export const App: React.FC = () => {
   const turnStartSecRef = useRef<number>(1);
   const [pendingQuestion, setPendingQuestion] = useState<PendingQuestionData | null>(null);
 
-  const handleAnswerQuestion = (ans: string) => {
-    WailsService.answerQuestion(ans);
-    setPendingQuestion(null);
-    if (!chatLoading) {
+  const handleAnswerQuestion = async (ans: string) => {
+    const approvalId = pendingQuestion?.approvalId;
+    if (approvalId) {
+      const accepted = await WailsService.resolveToolApproval(approvalId, ans === pendingQuestion?.options[0]).catch(() => false);
+      setPendingQuestion((pending) => pending?.approvalId === approvalId ? null : pending);
+      if (!accepted) return;
+    } else {
+      WailsService.answerQuestion(ans);
+      setPendingQuestion(null);
+    }
+    if (!chatLoading && !approvalId) {
       // Khi Agent đã kết thúc lượt trước, người dùng bấm nút option sẽ tự động gửi như tin nhắn mới!
       handleSendMessage(ans);
       return;
@@ -1446,9 +1453,12 @@ export const App: React.FC = () => {
             options: Array.isArray(payload.options) ? payload.options : [],
             allowCustom: payload.allowCustom ?? true,
             isMultiSelect: payload.isMultiSelect ?? true,
+            approvalId: typeof payload.approvalId === 'string' ? payload.approvalId : undefined,
           });
           setLiveStatus(`Chờ bạn lựa chọn: ${payload.question.slice(0, 45)}...`);
         }
+      } else if (evt.type === 'question_resolved' && evt.payload?.approvalId) {
+        setPendingQuestion((pending) => pending?.approvalId === evt.payload.approvalId ? null : pending);
       } else if (evt.type === 'tool_start') {
         const tc = evt.payload as ToolCall;
         if (tc) {

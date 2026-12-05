@@ -2,22 +2,16 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"time"
 )
-
-const nativeApprovalWait = 5 * time.Minute
-
-var errNativeApprovalTimeout = errors.New("Đã hết thời gian chờ cấp quyền. Lệnh chưa chạy. Hãy gửi lại yêu cầu để cấp quyền cho lượt mới")
 
 type nativeApprovalTimeKey struct{}
 
 // The Core runs model requests, approval, and tool execution sequentially.
 // Only the operator prompt pauses the execution budget. The parent context
-// retains cancellation and a hard deadline for the whole turn.
+// remains cancellable and any caller-supplied deadline still applies.
 type nativeApprovalTime struct {
 	executionDeadline time.Time
-	waitRemaining     time.Duration
 }
 
 func nativeExecutionDeadline(ctx context.Context) (time.Time, bool) {
@@ -44,23 +38,10 @@ func waitForNativeApproval(ctx context.Context, ask func(context.Context) (bool,
 	if !started.Before(budget.executionDeadline) {
 		return false, context.DeadlineExceeded
 	}
-	if budget.waitRemaining <= 0 {
-		return false, errNativeApprovalTimeout
-	}
-	waitCtx, cancel := context.WithTimeoutCause(ctx, budget.waitRemaining, errNativeApprovalTimeout)
-	defer cancel()
-	granted, err := ask(waitCtx)
-	elapsed := min(time.Since(started), budget.waitRemaining)
-	budget.waitRemaining -= elapsed
-	budget.executionDeadline = budget.executionDeadline.Add(elapsed)
+	granted, err := ask(ctx)
+	budget.executionDeadline = budget.executionDeadline.Add(time.Since(started))
 	if ctx.Err() != nil {
 		return false, ctx.Err()
-	}
-	if waitCtx.Err() != nil {
-		return false, context.Cause(waitCtx)
-	}
-	if deadline, ok := waitCtx.Deadline(); ok && !time.Now().Before(deadline) {
-		return false, errNativeApprovalTimeout
 	}
 	return granted, err
 }
