@@ -72,6 +72,12 @@ func requestsNativeTest(input string) bool {
 
 type nativeStoreKey struct{}
 type nativeInteractiveApprovalKey struct{}
+type nativeCodingEntryKey struct{}
+
+// WithNativeCodingEntry marks a host-owned Vibe entry point. It does not grant capabilities.
+func WithNativeCodingEntry(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nativeCodingEntryKey{}, true)
+}
 
 // WithNativeInteractiveApproval enables the existing operator prompt for an IDE turn.
 func WithNativeInteractiveApproval(ctx context.Context) context.Context {
@@ -444,6 +450,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if err != nil {
 		return nil, err
 	}
+	codingEntry, _ := ctx.Value(nativeCodingEntryKey{}).(bool)
+	codingTask := profile == HarnessCoding || codingEntry
 	ctx = context.WithValue(ctx, harnessProfileContextKey{}, profile)
 	core, err := nh.Open(ctx, db)
 	if err != nil {
@@ -860,7 +868,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		h.discloseToolForSession(id, "list_mcp_tools")
 		h.discloseToolForSession(id, "call_mcp_tool")
 	}
-	if profile == HarnessCoding {
+	if codingTask {
 		for _, name := range []string{"edit_file", "run_command"} {
 			if registry.Registered(name) {
 				h.discloseToolForSession(id, name)
@@ -879,7 +887,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	if system == "" {
 		system = "Inspect relevant workspace files before editing. Use the smallest justified change and verify it with the available tools. For an isolated test command use a direct command without shell chaining or redirection."
 	}
-	if profile == HarnessCoding {
+	if codingTask {
 		system += "\nFor a code change, read the relevant source and existing tests together when possible. Skip unrelated files. Use the disclosed edit tool once the change is understood; request approval through the normal tool call. When asked to run tests, verify after the last edit and report the actual result."
 	}
 	system += "\n" + nativeToolGuidance

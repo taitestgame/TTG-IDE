@@ -2019,7 +2019,7 @@ func (a *App) triggerAgent(ctx context.Context, sessionID, prompt, verifyCmd str
 	a.beginAgentRun(sessionID)
 	defer a.endAgentRun(sessionID)
 	// D07: UI-attached files are read-only context attachments, NEVER an automatic mutation grant.
-	execCtx := agent.WithReadOnlyContextFiles(ctx, files)
+	execCtx := agent.WithNativeCodingEntry(agent.WithReadOnlyContextFiles(ctx, files))
 	return a.nativeSession(execCtx, a.currentWorkspaceGeneration(), a.activeWorkspace(), a.agentRuntime, sessionID, "", prompt, verifyCmd, nil, a.agentRuntime.GetConfig())
 }
 
