@@ -193,12 +193,23 @@ func HasQuestionResponder(ctx context.Context) bool {
 // AskQuestion gửi câu hỏi tương tác lên giao diện người dùng qua Wails và chờ phản hồi (Antigravity/Cline parity)
 // [AgentRuntime.AskQuestion] Tác dụng: Xử lý nghiệp vụ ask question | Gọi tới: ctx.Value, reportProgress, ask, activeSession, h.emit, ctx.Err.
 func (h *AgentRuntime) AskQuestion(ctx context.Context, question string, options []string, allowCustom bool) (string, error) {
+	return h.askQuestion(ctx, question, options, allowCustom, true)
+}
+
+func (h *AgentRuntime) AskSingleChoiceQuestion(ctx context.Context, question string, options []string) (string, error) {
+	return h.askQuestion(ctx, question, options, false, false)
+}
+
+func (h *AgentRuntime) askQuestion(ctx context.Context, question string, options []string, allowCustom, multiSelect bool) (string, error) {
 	if ask, ok := ctx.Value(questionResponderKey{}).(func(context.Context, string, []string, bool) (string, error)); ok {
 		reportProgress(ctx, "Đang chờ bạn trả lời")
 		return ask(ctx, question, options, allowCustom)
 	}
 	h.askMu.Lock()
 	defer h.askMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if h.askChan == nil {
 		h.askChan = make(chan string, 1)
 	}
@@ -220,9 +231,10 @@ func (h *AgentRuntime) AskQuestion(ctx context.Context, question string, options
 		default:
 		}
 		h.emit("ask_question", sessID, map[string]any{
-			"question":    question,
-			"options":     options,
-			"allowCustom": allowCustom,
+			"question":      question,
+			"options":       options,
+			"allowCustom":   allowCustom,
+			"isMultiSelect": multiSelect,
 		})
 		h.emit("question_resolved", sessID, nil)
 		return "Interactive user prompt is unavailable in this non-interactive session; proceed directly using the information and constraints already provided, and state any irreducible assumptions explicitly.", nil
@@ -234,9 +246,10 @@ func (h *AgentRuntime) AskQuestion(ctx context.Context, question string, options
 	}
 
 	h.emit("ask_question", sessID, map[string]any{
-		"question":    question,
-		"options":     options,
-		"allowCustom": allowCustom,
+		"question":      question,
+		"options":       options,
+		"allowCustom":   allowCustom,
+		"isMultiSelect": multiSelect,
 	})
 	defer h.emit("question_resolved", sessID, nil)
 

@@ -880,9 +880,12 @@ func (a *App) wireVisionAnalyzeForRuntime(runtime *agent.AgentRuntime, manager *
 		if len(req.RequestedTargets) > 0 {
 			q = fmt.Sprintf("Authorize task capabilities [%s] for target(s) %v?", strings.Join(caps, ", "), req.RequestedTargets)
 		}
-		ans, err := runtime.AskQuestion(ctx, q, []string{approveOpt, denyOpt}, false)
+		ans, err := runtime.AskSingleChoiceQuestion(ctx, q, []string{approveOpt, denyOpt})
 		if err != nil || !strings.EqualFold(strings.TrimSpace(ans), approveOpt) {
 			return agent.HostTaskGrant{}, false, err
+		}
+		if expectedGen != 0 && a.currentWorkspaceGeneration() != expectedGen {
+			return agent.HostTaskGrant{}, false, nil
 		}
 		return agent.NewHostTaskGrant("interactive_user_task_approval", req.RequestedCapabilities, req.RequestedTargets), true, nil
 	})

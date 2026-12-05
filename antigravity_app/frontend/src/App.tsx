@@ -1445,6 +1445,7 @@ export const App: React.FC = () => {
             question: payload.question,
             options: Array.isArray(payload.options) ? payload.options : [],
             allowCustom: payload.allowCustom ?? true,
+            isMultiSelect: payload.isMultiSelect ?? true,
           });
           setLiveStatus(`Chờ bạn lựa chọn: ${payload.question.slice(0, 45)}...`);
         }

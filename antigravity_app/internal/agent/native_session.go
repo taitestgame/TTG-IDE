@@ -141,7 +141,7 @@ func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 			requests = remaining
 		}
 	}
-	if deadline, ok := ctx.Deadline(); ok && requests != 0 {
+	if deadline, ok := nativeExecutionDeadline(ctx); ok && requests != 0 {
 		task := timeoutSeconds(m.cfg.Timeouts.TaskSeconds, 300)
 		// Continuing with tools requires time for both the next inference
 		// and the final answer. A fast response does not erase a slow sample.
@@ -157,6 +157,8 @@ func (m *nativeSessionModel) RemainingRequests(ctx context.Context) int {
 }
 
 func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.Message) (nh.Message, string, error) {
+	ctx, finishExecution := limitNativeExecution(ctx)
+	defer finishExecution()
 	var continuation []nh.Message
 	var partial []string
 	continuedAtSameLimit := false
@@ -485,7 +487,15 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
     FROM finished WHERE NOT EXISTS(SELECT 1 FROM next_harness_events WHERE session=?)`, id, id, id); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeoutSeconds(cfg.Timeouts.TaskSeconds, 300))
+	promptAllowed, _ := ctx.Value(nativeInteractiveApprovalKey{}).(bool)
+	executionTime := timeoutSeconds(cfg.Timeouts.TaskSeconds, 300)
+	turnTime := executionTime
+	if promptAllowed {
+		budget := &nativeApprovalTime{executionDeadline: time.Now().Add(executionTime), waitRemaining: nativeApprovalWait}
+		ctx = context.WithValue(ctx, nativeApprovalTimeKey{}, budget)
+		turnTime += nativeApprovalWait
+	}
+	ctx, cancel := context.WithTimeout(ctx, turnTime)
 	defer cancel()
 	h.sessions.lifecycle.setCancel(id, cancel)
 	defer h.sessions.lifecycle.removeCancel(id)
@@ -509,7 +519,6 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		return nil, errors.New("approved plan required")
 	}
 	auth := ResolveTaskAuthorization(ctx, mode, ceiling, mode == "plan" && !executePlan, executePlan, approved, verify, nil, root)
-	promptAllowed, _ := ctx.Value(nativeInteractiveApprovalKey{}).(bool)
 	auth.AllowInteractiveUpgrade = auth.AllowInteractiveUpgrade && (promptAllowed || HasQuestionResponder(ctx)) && h.taskAuthorizationHandlerSnapshot() != nil
 	scope := auth.TrustedTaskScope
 	scope.SessionID = id
@@ -651,6 +660,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 			switch {
 			case resultPlan != nil && resultPlan.UnknownOutcome:
 				state = TaskStateUnknownOutcome
+			case errors.Is(runErr, errNativeApprovalTimeout):
+				state = TaskStateInterrupted
 			case ctx.Err() != nil && errors.Is(runErr, ctx.Err()):
 				if savedInterruption {
 					return
@@ -730,18 +741,26 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 				if code == "ACTION_OUT_OF_SCOPE" {
 					return reject(fmt.Sprintf("%s: %v", code, reason))
 				}
-				granted, _, approvalErr := negotiator.NegotiateCapabilities(ctx, h, &auth, TaskAuthorizationRequest{
-					SessionID: session, RequestID: request, PermissionMode: mode, WorkspaceRoot: root,
-					ProposedExpectation: ExpectationStateChange, RequestedCapabilities: missing, RequestedTargets: targets,
+				granted, approvalErr := waitForNativeApproval(ctx, func(waitCtx context.Context) (bool, error) {
+					approved, _, err := negotiator.NegotiateCapabilities(waitCtx, h, &auth, TaskAuthorizationRequest{
+						SessionID: session, RequestID: request, PermissionMode: mode, WorkspaceRoot: root,
+						ProposedExpectation: ExpectationStateChange, RequestedCapabilities: missing, RequestedTargets: targets,
+					})
+					return approved, err
 				})
-				if approvalErr != nil && ctx.Err() != nil {
-					return "", ctx.Err()
+				if approvalErr != nil && (ctx.Err() != nil || errors.Is(approvalErr, errNativeApprovalTimeout) || errors.Is(approvalErr, context.DeadlineExceeded)) {
+					return "", approvalErr
 				}
 				if !granted || approvalErr != nil {
 					return reject("ACTION_OUT_OF_SCOPE: permission for this operation was not granted.")
 				}
 				scope = auth.TrustedTaskScope
 			}
+		}
+		ctx, finishExecution := limitNativeExecution(ctx)
+		defer finishExecution()
+		if err := ctx.Err(); err != nil {
+			return "", err
 		}
 		effectiveScope := scope
 		if model.proposal != nil {
@@ -919,7 +938,12 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 	answer, err := core.Turn(ctx, id, input, model, tools, cfg.MaxTurns)
 	var limited *providerRateLimitError
 	var provider *nativeProviderFailure
-	taskDeadline := errors.Is(ctx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded)
+	deadline, hasDeadline := nativeExecutionDeadline(ctx)
+	taskDeadline := errors.Is(err, context.DeadlineExceeded) && (errors.Is(ctx.Err(), context.DeadlineExceeded) || hasDeadline && !time.Now().Before(deadline))
+	if errors.Is(err, errNativeApprovalTimeout) {
+		plan.StopReason = "APPROVAL_TIMEOUT"
+		plan.TaskStatus = TaskStateInterrupted
+	}
 	providerFailed := errors.As(err, &provider) && !errors.Is(err, context.Canceled) && !errors.Is(err, nh.ErrSynthesisOnly)
 	if plan.UnknownOutcome {
 		plan.StopReason = "UNKNOWN_OUTCOME"

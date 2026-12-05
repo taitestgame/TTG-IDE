@@ -135,6 +135,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
   if (!questionData || !questionData.question) return null;
 
   const isMultiSelect = questionData.isMultiSelect ?? true;
+  const allowCustom = questionData.allowCustom ?? true;
 
   let rawOptions = Array.isArray(questionData.options) && questionData.options.length > 0
     ? questionData.options
@@ -165,7 +166,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       const chosen = selectedIndices.map((i) => options[i]);
       parts.push(chosen.join(' + '));
     }
-    if (customText.trim()) {
+    if (allowCustom && customText.trim()) {
       parts.push(customText.trim());
     }
     if (parts.length === 0) return;
@@ -175,7 +176,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
     setCustomText('');
   };
 
-  const hasSelection = selectedIndices.length > 0 || customText.trim().length > 0;
+  const hasSelection = selectedIndices.length > 0 || (allowCustom && customText.trim().length > 0);
 
   return (
     <div
@@ -275,7 +276,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
       </div>
 
       {/* Nhập câu trả lời riêng */}
-      {!showCustomInput ? (
+      {allowCustom && (!showCustomInput ? (
         <button
           type="button"
           onClick={() => setShowCustomInput(true)}
@@ -340,7 +341,7 @@ export const QuestionCard: React.FC<QuestionCardProps> = ({
             <X size={13} />
           </button>
         </div>
-      )}
+      ))}
 
       {/* Footer Hành Động: [Skip] và [Submit] chuẩn Antigravity */}
       <div
