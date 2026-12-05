@@ -940,7 +940,7 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		h.discloseToolForSession(id, "call_mcp_tool")
 	}
 	if codingTask {
-		for _, name := range []string{"edit_file", "run_command"} {
+		for _, name := range []string{"write_file", "edit_file", "run_command"} {
 			if registry.Registered(name) {
 				h.discloseToolForSession(id, name)
 			}
