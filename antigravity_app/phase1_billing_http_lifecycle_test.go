@@ -970,7 +970,7 @@ func TestPhase1_16_17_WorkspaceSwitchPreservesComponentsAndIsolatesStaleDBCallba
 		ID:              "scripted-primary",
 		Name:            "Scripted Primary",
 		BaseURL:         srv.URL + "/v1",
-		APIKey:          "sk-primary",
+		APIKey:          "test-workspace-switch-credential",
 		Model:           "scripted-v1",
 		MaxOutputTokens: 256,
 		SupportsVision:  &visTrue,
