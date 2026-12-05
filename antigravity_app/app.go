@@ -4012,7 +4012,6 @@ func (a *App) configureAgentModel(model agent.MultiAIConfig) {
 // [App.agentRuntimeConfigForModel] Tác dụng: Xử lý nghiệp vụ Agent tự hành bộ thực thi AgentRuntime cấu hình hệ thống for Model AI | Gọi tới: agent.ExplicitVisionCapability, agent.DefaultAgentRuntimeConfig, agent.DefaultOutputTokenLimit, a.configuredFallbackModels, a.configuredSubagentModel, a.configuredSubagentWorktreeIsolation.
 func (a *App) agentRuntimeConfigForModel(cfg agent.AgentRuntimeConfig, model agent.MultiAIConfig) agent.AgentRuntimeConfig {
 	// Native-First Stabilization: production Assistant & Vibe default to Native JSON Tool Calling.
-	cfg.ERTBToolTransport = "native"
 
 	cfg.Model = model.Model
 	cfg.ModelConfigID = model.ID
@@ -4635,9 +4634,6 @@ func (a *App) applyImageInputMode(mode string) error {
 // SaveSetting lưu cấu hình vào SQLite
 // [App.SaveSetting] Tác dụng: Lưu trữ dữ liệu cài đặt người dùng | Gọi tới: json.Unmarshal, a.GetAIModels, json.Marshal, a.database, db.SetSetting, release, a.applyImageInputMode, a.GetSetting, a.SetAgentModel.
 func (a *App) SaveSetting(key, value string) error {
-	if key == "ertb_tool_transport" && strings.TrimSpace(value) != "native" {
-		return fmt.Errorf("IDE chỉ hỗ trợ Native JSON tool calling")
-	}
 
 	if key == "model_fallback_chain" {
 		var ids []string

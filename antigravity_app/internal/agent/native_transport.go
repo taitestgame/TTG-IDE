@@ -3,29 +3,7 @@ package agent
 import (
 	"fmt"
 	"strings"
-	"sync/atomic"
 )
-
-// nativeModeERTBParserHits counts any invocation of the ERTB directive parser while
-// Native transport is active (must stay strictly 0; exported for verification tests).
-var nativeModeERTBParserHits atomic.Int64
-
-// NativeModeERTBParserHits returns the number of ERTB directive parser invocations
-// observed in Native mode (strict invariant: must remain 0).
-func NativeModeERTBParserHits() int64 {
-	return nativeModeERTBParserHits.Load()
-}
-
-// ResetNativeModeERTBParserHits resets the verification counter for tests.
-func ResetNativeModeERTBParserHits() {
-	nativeModeERTBParserHits.Store(0)
-}
-
-// The application has one provider tool transport. Persisted transport
-// values are retained only for reopening data with an earlier release.
-func usesERTBTextTransport(AgentRuntimeConfig) bool { return false }
-
-func isNativeToolTransport(AgentRuntimeConfig) bool { return true }
 
 func validateNativeCallIdentity(calls []ToolCall) error {
 	seen := make(map[string]bool, len(calls))
@@ -130,4 +108,17 @@ func stripUnverifiedToolResultText(text string) (string, bool) {
 		offset += len(line)
 	}
 	return text, false
+}
+
+func hasLegacyDirectivePrefix(line string) bool {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "!call", "!patch", "!delta", "!graph":
+		return true
+	default:
+		return false
+	}
 }

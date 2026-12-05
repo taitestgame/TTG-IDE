@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"ttgide/internal/agent/ertb"
 	"unicode"
 )
 
@@ -377,43 +376,8 @@ func equalFoldASCII(a, lowerB string) bool {
 	return true
 }
 
-func isERTBDirectiveStartAt(s string) bool {
-	t := strings.TrimLeft(s, " \t")
-	if t == "" || t[0] != '!' {
-		return false
-	}
-	cls, _, _ := ertb.ClassifyERTBLineWithMode(t, ertb.OutputModeAuto)
-	if cls == ertb.ERTBLineToolCall || cls == ertb.ERTBLineMultilineDirective {
-		return true
-	}
-	// Also detect multiline !call headers whose JSON object closes on subsequent lines.
-	return strings.HasPrefix(t, "!call ") || strings.HasPrefix(t, "!call\t")
-}
-
-func extractCallJSONBodyForProtection(callLine string) string {
-	rest := strings.TrimPrefix(callLine, "!call")
-	rest = strings.TrimLeft(rest, " \t")
-	_, payload, ok := strings.Cut(rest, " ")
-	if !ok {
-		_, payload, _ = strings.Cut(rest, "\t")
-	}
-	payload = strings.TrimSpace(payload)
-	if strings.HasPrefix(payload, "{") {
-		return payload
-	}
-	return ""
-}
-
-// inspectTurnContractInText performs a single-pass, context-aware scan for top-level
-// <turn_contract>...</turn_contract> metadata blocks, synchronized directly with the
-// canonical ERTB grammar/lexer (ertb.ClassifyERTBLineWithMode + ertb.DecodeERTBUltraUnified).
-// It NEVER strips or parses <turn_contract> inside:
-//   - Markdown fenced code blocks (``` / ~~~)
-//   - Inline backtick code spans (`...`)
-//   - Markdown blockquotes (> ...)
-//   - Single-line or multiline !call JSON arguments
-//   - ERTB multiline block bodies (!patch / !delta / !graph, including custom <<<TAG/>>>TAG
-//     delimiters, len=<bytes>, and nested inner patch blocks inside !graph)
+// inspectTurnContractInText ignores quoted examples and unsupported text
+// directives. Their contents cannot supply Native authorization metadata.
 func inspectTurnContractInText(text string) (TurnExecutionProposal, string, TurnContractStatus, string) {
 	if text == "" || indexASCIICaseInsensitive(text, turnContractOpenTag) < 0 {
 		return TurnExecutionProposal{}, text, TurnContractAbsent, ""
@@ -428,12 +392,6 @@ func inspectTurnContractInText(text string) (TurnExecutionProposal, string, Turn
 	inFence := false
 	fenceChar := byte(0)
 	fenceLen := 0
-
-	inERTBBlock := false
-	var ertbBlockBuf strings.Builder
-
-	inERTBMultilineCall := false
-	var ertbCallBuf strings.Builder
 
 	inContract := false
 	var contractBuf strings.Builder
@@ -465,43 +423,9 @@ func inspectTurnContractInText(text string) (TurnExecutionProposal, string, Turn
 			// line loop so inline ERTB directives (!patch/!delta/!graph/!call) immediately
 			// transition into ERTB block/call protection state.
 			rest := line[closeIdx+len(turnContractCloseTag):]
-			if isERTBDirectiveStartAt(rest) {
-				rest = strings.TrimLeft(rest, " \t")
-			}
 			if strings.TrimSpace(rest) != "" {
 				lines[lineIdx] = rest
 				lineIdx--
-			}
-			continue
-		}
-
-		// 1. Track ERTB multiline blocks (!patch / !delta / !graph) using canonical ERTB decoder
-		//    (matches ERTBStreamingGateway: custom <<<TAG/>>>TAG delimiters, len=<bytes>, and
-		//    nested inner patch blocks inside !graph).
-		if inERTBBlock {
-			outLines = append(outLines, line)
-			ertbBlockBuf.WriteString(line)
-			ertbBlockBuf.WriteByte('\n')
-			trimmed := strings.TrimSpace(line)
-			if trimmed == ">>>" || strings.HasPrefix(trimmed, ">>>") {
-				block := strings.TrimSpace(ertbBlockBuf.String())
-				if _, err := ertb.DecodeERTBUltraUnified(block); err == nil {
-					inERTBBlock = false
-					ertbBlockBuf.Reset()
-				}
-			}
-			continue
-		}
-
-		// 2. Track multiline !call JSON argument continuations.
-		if inERTBMultilineCall {
-			outLines = append(outLines, line)
-			ertbCallBuf.WriteByte('\n')
-			ertbCallBuf.WriteString(line)
-			t := strings.TrimSpace(line)
-			if t == ">>>" || json.Valid([]byte(extractCallJSONBodyForProtection(ertbCallBuf.String()))) {
-				inERTBMultilineCall = false
-				ertbCallBuf.Reset()
 			}
 			continue
 		}
@@ -538,26 +462,11 @@ func inspectTurnContractInText(text string) (TurnExecutionProposal, string, Turn
 			continue
 		}
 
-		// 4. Synchronize column-0 ERTB directive detection with canonical ERTB lexer/classifier.
-		if len(line) > 0 && line[0] == '!' {
-			cls, _, _ := ertb.ClassifyERTBLineWithMode(line, ertb.OutputModeAuto)
-			if cls == ertb.ERTBLineMultilineDirective {
-				inERTBBlock = true
-				ertbBlockBuf.Reset()
-				ertbBlockBuf.WriteString(line)
-				ertbBlockBuf.WriteByte('\n')
-				outLines = append(outLines, line)
-				continue
-			}
-			if cls == ertb.ERTBLineToolCall || strings.HasPrefix(line, "!call ") || strings.HasPrefix(line, "!call\t") || line == "!call" {
-				outLines = append(outLines, line)
-				if payload := extractCallJSONBodyForProtection(line); payload != "" && !json.Valid([]byte(payload)) {
-					inERTBMultilineCall = true
-					ertbCallBuf.Reset()
-					ertbCallBuf.WriteString(line)
-				}
-				continue
-			}
+		if hasLegacyDirectivePrefix(trimmedLeft) {
+			// The remainder is opaque; no metadata embedded in retired wire
+			// can narrow or otherwise influence this Native turn.
+			outLines = append(outLines, lines[lineIdx:]...)
+			break
 		}
 
 		// 5. Protect Markdown blockquotes (> ...).
@@ -577,7 +486,6 @@ func inspectTurnContractInText(text string) (TurnExecutionProposal, string, Turn
 		inBacktick := false
 		backtickLen := 0
 		lineHadContract := false
-		reprocessDirective := false
 		for pos < len(line) {
 			if line[pos] == '`' {
 				runEnd := pos
@@ -609,16 +517,6 @@ func inspectTurnContractInText(text string) (TurnExecutionProposal, string, Turn
 				if closeRel >= 0 {
 					rawBodies = append(rawBodies, line[bodyStart:bodyStart+closeRel])
 					pos = bodyStart + closeRel + len(turnContractCloseTag)
-					// If an ERTB directive (!patch/!delta/!graph/!call) immediately follows on
-					// the same line after a leading <turn_contract> header, trim leading horizontal
-					// whitespace and re-process it through the column-0 ERTB classifier so
-					// inERTBBlock / inERTBMultilineCall state transitions engage atomically!
-					if strings.TrimSpace(rebuilt.String()) == "" && isERTBDirectiveStartAt(line[pos:]) {
-						lines[lineIdx] = strings.TrimLeft(line[pos:], " \t")
-						lineIdx--
-						reprocessDirective = true
-						break
-					}
 					continue
 				}
 				// Multiline or unclosed <turn_contract> starting on this line.
@@ -630,9 +528,6 @@ func inspectTurnContractInText(text string) (TurnExecutionProposal, string, Turn
 			}
 			rebuilt.WriteByte(line[pos])
 			pos++
-		}
-		if reprocessDirective {
-			continue
 		}
 		if !lineHadContract || strings.TrimSpace(rebuilt.String()) != "" {
 			outLines = append(outLines, rebuilt.String())
@@ -1216,7 +1111,6 @@ func slicesContainsCap(caps []ActionCapability, want ActionCapability) bool {
 
 // ResolveTaskAuthorization computes Tier 1 (HostCeiling) and Tier 2 (TrustedTaskScope)
 // strictly from verifiable host provenance. Partial host sources (verifyCmd, targetFiles,
-// RequestedPatch, approved plan, WithIDEDelegationRequired, WithHostOperationGrant) grant
 // ONLY the specific capabilities/targets justified by that source and NEVER open full hostCeiling.
 // Ungranted tasks default to [CapProjectRead].
 func ResolveTaskAuthorization(
@@ -1226,7 +1120,6 @@ func ResolveTaskAuthorization(
 	planningRequest bool,
 	planExecutionRequest bool,
 	approvedPlan *Plan,
-	requestedPatch *ertb.V4PatchDirective,
 	verifyCmd string,
 	scopeTargetFiles []string,
 	workspaceRoot string,
@@ -1304,7 +1197,7 @@ func ResolveTaskAuthorization(
 	hasVerifyCmd := strings.TrimSpace(verifyCmd) != ""
 	hasTargetFiles := len(scopeTargetFiles) > 0
 
-	if hasApprovedPlanExec || requestedPatch != nil || hasVerifyCmd || hasTargetFiles || ideDelegReq || legacyGrant != "" {
+	if hasApprovedPlanExec || hasVerifyCmd || hasTargetFiles || ideDelegReq || legacyGrant != "" {
 		isAsst := isAssistantWorkspacePath(workspaceRoot)
 		ceilCaps := hostCeiling.EffectiveCapabilities()
 		partialCaps := map[ActionCapability]bool{
@@ -1315,16 +1208,6 @@ func ResolveTaskAuthorization(
 		var reasons []string
 		maxMutOps := 0
 
-		if requestedPatch != nil {
-			reasons = append(reasons, "explicit_user_patch")
-			if isAsst || strings.Contains(strings.ToLower(filepath.ToSlash(requestedPatch.TargetFile)), "/.ttgide/") {
-				partialCaps[CapScratchWrite] = ceilCaps[CapScratchWrite]
-			} else {
-				partialCaps[CapProjectWrite] = ceilCaps[CapProjectWrite]
-			}
-			partialTargets, partialRestrict = intersectTargetSlices(workspaceRoot, partialTargets, partialRestrict, []string{requestedPatch.TargetFile}, true)
-			maxMutOps = 1
-		}
 		if hasApprovedPlanExec {
 			reasons = append(reasons, "approved_plan_execution")
 			if isAsst {
@@ -1391,7 +1274,7 @@ func ResolveTaskAuthorization(
 		out.Capabilities = partialCaps
 		// Partial grants NEVER authorize delegated project writes unless explicitly granted via HostTaskGrant.
 		out.DelegatedProjectWriteAuthorized = false
-		if hasApprovedPlanExec || requestedPatch != nil {
+		if hasApprovedPlanExec {
 			out.TaskGrantApproved = true
 			out.RequireApprovalFor = nil
 		}
@@ -1401,10 +1284,7 @@ func ResolveTaskAuthorization(
 			hostCeiling.AllowedTargets, hostCeiling.RestrictTargets || len(hostCeiling.AllowedTargets) > 0,
 			partialTargets, partialRestrict,
 		)
-		if requestedPatch != nil {
-			patchCopy := *requestedPatch
-			out.RequestedPatch = &patchCopy
-		}
+
 		if maxMutOps > 0 {
 			if out.AuthorizedSlotsByEffect == nil {
 				out.AuthorizedSlotsByEffect = make(map[EffectKind]int)
@@ -1439,7 +1319,6 @@ func ResolveTaskAuthorizationScope(
 	planningRequest bool,
 	planExecutionRequest bool,
 	approvedPlan *Plan,
-	requestedPatch *ertb.V4PatchDirective,
 	verifyCmd string,
 	scopeTargetFiles []string,
 	workspaceRoot string,
@@ -1451,7 +1330,6 @@ func ResolveTaskAuthorizationScope(
 		planningRequest,
 		planExecutionRequest,
 		approvedPlan,
-		requestedPatch,
 		verifyCmd,
 		scopeTargetFiles,
 		workspaceRoot,
@@ -1591,10 +1469,7 @@ func cloneActionScope(s ActionScope) ActionScope {
 	out.ExpectedFileSHA256 = maps.Clone(s.ExpectedFileSHA256)
 	out.AuthorizedSlotsByTool = maps.Clone(s.AuthorizedSlotsByTool)
 	out.AuthorizedSlotsByEffect = maps.Clone(s.AuthorizedSlotsByEffect)
-	if s.RequestedPatch != nil {
-		patchCopy := *s.RequestedPatch
-		out.RequestedPatch = &patchCopy
-	}
+
 	return out
 }
 
@@ -1762,23 +1637,8 @@ func IntersectChildActionScope(parent ActionScope, childDefault ActionScope, chi
 		child.sharedBudget = newSharedSlotBudget(parent.sharedBudget, child.AuthorizedSlotsByTool, child.AuthorizedSlotsByEffect)
 	}
 
-	// 7 & 8. Exact ERTB patch & ExpectedFileSHA256 postconditions inheritance + conflict revocation.
+	// Preserve inherited file postconditions and revoke conflicting grants.
 	hasConflict := false
-	switch {
-	case parent.RequestedPatch != nil && childDefault.RequestedPatch != nil:
-		if *parent.RequestedPatch != *childDefault.RequestedPatch {
-			hasConflict = true
-		} else {
-			pCopy := *parent.RequestedPatch
-			child.RequestedPatch = &pCopy
-		}
-	case parent.RequestedPatch != nil:
-		pCopy := *parent.RequestedPatch
-		child.RequestedPatch = &pCopy
-	case childDefault.RequestedPatch != nil:
-		pCopy := *childDefault.RequestedPatch
-		child.RequestedPatch = &pCopy
-	}
 	if len(parent.ExpectedFileSHA256) > 0 || len(childDefault.ExpectedFileSHA256) > 0 {
 		mergedHashes := make(map[string]string, len(parent.ExpectedFileSHA256)+len(childDefault.ExpectedFileSHA256))
 		canonHashes := make(map[string]string)

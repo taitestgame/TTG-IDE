@@ -578,8 +578,6 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 			}
 		}
 	}
-	subagentConfig.ERTBCanaryEnabled = false
-	subagentConfig.ERTBToolTransport = "native"
 	worker := workerSessionTools{definitions: func() []nh.Message {
 		schemas := h.appendSessionDescribedTools(subSessionID, subSchemas)
 		defs := make([]nh.Message, 0, len(schemas))

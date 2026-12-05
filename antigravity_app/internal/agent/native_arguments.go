@@ -1,4 +1,4 @@
-package ertb
+package agent
 
 import (
 	"encoding/json"
@@ -11,9 +11,9 @@ import (
 	"unicode/utf8"
 )
 
-// DecodeToolArgumentObject rejects ambiguous duplicate keys instead of executing
+// decodeToolArgumentObject rejects ambiguous duplicate keys instead of executing
 // the last value silently. It never repairs JSON or decodes string payloads again.
-func DecodeToolArgumentObject(raw string) (map[string]any, error) {
+func decodeToolArgumentObject(raw string) (map[string]any, error) {
 	if !utf8.ValidString(raw) {
 		return nil, fmt.Errorf("invalid UTF-8 in tool arguments")
 	}

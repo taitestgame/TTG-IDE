@@ -20,7 +20,7 @@ type researchControlKey struct{}
 
 func (m *Manager) CreateResearch(ctx context.Context, task, objective, mode, transport string, budget ResearchBudget) (Experiment, error) {
 	_, corpusOK := corpusFixture("corpus_" + task)
-	if (!validResearchKind("research_"+task) && !((mode == LiveModel || mode == LiveGeneration || mode == GenerationFixture) && corpusOK)) || len(objective) < 1 || len(objective) > 4096 || (mode != ScriptedModel && mode != LiveModel && mode != LiveGeneration && mode != GenerationFixture) || (transport != "text" && transport != "native") {
+	if (!validResearchKind("research_"+task) && !((mode == LiveModel || mode == LiveGeneration || mode == GenerationFixture) && corpusOK)) || len(objective) < 1 || len(objective) > 4096 || (mode != ScriptedModel && mode != LiveModel && mode != LiveGeneration && mode != GenerationFixture) || transport != "native" {
 		return Experiment{}, fmt.Errorf("unsupported bounded research task/mode/transport")
 	}
 	if err := budget.validate(); err != nil {
@@ -126,6 +126,11 @@ func (m *Manager) RunResearch(ctx context.Context, id string) (Experiment, error
 	if m.closed || e == nil || e.Research == nil || e.Canceled || e.Archived || e.Status == "BLOCKED" || (e.Research != nil && e.Research.Mode != ScriptedModel) || m.batches[id] || m.researchActive[id] != nil {
 		m.mu.Unlock()
 		return Experiment{}, fmt.Errorf("research unavailable, blocked or busy")
+	}
+	if e.Research.Transport != "native" {
+		out := clone(e)
+		m.mu.Unlock()
+		return out, fmt.Errorf("historical text-transport research records are read-only")
 	}
 	if e.Research.Status != "CREATED" {
 		out := clone(e)
@@ -304,15 +309,13 @@ func latestResearchArm(e Experiment, lineage string) string {
 }
 
 func (m *Manager) planResearch(ctx context.Context, e Experiment, cancel context.CancelFunc) ([]ResearchHypothesis, error) {
-	provider, err := newScriptedProvider(e.Research.Task, "", "text", 0, true)
+	provider, err := newScriptedProvider(e.Research.Task, "", "native", 0, true)
 	if err != nil {
 		return nil, err
 	}
 	defer provider.Close()
 	rt := agent.NewAgentRuntime(nil, capabilities.NewManager(), nil, nil)
 	cfg := researchRuntimeConfig(e, provider.url, e.Baseline.Root, filepath.Join(m.root, e.ID, "planning"))
-	cfg.ERTBCanaryEnabled = false
-	cfg.ERTBToolTransport = "text"
 	u, _ := url.Parse(provider.url)
 	guard := &researchGuard{m: m, id: e.ID, stage: "hypotheses", endpoint: u.Host, cancel: cancel}
 	ctx = agent.WithModelRequestGuard(ctx, guard)
@@ -369,8 +372,6 @@ func researchRuntimeConfig(e Experiment, endpoint, root, sessions string) agent.
 	cfg.AutoRecoveryCycles = 0
 	cfg.MaxOutputTokens = 1024
 	cfg.TokenLimit = 16384
-	cfg.ERTBCanaryEnabled = true
-	cfg.ERTBToolTransport = e.Research.Transport
 	cfg.FallbackModels = nil
 	cfg.SubagentModel = nil
 	cfg.VisionModel = nil

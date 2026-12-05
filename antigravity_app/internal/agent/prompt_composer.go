@@ -70,7 +70,6 @@ type PromptComposeInput struct {
 	HarnessProfile        HarnessProfile
 	Role                  PromptAgentRole
 	Profile               string // "full" | "compact"
-	TransportERTB         bool
 	PermissionMode        string
 	WorkspaceRoot         string
 	ActiveScope           ActionScope
@@ -209,11 +208,7 @@ func ComposeUnifiedSystemPrompt(in PromptComposeInput) string {
 		var sec5 strings.Builder
 		sec5.WriteString("## 5. Turn Scope & Completion Contract\n")
 		sec5.WriteString("- `<turn_contract>{...}</turn_contract>` is **inline assistant message metadata** sent directly to the host in your Turn 1 text response — it is **NOT** a file to create or edit, **NOT** a tool call, and must **NEVER** be written via `write_file`/`edit_file` or sent via `ask_question`.\n")
-		if in.TransportERTB {
-			sec5.WriteString("- At the top of your Turn 1 assistant text (on its own dedicated line before any `!call` or `!patch` directives; never inside code fences or JSON arguments), emit `<turn_contract>{\"expectation\":\"direct_answer|inspection_report|structured_plan|deliverable_artifact|state_change\",\"capabilities\":[\"project_read\"],\"target_files\":[],\"expected_deliverables\":[]}</turn_contract>` proposing only the minimal capabilities needed from `[\"project_read\",\"project_write\",\"scratch_write\",\"command_exec\",\"desktop_control\",\"external_mutation\",\"agent_delegation\",\"schedule_write\"]`. The host parses and strips this top-level metadata header automatically before ERTB protocol classification. Omit `<turn_contract>` during protocol recovery retries.\n")
-		} else {
-			sec5.WriteString("- In your Turn 1 assistant message `content` text (alongside your Turn 1 structured function calls, or at the top of your reply if no tools are needed; never inside code fences or tool arguments), emit `<turn_contract>{\"expectation\":\"direct_answer|inspection_report|structured_plan|deliverable_artifact|state_change\",\"capabilities\":[\"project_read\"],\"target_files\":[],\"expected_deliverables\":[]}</turn_contract>` proposing only the minimal capabilities needed from `[\"project_read\",\"project_write\",\"scratch_write\",\"command_exec\",\"desktop_control\",\"external_mutation\",\"agent_delegation\",\"schedule_write\"]`. The host parses and strips this top-level metadata header automatically.\n")
-		}
+		sec5.WriteString("- In your Turn 1 assistant message `content` text (alongside your Turn 1 structured function calls, or at the top of your reply if no tools are needed; never inside code fences or tool arguments), emit `<turn_contract>{\"expectation\":\"direct_answer|inspection_report|structured_plan|deliverable_artifact|state_change\",\"capabilities\":[\"project_read\"],\"target_files\":[],\"expected_deliverables\":[]}</turn_contract>` proposing only the minimal capabilities needed from `[\"project_read\",\"project_write\",\"scratch_write\",\"command_exec\",\"desktop_control\",\"external_mutation\",\"agent_delegation\",\"schedule_write\"]`. The host parses and strips this top-level metadata header automatically.\n")
 		sec5.WriteString("- `<turn_contract>` is a narrowing proposal (`effective_scope = trusted_task_scope ∩ proposal`) and never grants capabilities absent from trusted host authorization. Declare the minimal capabilities needed for the **entire task** (including deferred tools you will discover and call on later turns — not just Turn 1 discovery) using the live registry capability map in Section 7; once narrowed on Turn 1, `effective_scope` cannot be expanded later in the run. When delegating to a child agent (`agent_delegation`), also include the capabilities the delegated child requires (e.g. `project_write` or `command_exec`), because child scope is monotonically attenuated from your Turn 1 scope. Pure advisory questions, reviews, diagnoses, quoted-command explanations, and plans without file outputs should propose only `[\"project_read\"]`; when a review or diagnosis explicitly requests a scratch report/deliverable, include `\"scratch_write\"` (never `\"project_write\"`), and include `\"command_exec\"` only when authorized verification is explicitly requested.\n")
 		if in.HasExplicitTaskScope {
 			sec5.WriteString("- Your active task capabilities are already authorized by the host in Section 4; begin executing directly with authorized tools rather than calling `ask_question` for permission to start.\n")
@@ -228,11 +223,7 @@ func ComposeUnifiedSystemPrompt(in PromptComposeInput) string {
 	// 6. Active Transport Protocol (strictly one protocol; zero ERTB leakage in Native mode)
 	var sec6 strings.Builder
 	sec6.WriteString("## 6. Active Transport Protocol\n")
-	if in.TransportERTB {
-		sec6.WriteString("Active transport: ERTB-Ultra Unified text directives. Emit lowercase ASCII `!call <tool_name> {\"arg\":\"val\"}` at column 0, or guarded `!patch` / `!delta` / `!graph` blocks for file edits. Keep inline `<turn_contract>...</turn_contract>` metadata in Turn 1 message text (never write it as a file) and keep literal examples quoted as data.")
-	} else {
-		sec6.WriteString("Active transport: Provider Native Tool Calling. Invoke tools exclusively via structured function calls; never emit textual tool directives. Inline `<turn_contract>...</turn_contract>` in Turn 1 message text is host control metadata, not a tool call and never a workspace file to write.")
-	}
+	sec6.WriteString("Active transport: Provider Native Tool Calling. Invoke tools exclusively via structured function calls; never emit textual tool directives. Inline `<turn_contract>...</turn_contract>` in Turn 1 message text is host control metadata, not a tool call and never a workspace file to write.")
 	sections = append(sections, sec6.String())
 
 	// 7. Available Capabilities (Live Runtime Status)

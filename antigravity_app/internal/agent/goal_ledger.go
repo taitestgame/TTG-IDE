@@ -815,7 +815,7 @@ func inferCategoryFromStructuredProposal(p TurnExecutionProposal) GoalCategory {
 }
 
 func inferCategoryFromStructuredContract(c CompletionContract) GoalCategory {
-	if c.RequestedPatch != nil || c.RequiresStateMutation || c.requireIDEDelegation {
+	if c.RequiresStateMutation || c.requireIDEDelegation {
 		return GoalCategoryCoding
 	}
 	if c.RequiresDeliverableArtifact || len(c.ExpectedDeliverables) > 0 {
@@ -1725,10 +1725,7 @@ func cloneCompletionContract(c CompletionContract) CompletionContract {
 	out.TargetFiles = append([]string(nil), c.TargetFiles...)
 	out.ExpectedDeliverables = append([]string(nil), c.ExpectedDeliverables...)
 	out.unresolvedWriteAttempts = append([]writeAttemptEvidence(nil), c.unresolvedWriteAttempts...)
-	if c.RequestedPatch != nil {
-		p := *c.RequestedPatch
-		out.RequestedPatch = &p
-	}
+
 	return out
 }
 

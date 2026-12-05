@@ -14,24 +14,27 @@ import (
 // Scripted provider is a host-owned loopback fixture. It is explicitly not an
 // LLM and the canned solutions live here, never in a model prompt or oracle.
 type scriptedProvider struct {
-	server               *http.Server
-	listener             net.Listener
-	url                  string
-	mu                   sync.Mutex
-	turn                 int
-	task, arm, transport string
-	revision             int
-	planning             bool
-	generation           bool
-	generationFiles      map[string]string
+	server          *http.Server
+	listener        net.Listener
+	url             string
+	mu              sync.Mutex
+	turn            int
+	task, arm       string
+	revision        int
+	planning        bool
+	generation      bool
+	generationFiles map[string]string
 }
 
 func newScriptedProvider(task, arm, transport string, revision int, planning bool) (*scriptedProvider, error) {
+	if transport != "native" {
+		return nil, fmt.Errorf("scripted fixture requires Native tool calls")
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	s := &scriptedProvider{listener: ln, url: "http://" + ln.Addr().String(), task: task, arm: arm, transport: transport, revision: revision, planning: planning}
+	s := &scriptedProvider{listener: ln, url: "http://" + ln.Addr().String(), task: task, arm: arm, revision: revision, planning: planning}
 	s.server = &http.Server{Handler: http.HandlerFunc(s.serve), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 15 * time.Second}
 	go func() { _ = s.server.Serve(ln) }()
 	return s, nil
@@ -135,12 +138,7 @@ func (s *scriptedProvider) serve(w http.ResponseWriter, r *http.Request) {
 	if name != "" {
 		encoded, _ := json.Marshal(args)
 		finish = "tool_calls"
-		if s.transport == "native" {
-			delta["tool_calls"] = []any{map[string]any{"index": 0, "id": fmt.Sprintf("scripted_%d", turn), "type": "function", "function": map[string]any{"name": name, "arguments": string(encoded)}}}
-		} else {
-			delta["content"] = "!call " + name + " " + string(encoded)
-			finish = "stop"
-		}
+		delta["tool_calls"] = []any{map[string]any{"index": 0, "id": fmt.Sprintf("scripted_%d", turn), "type": "function", "function": map[string]any{"name": name, "arguments": string(encoded)}}}
 	} else {
 		delta["content"] = content
 	}

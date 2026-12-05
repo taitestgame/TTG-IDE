@@ -14,7 +14,7 @@ func (m *Manager) ForkResearchTransport(ctx context.Context, id, transport strin
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.experiments[id]
-	if m.closed || e == nil || e.Research == nil || e.Research.Mode != ScriptedModel || e.Research.Status != "CREATED" || len(e.Trials) != 0 || len(e.Variants) != 0 || len(e.Research.Requests) != 0 || (transport != "text" && transport != "native") {
+	if m.closed || e == nil || e.Research == nil || e.Research.Mode != ScriptedModel || e.Research.Status != "CREATED" || len(e.Trials) != 0 || len(e.Variants) != 0 || len(e.Research.Requests) != 0 || transport != "native" {
 		return Experiment{}, fmt.Errorf("transport comparison requires pristine scripted research")
 	}
 	if err := m.verifyParent(ctx, *e); err != nil {

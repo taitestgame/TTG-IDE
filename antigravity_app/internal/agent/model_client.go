@@ -19,13 +19,11 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"ttgide/internal/agent/ertb"
 	"ttgide/internal/agent/stream"
 
 	"ttgide/internal/capabilities"
@@ -43,10 +41,9 @@ type ParsedModelOutput struct {
 	TurnContractIssue      string
 	ThinkingText           string
 	ContentText            string
-	ERTBWire               string // Validated execution payload; never user-visible text.
 	ToolCalls              []ToolCall
 	ProtocolError          string
-	ProtocolErrors         []ertb.ERTBProtocolError
+	ProtocolErrors         []ToolProtocolError
 	RejectedProtocolText   string // Diagnostic input only; never used as executable wire or UI text.
 	RequestedOutputMode    string
 	OrchestratorModeSource string
@@ -58,14 +55,14 @@ type ParsedModelOutput struct {
 }
 
 type turnOutputModeContextValue struct {
-	Mode   ertb.OutputMode
+	Mode   OutputMode
 	Source string
 }
 
 type turnOutputModeContextKey struct{}
 
 // WithTurnOutputMode gắn chế độ đầu ra (OutputMode) do Orchestrator quyết định cho lượt gọi Model hiện tại.
-func WithTurnOutputMode(ctx context.Context, mode ertb.OutputMode, source string) context.Context {
+func WithTurnOutputMode(ctx context.Context, mode OutputMode, source string) context.Context {
 	return context.WithValue(ctx, turnOutputModeContextKey{}, turnOutputModeContextValue{
 		Mode:   mode,
 		Source: source,
@@ -73,13 +70,13 @@ func WithTurnOutputMode(ctx context.Context, mode ertb.OutputMode, source string
 }
 
 // TurnOutputModeFromContext lấy chế độ đầu ra (OutputMode) và nguồn quyết định của Orchestrator từ context.
-func TurnOutputModeFromContext(ctx context.Context) (ertb.OutputMode, string) {
+func TurnOutputModeFromContext(ctx context.Context) (OutputMode, string) {
 	if ctx != nil {
 		if v, ok := ctx.Value(turnOutputModeContextKey{}).(turnOutputModeContextValue); ok {
 			return v.Mode, v.Source
 		}
 	}
-	return ertb.OutputModeAuto, "orchestrator_default_auto"
+	return OutputModeAuto, "orchestrator_default_auto"
 }
 
 // [ModelUsage] Cấu trúc dữ liệu (struct) biểu diễn Model AI thống kê mức sử dụng (internal/agent/model_client.go).
@@ -515,7 +512,7 @@ func pruneToolCallArguments(args map[string]any) map[string]any {
 
 // formatOpenAIMessages chuẩn hóa định dạng tin nhắn và bảo vệ tính toàn vẹn thứ tự hội thoại cho OpenAI / Gemini API
 // [formatOpenAIMessages] Tác dụng: Định dạng dữ liệu đầu ra open ai danh sách tin nhắn | Gọi tới: toolCallNamesByID, browserScreenshotVisionContent, mcpImageVisionContent, wrapUntrustedToolOutput, json.Marshal, mergeUserContent.
-func formatOpenAIMessages(messages []map[string]any, useNativeTools bool, screenshotWorkspace ...string) []map[string]any {
+func formatOpenAIMessages(messages []map[string]any, screenshotWorkspace ...string) []map[string]any {
 	if len(messages) == 0 {
 		return messages
 	}
@@ -588,24 +585,11 @@ func formatOpenAIMessages(messages []map[string]any, useNativeTools bool, screen
 			if toolName == "" {
 				toolName = "workspace_tool"
 			}
-			statusStr := "success"
-			if isErr, ok := msg["is_error"].(bool); ok && isErr {
-				statusStr = "error"
-			}
-			toolContent = wrapUntrustedToolOutput(toolName, toolContent)
-
-			if !useNativeTools {
-				preNormalized = append(preNormalized, map[string]any{
-					"role":    "user",
-					"content": fmt.Sprintf("[TOOL RESULT]\nTool: %s\nStatus: %s\nContent:\n%s", toolName, statusStr, toolContent),
-				})
-			} else {
-				preNormalized = append(preNormalized, map[string]any{
-					"role":         "tool",
-					"tool_call_id": callID,
-					"content":      toolContent,
-				})
-			}
+			preNormalized = append(preNormalized, map[string]any{
+				"role":         "tool",
+				"tool_call_id": callID,
+				"content":      wrapUntrustedToolOutput(toolName, toolContent),
+			})
 			if len(screenshotContent) > 0 {
 				pendingScreenshotMessages = append(pendingScreenshotMessages, map[string]any{"role": "user", "content": screenshotContent})
 			}
@@ -616,53 +600,33 @@ func formatOpenAIMessages(messages []map[string]any, useNativeTools bool, screen
 				"content": contentStr,
 			}
 
-			if reasoning, ok := msg["reasoning_content"].(string); ok && useNativeTools {
+			if reasoning, ok := msg["reasoning_content"].(string); ok {
 				cleanMsg["reasoning_content"] = reasoning
 			}
 
 			// Kiểm tra tool_calls
 			if tcs, ok := msg["tool_calls"].([]ToolCall); ok && len(tcs) > 0 {
-				if useNativeTools {
-					var openAIToolCalls []map[string]any
-					for _, tc := range tcs {
-						b, _ := json.Marshal(pruneToolCallArguments(tc.Arguments))
-						tcMap := map[string]any{
-							"id":   tc.ID,
-							"type": "function",
-							"function": map[string]any{
-								"name":      tc.Name,
-								"arguments": string(b),
-							},
-						}
-						if tc.ExtraContent != nil {
-							tcMap["extra_content"] = tc.ExtraContent
-						}
-						openAIToolCalls = append(openAIToolCalls, tcMap)
+				var openAIToolCalls []map[string]any
+				for _, tc := range tcs {
+					b, _ := json.Marshal(pruneToolCallArguments(tc.Arguments))
+					tcMap := map[string]any{
+						"id":   tc.ID,
+						"type": "function",
+						"function": map[string]any{
+							"name":      tc.Name,
+							"arguments": string(b),
+						},
 					}
-					cleanMsg["tool_calls"] = openAIToolCalls
-				} else {
-					var callsText []string
-					for _, tc := range tcs {
-						callsText = append(callsText, FormatERTBDirectCallLine(tc.Name, pruneToolCallArguments(tc.Arguments)))
+					if tc.ExtraContent != nil {
+						tcMap["extra_content"] = tc.ExtraContent
 					}
-					if contentStr == "" {
-						cleanMsg["content"] = strings.Join(callsText, "\n")
-					} else {
-						cleanMsg["content"] = contentStr + "\n" + strings.Join(callsText, "\n")
-					}
+					openAIToolCalls = append(openAIToolCalls, tcMap)
 				}
+				cleanMsg["tool_calls"] = openAIToolCalls
 			} else if rawTC, ok := msg["tool_calls"].([]any); ok && len(rawTC) > 0 {
-				if useNativeTools {
-					cleanMsg["tool_calls"] = rawTC
-				} else {
-					cleanMsg["content"] = contentStr
-				}
+				cleanMsg["tool_calls"] = rawTC
 			} else if mapTC, ok := msg["tool_calls"].([]map[string]any); ok && len(mapTC) > 0 {
-				if useNativeTools {
-					cleanMsg["tool_calls"] = mapTC
-				} else {
-					cleanMsg["content"] = contentStr
-				}
+				cleanMsg["tool_calls"] = mapTC
 			}
 			preNormalized = append(preNormalized, cleanMsg)
 		} else {
@@ -790,109 +754,6 @@ func completeNativeToolBatch(rawCalls any, results []map[string]any) bool {
 		delete(pending, id)
 	}
 	return len(pending) == 0
-}
-
-// BuildERTBUltraToolProtocolPrompt nén danh sách schema công cụ thành chỉ dẫn ERTB-Ultra Unified siêu gọn
-// (~80% ít token hơn so với gửi 46 Native JSON Tool Schemas), hướng dẫn model gọi công cụ trực tiếp qua `!call`, `!patch`, `!delta`, `!graph`.
-func BuildERTBUltraToolProtocolPrompt(tools []map[string]any) string {
-	var sb strings.Builder
-	sb.WriteString("## [ERTB-ULTRA UNIFIED WIRE PROTOCOL — ACTIVE PRIMARY TOOL PROTOCOL]\n")
-	sb.WriteString("Invoke only listed exact tool IDs and parameters. Each directive must start at column 0, lowercase ASCII; never embed it in prose, translate it, or wrap it in Markdown.\n!call <tool_name> {\"param\":\"value\"}\nUse JSON arguments for multiline strings, backslashes, arrays and objects; decode escapes exactly once. Simple CLI key=\"value\" values are literal. Never double-encode requested JSON strings.\nYou may batch independent read/search calls, one per line. STOP after the directives. Wait for real tool results; never invent results or emit standalone [TOOL RESULT] / <tool_result> markers. Quote literal markers inline or in code fences when explaining them. Never claim success before tool evidence.\n")
-	fileTools := len(tools) == 0 // Keep standalone protocol documentation complete.
-	for _, tool := range tools {
-		fn, _ := tool["function"].(map[string]any)
-		name, _ := fn["name"].(string)
-		fileTools = fileTools || name == "read_file" || name == "write_file" || name == "edit_file"
-	}
-	if fileTools {
-		sb.WriteString("Atomic patch: read the target range first; copy its exact [ERTB_ANCHOR @Lstart..Lend#hash], never invent/shorten it. Model-generated 64-hex anchors require encoding=json; do not bypass rejected patches using another write tool.\n```text\n!patch <file> @L<start>..L<end>#<hash> encoding=json\n<<<ERTB_PATCH\n<replacement JSON string>\n>>>ERTB_PATCH\n```\n")
-		sb.WriteString("Body: ONE JSON string decoded ONCE into replacement bytes. If requested content is already a JSON string, copy it directly; do not encode it again. Preserve tabs, CRLF, Unicode, trailing spaces and EOF newline exactly. The decoded body replaces only selected lines, including their separators; unselected bytes stay unchanged. read_file includes the final empty EOF line; select it to replace the whole file. An empty file is L1..L1. The newline before the closing delimiter is framing. Choose a delimiter tag absent as a complete closing line in the payload. Optional len counts encoded UTF-8 body bytes; omit rather than guess. Legacy 12-hex wire anchors retain compatibility semantics.\nEmit either !call lines OR one atomic !patch/!delta/!graph block per response; do not mix paths. Wait for results and read back after writing. UNKNOWN_OUTCOME means halt, never replay or bypass.\nGo AST delta: !delta <file>::<FuncOrMethod> then EXPECT <lhs> = <old_rhs>, REPLACE <old_expr> -> <new_expr>, >>> on separate lines. Read first and reject ambiguous/stale targets.\n")
-	}
-	sb.WriteString("### Available Session Tools (Exact Tool IDs & Parameters):\n")
-	sb.WriteString("Use only the parameter names listed for that exact tool. Never add parameters borrowed from another provider or similarly named tool.\n")
-	for _, t := range tools {
-		fn, ok := t["function"].(map[string]any)
-		if !ok {
-			continue
-		}
-		name, _ := fn["name"].(string)
-		if name == "" {
-			continue
-		}
-		desc, _ := fn["description"].(string)
-		const deferredDirMarker = "\n\nDeferred capability directory:"
-		if idx := strings.Index(desc, deferredDirMarker); idx >= 0 {
-			// Preserve the token-budgeted deferred capability directory intact for tool_search
-			// (D08): never clip the directory with the 110-rune summary cap.
-			head := truncateRunes(strings.TrimSpace(desc[:idx]), 160)
-			dirBlock := strings.TrimSpace(desc[idx+2:])
-			dirBlock = truncateRunes(dirBlock, 2400)
-			desc = head + "\n  " + strings.ReplaceAll(dirBlock, "\n", "\n  ")
-		} else {
-			desc = truncateRunes(desc, 110)
-		}
-		var paramParts []string
-		if params, ok := fn["parameters"].(map[string]any); ok {
-			reqSet := make(map[string]bool)
-			if reqList, ok := params["required"].([]string); ok {
-				for _, r := range reqList {
-					reqSet[r] = true
-				}
-			} else if reqAny, ok := params["required"].([]any); ok {
-				for _, r := range reqAny {
-					if rs, isS := r.(string); isS {
-						reqSet[rs] = true
-					}
-				}
-			}
-			if props, ok := params["properties"].(map[string]any); ok {
-				keys := make([]string, 0, len(props))
-				for k := range props {
-					keys = append(keys, k)
-				}
-				sort.Strings(keys)
-				for _, k := range keys {
-					pType := "string"
-					if pMap, isM := props[k].(map[string]any); isM {
-						if pt, isS := pMap["type"].(string); isS && pt != "" {
-							pType = pt
-						}
-					}
-					marker := "?"
-					if reqSet[k] {
-						marker = "*"
-					}
-					paramParts = append(paramParts, fmt.Sprintf("%s%s:%s", k, marker, pType))
-				}
-			}
-		}
-		sb.WriteString(fmt.Sprintf("- `%s`(%s): %s\n", name, strings.Join(paramParts, ", "), desc))
-	}
-	sb.WriteString("\nIMPORTANT: Invoke registered tools with `!call <tool_name> {...}` on its own line. For raw patch/delta/graph operations, use the dedicated block syntax above instead. Never claim an action succeeded before receiving its `[TOOL RESULT]`.")
-	return sb.String()
-}
-
-func addERTBUltraToolProtocol(messages, tools []map[string]any) []map[string]any {
-	if len(tools) == 0 {
-		return messages
-	}
-	instructions := BuildERTBUltraToolProtocolPrompt(tools)
-	result := make([]map[string]any, len(messages))
-	copy(result, messages)
-	for i, message := range result {
-		if message["role"] != "system" {
-			continue
-		}
-		updated := make(map[string]any, len(message))
-		for key, value := range message {
-			updated[key] = value
-		}
-		content, _ := updated["content"].(string)
-		updated["content"] = content + "\n\n" + instructions
-		result[i] = updated
-		return result
-	}
-	return append([]map[string]any{{"role": "system", "content": instructions}}, result...)
 }
 
 // callModelOrFallback is the Cline-style model lifecycle seam around the provider adapter.
@@ -1051,18 +912,13 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 			apiKey = "free"
 		}
 	}
-
-	ertbActive := usesERTBTextTransport(cfg) && len(tools) > 0
-	useNativeTools := len(tools) > 0 && !ertbActive
+	useNativeTools := len(tools) > 0
 	requireNativeToolChoice := useNativeTools && len(requireToolChoice) > 0 && requireToolChoice[0]
 	outputLimit := cfg.MaxOutputTokens
 	if outputLimit <= 0 {
 		outputLimit = DefaultOutputTokenLimit(cfg.BaseURL)
 	}
-	normalizedMessages := formatOpenAIMessages(messages, useNativeTools || isNativeToolTransport(cfg), cfg.WorkspaceRoot)
-	if len(tools) > 0 && !useNativeTools {
-		normalizedMessages = addERTBUltraToolProtocol(normalizedMessages, tools)
-	}
+	normalizedMessages := formatOpenAIMessages(messages, cfg.WorkspaceRoot)
 
 	reqBody := map[string]any{
 		"model":                                  cfg.Model,
@@ -1086,16 +942,14 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 	ApplyOpenAIReasoning(reqBody, cfg.Model, effectiveEffort)
 	jsonData, _ := json.Marshal(reqBody)
 	toolSchemaBytes, _ := json.Marshal(tools)
-	toolChoice := "ertb_ultra_unified"
+	toolChoice := "none"
 	if useNativeTools {
 		toolChoice = "auto"
 		if requireNativeToolChoice {
 			toolChoice = "required"
 		}
-	} else if !ertbActive {
-		toolChoice = "none"
 	}
-	logger.Log("INFO", "AI-RequestBudget", fmt.Sprintf("Request size=%dB, estimated_input_tokens=%d, messages=%d, tool_schemas=%d (%dB, omitted_by_ertb=%v), protocol_mode=%s, max_output_tokens=%d, image_count=%d", len(jsonData), (len(jsonData)+3)/4, len(normalizedMessages), len(tools), len(toolSchemaBytes), ertbActive, toolChoice, outputLimit, visionCount))
+	logger.Log("INFO", "AI-RequestBudget", fmt.Sprintf("Request size=%dB, estimated_input_tokens=%d, messages=%d, tool_schemas=%d (%dB), protocol_mode=%s, max_output_tokens=%d, image_count=%d", len(jsonData), (len(jsonData)+3)/4, len(normalizedMessages), len(tools), len(toolSchemaBytes), toolChoice, outputLimit, visionCount))
 	if visionCount > 0 {
 		callbacks.emit("status", sessionID, fmt.Sprintf("Đã gửi %d ảnh tới model %s; model phải hỗ trợ vision để phân tích được ảnh.", visionCount, cfg.Model))
 	}
@@ -1220,16 +1074,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		} else if useNativeTools && isUnsupportedToolSchema(body) {
 			curAttempt.FinishHTTPError(resp.StatusCode, body, 0, false, false)
 			resp, curAttempt = nil, nil
-			if isNativeToolTransport(cfg) {
-				return nil, fmt.Errorf("provider rejected native tool schemas; automatic ERTB text fallback is disabled")
-			}
-			delete(reqBody, "tools")
-			delete(reqBody, "tool_choice")
-			reqBody["messages"] = addERTBUltraToolProtocol(formatOpenAIMessages(messages, false, cfg.WorkspaceRoot), tools)
-			callbacks.emit("status", sessionID, "The provider does not support native tool schemas; retrying with ERTB-Ultra Unified tool calls.")
-			useNativeTools = false
-			ertbActive = len(tools) > 0
-			adapted = true
+			return nil, fmt.Errorf("provider rejected Native tool schemas")
 		} else if _, hasReasoningEffort := reqBody["reasoning_effort"]; hasReasoningEffort && strings.Contains(strings.ToLower(string(body)), "reasoning_effort") {
 			candMap := cloneStreamRequestBody(reqBody)
 			delete(candMap, "reasoning_effort")
@@ -1401,8 +1246,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 				}
 			}
 
-			accumulator := NewStreamAccumulatorForTransport(activeSessID, callbacks.emit, ertbActive)
-			accumulator.requireNativeIdentity = isNativeToolTransport(cfg)
+			accumulator := NewStreamAccumulator(activeSessID, callbacks.emit)
 			scanner := bufio.NewScanner(resp.Body)
 			scanner.Buffer(make([]byte, 64*1024), 5*1024*1024)
 			sawDone := false
@@ -1797,7 +1641,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 					return nil, parseErr
 				}
 				cleanID := strings.TrimSpace(tc.ID)
-				if cleanID == "" && isNativeToolTransport(cfg) {
+				if cleanID == "" {
 					parseErr := fmt.Errorf("INVALID_NATIVE_CALL_ID: native tool call %q is missing its id", tc.Function.Name)
 					if curAttempt != nil {
 						curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
@@ -1817,7 +1661,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 				args := make(map[string]any)
 				if strings.TrimSpace(tc.Function.Arguments) != "" {
 					var decodeErr error
-					args, decodeErr = ertb.DecodeToolArgumentObject(tc.Function.Arguments)
+					args, decodeErr = decodeToolArgumentObject(tc.Function.Arguments)
 					if decodeErr != nil {
 						parseErr := fmt.Errorf("native tool call %q has invalid JSON object arguments: %w", tc.Function.Name, decodeErr)
 						if curAttempt != nil {
@@ -1847,7 +1691,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		logger.Log("WARN", "AI-ToolProtocol", fmt.Sprintf("Provider returned a normal response without a tool call despite tool_choice=required (model='%s', finish_reason=%s)", cfg.Model, finishReason))
 	}
 
-	norm := normalizeProviderModelOutput(ctx, cleanText, thinking, toolCalls, ertbActive, msgMap)
+	norm := normalizeProviderModelOutput(ctx, cleanText, thinking, toolCalls, msgMap)
 	cleanText = norm.ContentText
 	thinking = norm.ThinkingText
 	toolCalls = norm.ToolCalls
@@ -1862,7 +1706,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 			ProviderResponseID: providerRespID,
 			SessionID:          sessionID,
 			Model:              cfg.Model,
-			Transport:          cfg.ERTBToolTransport,
+			Transport:          "native",
 			Attempt:            1,
 			HTTPStatus:         resp.StatusCode,
 			LatencyMs:          time.Since(startTime).Milliseconds(),
@@ -1882,7 +1726,6 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		TurnContractIssue:      norm.TurnContractIssue,
 		ThinkingText:           thinking,
 		ContentText:            cleanText,
-		ERTBWire:               norm.ERTBWire,
 		ToolCalls:              toolCalls,
 		ProtocolError:          norm.ProtocolError,
 		ProtocolErrors:         norm.ProtocolErrors,
@@ -2531,44 +2374,6 @@ func OutputTokenField(baseURL, model string) string {
 	return "max_tokens"
 }
 
-// FormatERTBDirectCallLine định dạng một lệnh gọi công cụ sang cú pháp ERTB-Ultra Unified CLI-like
-// (ví dụ: `!call read_file path="src/App.jsx"`), hoặc JSON phẳng nếu có đối số mảng/object phức tạp.
-func FormatERTBDirectCallLine(toolName string, args map[string]any) string {
-	if len(args) == 0 {
-		return "!call " + toolName
-	}
-	keys := make([]string, 0, len(args))
-	for k := range args {
-		if k == "AbsolutePath" || k == "TargetFile" {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var parts []string
-	for _, k := range keys {
-		v := args[k]
-		switch val := v.(type) {
-		case string:
-			if strconv.Quote(val) == "\""+val+"\"" {
-				parts = append(parts, fmt.Sprintf("%s=%q", k, val))
-			} else {
-				b, _ := json.Marshal(args)
-				return fmt.Sprintf("!call %s %s", toolName, string(b))
-			}
-		case bool, int, int64, float64:
-			parts = append(parts, fmt.Sprintf("%s=%v", k, val))
-		default:
-			b, _ := json.Marshal(val)
-			parts = append(parts, fmt.Sprintf("%s=%s", k, string(b)))
-		}
-	}
-	if len(parts) == 0 {
-		return "!call " + toolName
-	}
-	return fmt.Sprintf("!call %s %s", toolName, strings.Join(parts, " "))
-}
-
 func truncateRunes(s string, maxRunes int) string {
 	if maxRunes <= 0 || s == "" {
 		return ""
@@ -2581,43 +2386,6 @@ func truncateRunes(s string, maxRunes int) string {
 }
 
 var corruptedColumn0DirectivePattern = regexp.MustCompile(`^[A-Za-z0-9_]+!(?:call|patch|delta|graph)$`)
-
-// detectAndStripCorruptedColumn0Directives quét các dòng ngoài Markdown code fence (``` / ~~~) và trích dẫn (>)
-// để phát hiện lỗi kẹt token ở cột 0 (ví dụ: `typ!call search_web ...`) mà không chạm vào ERTB Strict Parser.
-// Tuyệt đối KHÔNG tự động sửa hay thực thi lệnh hỏng (bảo toàn No Unintended Execution), chỉ trả về lỗi giao thức có cấu trúc và lọc khỏi văn bản chat.
-func detectAndStripCorruptedColumn0Directives(text string) (cleaned string, firstBadToken string) {
-	if text == "" || !strings.Contains(text, "!") {
-		return text, ""
-	}
-	lines := strings.Split(text, "\n")
-	inFence := false
-	var kept []string
-	for _, rawLine := range lines {
-		line := strings.TrimRight(rawLine, "\r")
-		trimmedLeft := strings.TrimLeft(line, " \t")
-		if strings.HasPrefix(trimmedLeft, "```") || strings.HasPrefix(trimmedLeft, "~~~") {
-			inFence = !inFence
-			kept = append(kept, rawLine)
-			continue
-		}
-		if inFence || line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '>' || line[0] == '`' {
-			kept = append(kept, rawLine)
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && corruptedColumn0DirectivePattern.MatchString(fields[0]) {
-			if firstBadToken == "" {
-				firstBadToken = fields[0]
-			}
-			continue
-		}
-		kept = append(kept, rawLine)
-	}
-	if firstBadToken == "" {
-		return text, ""
-	}
-	return strings.TrimSpace(strings.Join(kept, "\n")), firstBadToken
-}
 
 func disableStreamOnRequest(reqBody map[string]any) ([]byte, bool) {
 	if reqBody == nil {
@@ -2638,55 +2406,33 @@ func disableStreamOnRequest(reqBody map[string]any) ([]byte, bool) {
 	return encoded, true
 }
 
-func looksLikePartialERTBDirective(text string) bool {
-	for _, ln := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		t := strings.TrimSpace(ln)
-		if strings.HasPrefix(t, "!call") || strings.HasPrefix(t, "!patch") || strings.HasPrefix(t, "!delta") || strings.HasPrefix(t, "!graph") || strings.HasPrefix(t, "<<<") {
-			return true
-		}
-	}
-	return false
-}
-
 type normalizedProviderOutput struct {
 	TurnProposal           *TurnExecutionProposal
 	TurnContractStatus     TurnContractStatus
 	TurnContractIssue      string
 	ThinkingText           string
 	ContentText            string
-	ERTBWire               string
 	ToolCalls              []ToolCall
 	ProtocolError          string
-	ProtocolErrors         []ertb.ERTBProtocolError
+	ProtocolErrors         []ToolProtocolError
 	RejectedProtocolText   string
 	RequestedOutputMode    string
 	OrchestratorModeSource string
 	ResolvedOutputMode     string
 	GatewayModeSource      string
 	RawMessage             map[string]any
-	ExtractedFromERTB      bool
 }
 
 // normalizeProviderModelOutput is the SINGLE canonical metadata normalization and protocol
 // classification boundary shared by ALL provider adapters (OpenAI-compatible Chat Completions,
 // Gemini Native, Anthropic Messages, and OpenAI Responses).
 //
-// Invariants enforced:
-//  1. Context-aware <turn_contract> normalization runs BEFORE ERTB/Native protocol parsing,
-//     handling valid inline, multiline, and fragmented-SSE headers while NEVER stripping tags
-//     inside Markdown code fences, inline backticks, blockquotes, !call JSON arguments, or
-//     ERTB patch/delta/graph bodies.
-//  2. Valid/Malformed/Conflicting <turn_contract> status is preserved explicitly on output so
-//     InspectTurnExecutionProposal never loses fail-closed status after stripping.
-//  3. Native mode never promotes textual ERTB directives into executable tool calls.
-//  4. ERTB mode preserves structured ProtocolErrors alongside formatted ProtocolError and
-//     never executes a batch when any protocol error is detected.
+// Tool calls come exclusively from the provider's structured response.
 func normalizeProviderModelOutput(
 	ctx context.Context,
 	rawContent string,
 	rawThinking string,
 	nativeCalls []ToolCall,
-	_ bool,
 	rawMsg map[string]any,
 ) normalizedProviderOutput {
 	reqOutputMode, orchModeSource := TurnOutputModeFromContext(ctx)
@@ -2741,8 +2487,6 @@ func normalizeProviderModelOutput(
 	protocolInput := res.ContentText
 
 	if len(res.ToolCalls) == 0 {
-		// Native-First Stabilization: Native JSON Tool Calling MUST NEVER invoke the ERTB
-		// !call/!patch/!delta/!graph parser or ERTBStreamingGateway.
 		// Only detect a pure rogue textual-directive-only output (zero normal prose lines)
 		// using a lightweight prefix check so a misbehaving model cannot smuggle textual calls.
 		if sanitized, stripped := stripUnverifiedToolResultText(res.ContentText); stripped {
@@ -2754,11 +2498,11 @@ func normalizeProviderModelOutput(
 			res.RejectedProtocolText = res.ContentText
 			res.ContentText = ""
 			res.ProtocolError = "NATIVE_TOOL_CALL_REQUIRED: textual directive rejected by native transport"
-			res.ResolvedOutputMode = ertb.OutputToolDirective.String()
+			res.ResolvedOutputMode = OutputToolDirective.String()
 			res.GatewayModeSource = "native_directive_rejected"
 		} else {
 			res.ContentText = stripBareDirectiveLinesPure(res.ContentText)
-			res.ResolvedOutputMode = ertb.OutputAssistantText.String()
+			res.ResolvedOutputMode = OutputAssistantText.String()
 			res.GatewayModeSource = "native_final_text"
 		}
 	} else {
@@ -2768,7 +2512,7 @@ func normalizeProviderModelOutput(
 			res.RawMessage["hallucinated_tool_result_stripped"] = true
 		}
 
-		res.ResolvedOutputMode = ertb.OutputToolDirective.String()
+		res.ResolvedOutputMode = OutputToolDirective.String()
 		res.GatewayModeSource = "native_tool_calls"
 	}
 
@@ -2810,17 +2554,4 @@ func normalizeProviderModelOutput(
 		res.RawMessage["reasoning_content"] = res.ThinkingText
 	}
 	return res
-}
-
-// stripERTBCallLinesFromChatText phân tách văn bản chat qua ERTBStreamingGateway:
-//   - Loại bỏ các dòng lệnh `!call` hợp lệ cũng như các dòng chỉ thị sai (`!콜`, `!gọi`, `typ!call`...) ở ngoài code block.
-//   - Giữ nguyên các dòng `!call` nằm bên trong Markdown code block (``` ... ```) hoặc trích dẫn (`> !call ...`) như dữ liệu hiển thị thông thường.
-func stripERTBCallLinesFromChatText(text string) string {
-	if text == "" {
-		return ""
-	}
-	gw := ertb.NewERTBStreamingGateway()
-	gw.IngestChunk(text)
-	cleaned, _ := detectAndStripCorruptedColumn0Directives(gw.Finalize().CleanChatText)
-	return cleaned
 }

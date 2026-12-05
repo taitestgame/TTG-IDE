@@ -145,7 +145,7 @@ func EvaluateConversationalFastPath(in ConversationalFastPathInput) Conversation
 			Reason:             reason,
 		}
 	}
-	if in.ActionRequired || in.Contract.RequiresAction || in.Contract.RequiresStateMutation || in.Contract.RequiresDeliverableArtifact || in.Contract.RequestedPatch != nil || in.Contract.requireIDEDelegation {
+	if in.ActionRequired || in.Contract.RequiresAction || in.Contract.RequiresStateMutation || in.Contract.RequiresDeliverableArtifact || in.Contract.requireIDEDelegation {
 		return ConversationalFastPathDecision{
 			Eligible:           false,
 			UnfulfilledPromise: false,

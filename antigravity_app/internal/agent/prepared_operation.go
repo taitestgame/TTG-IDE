@@ -54,7 +54,7 @@ func trustedScopeDigest(scope ActionScope) string {
 		Scope    ActionScope
 		Expected map[string]string
 		Patch    any
-	}{scope, scope.ExpectedFileSHA256, scope.RequestedPatch})
+	}{scope, scope.ExpectedFileSHA256, nil})
 }
 
 // Contract returns a detached observation; mutating it cannot change execution.

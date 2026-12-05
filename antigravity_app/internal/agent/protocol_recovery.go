@@ -148,7 +148,6 @@ func buildStructuredProtocolRecoveryPrompt(
 	parsed *ParsedModelOutput,
 	scope ActionScope,
 	activeTools []map[string]any,
-	ertbTransport bool,
 	priorReceipts []ExecutionReceipt,
 ) (recoveryContent string, isAnswerRecovery bool, info structuredProtocolErrorInfo) {
 	info = classifyStructuredProtocolError(parsed)
@@ -182,11 +181,7 @@ func buildStructuredProtocolRecoveryPrompt(
 			sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Do NOT emit a %s block here (project_write is not authorized in the active ActionScope). Use only authorized read/inspection tools or return a grounded natural-language answer.", info.DirectiveKind))
 		}
 	case info.Code == "UNEXPECTED_TEXT_IN_TOOL_MODE" || info.Code == "INVALID_DIRECTIVE_PREFIX" || info.Code == "INVALID_DIRECTIVE" || info.Code == "INVALID_CALL_SYNTAX" || info.Code == "INVALID_CALL_GRAMMAR" || info.Code == "UNCLOSED_JSON_ARGUMENTS" || info.Code == "EMPTY_TOOL_DIRECTIVE":
-		if ertbTransport {
-			sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Protocol error %s (offending_prefix=%q). Active transport is ERTB text directives: emit ONLY valid column-0 lowercase `!call <tool_name> {\"arg\":\"value\"}` with valid JSON arguments. Do NOT include prose, Markdown fences, or `<turn_contract>` during protocol recovery.", info.Code, info.InvalidPrefix))
-		} else {
-			sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Protocol error %s. Active transport is Native Tool Calling: invoke tools strictly via structured function calls (do NOT emit textual `!call` or `!patch` directives).", info.Code))
-		}
+		sb.WriteString(fmt.Sprintf("\n[RECOVERY_HINT] Protocol error %s. Active transport is Native Tool Calling: invoke tools strictly via structured function calls (do NOT emit textual `!call` or `!patch` directives).", info.Code))
 	case info.Code == "NATIVE_TOOL_CALL_REQUIRED":
 		sb.WriteString("\n[RECOVERY_HINT] Active transport is Native Tool Calling: invoke tools via structured function calls instead of textual `!call` directives, or provide your grounded final answer.")
 	}

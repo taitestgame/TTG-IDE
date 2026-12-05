@@ -22,7 +22,6 @@ import (
 	"sync"
 	"time"
 	"ttgide/internal/agent/commands"
-	"ttgide/internal/agent/ertb"
 	"ttgide/internal/agent/safety"
 	asstDisclosure "ttgide/internal/assistant/disclosure"
 	"ttgide/internal/capabilities"
@@ -199,28 +198,27 @@ func isActionRequiredInContext(ctx context.Context) bool {
 //   - Nếu lượt là retry phục hồi lỗi giao thức (`protocolErrorRetries > 0`), bắt buộc nộp plan (`requirePlanTool`),
 //     hoặc continuation sau khi model hứa suông mà thiếu biên nhận (`actionRequired && !hasEvidence && consecutiveNoToolTurns > 0`):
 //     ép `OutputToolDirective` (Forced Tool Phase).
-//   - Trong lượt ReAct chuẩn có công cụ (`len(activeTurnTools) > 0`): đặt `OutputModeAuto` để ERTBStreamingGateway
 //     phân giải theo khung thông điệp Cột 0 (`OutputToolDirective` vs `OutputAssistantText`) và đối chiếu với Completion Verifier.
-func resolveTurnOutputMode(activeTurnTools []map[string]any, protocolErrorRetries int, requirePlanTool bool, actionRequired bool, hasEvidence bool, consecutiveNoToolTurns int) (ertb.OutputMode, string) {
+func resolveTurnOutputMode(activeTurnTools []map[string]any, protocolErrorRetries int, requirePlanTool bool, actionRequired bool, hasEvidence bool, consecutiveNoToolTurns int) (OutputMode, string) {
 	if len(activeTurnTools) == 0 {
-		return ertb.OutputAssistantText, "orchestrator_answer_phase_no_tools"
+		return OutputAssistantText, "orchestrator_answer_phase_no_tools"
 	}
 	if protocolErrorRetries > 0 {
 		if hasEvidence && !requirePlanTool {
-			return ertb.OutputModeAuto, "orchestrator_protocol_recovery_auto_with_verified_receipts"
+			return OutputModeAuto, "orchestrator_protocol_recovery_auto_with_verified_receipts"
 		}
-		return ertb.OutputToolDirective, "orchestrator_protocol_recovery_tool_phase"
+		return OutputToolDirective, "orchestrator_protocol_recovery_tool_phase"
 	}
 	if requirePlanTool {
-		return ertb.OutputToolDirective, "orchestrator_planning_requires_submit_plan"
+		return OutputToolDirective, "orchestrator_planning_requires_submit_plan"
 	}
 	if actionRequired && !hasEvidence && consecutiveNoToolTurns > 0 {
-		return ertb.OutputToolDirective, "orchestrator_contract_requires_tool_receipt"
+		return OutputToolDirective, "orchestrator_contract_requires_tool_receipt"
 	}
 	if hasEvidence {
-		return ertb.OutputModeAuto, "orchestrator_react_turn_with_verified_receipts"
+		return OutputModeAuto, "orchestrator_react_turn_with_verified_receipts"
 	}
-	return ertb.OutputModeAuto, "orchestrator_react_turn_initial"
+	return OutputModeAuto, "orchestrator_react_turn_initial"
 }
 
 // shouldRequireNativeToolChoice decides whether the OpenAI-compatible Native
@@ -228,17 +226,14 @@ func resolveTurnOutputMode(activeTurnTools []map[string]any, protocolErrorRetrie
 // Never force tool_choice="required" when the runtime has just instructed the
 // model that it may return a concise final prose answer (after a duplicate tool
 // call nudge or when VerifyEvidenceAgainstContract reports evidence is ready).
-func shouldRequireNativeToolChoice(transport string, reqOutputMode ertb.OutputMode, requirePlanTool, actionRequired, hasTurnEvidence, evidenceReady, allowProseAfterDuplicate bool) bool {
+func shouldRequireNativeToolChoice(reqOutputMode OutputMode, requirePlanTool, actionRequired, hasTurnEvidence, evidenceReady, allowProseAfterDuplicate bool) bool {
 	if requirePlanTool {
 		return true
-	}
-	if !strings.EqualFold(strings.TrimSpace(transport), "native") {
-		return false
 	}
 	if allowProseAfterDuplicate || evidenceReady {
 		return false
 	}
-	return reqOutputMode == ertb.OutputToolDirective || (actionRequired && !hasTurnEvidence)
+	return reqOutputMode == OutputToolDirective || (actionRequired && !hasTurnEvidence)
 }
 
 // validateToolBatchBeforeExecution thực hiện bước ValidatingToolBatch (Registry + Schema Validator + ActionScope Authorization)
@@ -247,16 +242,12 @@ func shouldRequireNativeToolChoice(transport string, reqOutputMode ertb.OutputMo
 //     chưa được mở khóa (`DEFERRED_TOOL_UNDISCLOSED`), thiếu tham số bắt buộc hoặc sai kiểu dữ liệu theo Schema (`INVALID_TOOL_ARGUMENTS`),
 //     hoặc nằm ngoài phạm vi ActionScope đã được người dùng/Orchestrator cấp quyền (`ACTION_OUT_OF_SCOPE` / `TARGET_OUT_OF_SCOPE`),
 //     toàn bộ batch của lượt bị từ chối nguyên tử (`turn_batch_executed=false`) và chuyển vào nhánh phục hồi có giới hạn.
-func (h *AgentRuntime) validateToolBatchBeforeExecution(sessionID string, scope ActionScope, calls []ToolCall) *ertb.ERTBProtocolError {
+func (h *AgentRuntime) validateToolBatchBeforeExecution(sessionID string, scope ActionScope, calls []ToolCall) *ToolProtocolError {
 	return h.validateToolBatchWithManager(sessionID, scope, calls, h.capManager, "")
 }
 
-func formatBatchValidationError(transportERTB bool, code, toolName, reason string) *ertb.ERTBProtocolError {
-	if transportERTB {
-		pe := ertb.FormatERTBProtocolError(code, toolName, reason)
-		return &pe
-	}
-	return &ertb.ERTBProtocolError{
+func formatBatchValidationError(code, toolName, reason string) *ToolProtocolError {
+	return &ToolProtocolError{
 		Code:             code,
 		InvalidPrefix:    toolName,
 		Detail:           reason,
@@ -264,16 +255,15 @@ func formatBatchValidationError(transportERTB bool, code, toolName, reason strin
 	}
 }
 
-func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope ActionScope, calls []ToolCall, manager *capabilities.Manager, operationID string) *ertb.ERTBProtocolError {
+func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope ActionScope, calls []ToolCall, manager *capabilities.Manager, operationID string) *ToolProtocolError {
 	if manager == nil || len(calls) == 0 {
 		return nil
 	}
 	if len(calls) != 1 {
 		operationID = ""
 	}
-	transportERTB := usesERTBTextTransport(h.GetConfig())
 	for callIndex, tc := range calls {
-		located := func(e *ertb.ERTBProtocolError) *ertb.ERTBProtocolError {
+		located := func(e *ToolProtocolError) *ToolProtocolError {
 			e.CallIndex = &callIndex
 			if len(tc.ID) <= 256 {
 				e.CallID = tc.ID
@@ -288,10 +278,10 @@ func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope Acti
 		}
 		def, exists := manager.GetDefinition(canonicalName)
 		if !exists {
-			return located(formatBatchValidationError(transportERTB, "UNKNOWN_TOOL", rawName, fmt.Sprintf("tool %q is not registered in Capability Registry", rawName)))
+			return located(formatBatchValidationError("UNKNOWN_TOOL", rawName, fmt.Sprintf("tool %q is not registered in Capability Registry", rawName)))
 		}
 		if !manager.ToolEnabled(canonicalName) || !manager.ToolEnabled(rawName) {
-			return located(formatBatchValidationError(transportERTB, "TOOL_DISABLED_BY_USER", canonicalName, fmt.Sprintf("tool %q is disabled by user preferences and cannot be invoked", canonicalName)))
+			return located(formatBatchValidationError("TOOL_DISABLED_BY_USER", canonicalName, fmt.Sprintf("tool %q is disabled by user preferences and cannot be invoked", canonicalName)))
 		}
 		normArgs := manager.NormalizeArguments(tc.Arguments)
 		dispatchArgs := h.applySessionWorkingDir(sessionID, canonicalName, normArgs)
@@ -303,25 +293,20 @@ func (h *AgentRuntime) validateToolBatchWithManager(sessionID string, scope Acti
 			// (matching prepared_operation.go:176 and execution_safety.go:286) instead of atomically wiping
 			// ToolCalls before the approval UI can run. In plan mode or revoked scope it remains blocked.
 			if !(authCode == "APPROVAL_REQUIRED" && !strings.EqualFold(strings.TrimSpace(h.GetPermissionMode()), "plan")) {
-				return located(formatBatchValidationError(transportERTB, authCode, canonicalName, authErr.Error()))
+				return located(formatBatchValidationError(authCode, canonicalName, authErr.Error()))
 			}
 		}
 		if h.IsToolDeferred(canonicalName) && !h.hasDescribedTool(sessionID, canonicalName) {
-			return located(formatBatchValidationError(transportERTB, "DEFERRED_TOOL_UNDISCLOSED", canonicalName, fmt.Sprintf("deferred tool %q must be disclosed via tool_search and tool_describe before calling", canonicalName)))
+			return located(formatBatchValidationError("DEFERRED_TOOL_UNDISCLOSED", canonicalName, fmt.Sprintf("deferred tool %q must be disclosed via tool_search and tool_describe before calling", canonicalName)))
 		}
 		if pe := validateToolCallSchema(def, canonicalName, tc.Name, tc.Arguments, normArgs); pe != nil {
-			if !transportERTB {
-				native := formatBatchValidationError(false, pe.Code, pe.InvalidPrefix, pe.Detail)
-				native.ArgumentPath, native.ExpectedType, native.ActualType = pe.ArgumentPath, pe.ExpectedType, pe.ActualType
-				return located(native)
-			}
 			return located(pe)
 		}
 	}
 	return nil
 }
 
-func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawName string, rawArgs, normArgs map[string]any) *ertb.ERTBProtocolError {
+func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawName string, rawArgs, normArgs map[string]any) *ToolProtocolError {
 	if len(def.Parameters) == 0 {
 		return nil
 	}
@@ -329,7 +314,7 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 	var required []string
 
 	if _, hasType := def.Parameters["type"]; !hasType {
-		pe := ertb.FormatERTBProtocolError("INVALID_TOOL_SCHEMA", rawName, fmt.Sprintf("tool %q lacks an explicit JSON Schema", canonicalName))
+		pe := formatToolProtocolError("INVALID_TOOL_SCHEMA", rawName, fmt.Sprintf("tool %q lacks an explicit JSON Schema", canonicalName))
 		return &pe
 	}
 	if pMap, ok := def.Parameters["properties"].(map[string]any); ok {
@@ -353,12 +338,12 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 	for _, reqKey := range required {
 		val, ok := lookupArgCaseInsensitive(normArgs, reqKey)
 		if !ok || val == nil {
-			pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q is missing required parameter %q", canonicalName, reqKey))
+			pe := formatToolProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q is missing required parameter %q", canonicalName, reqKey))
 			annotateArgumentFailure(&pe, reqKey, "required declared value", "missing_or_null")
 			return &pe
 		}
 		if s, isStr := val.(string); isStr && strings.TrimSpace(s) == "" {
-			pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q has empty required parameter %q", canonicalName, reqKey))
+			pe := formatToolProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q has empty required parameter %q", canonicalName, reqKey))
 			annotateArgumentFailure(&pe, reqKey, "nonempty string", "empty_string")
 			return &pe
 		}
@@ -367,7 +352,7 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 	// 2. Kiểm tra kiểu dữ liệu và tên tham số hợp lệ theo Schema
 	if len(props) > 0 {
 		for argKey, argVal := range rawArgs {
-			if argKey == "toolSummary" || argKey == "toolAction" || argKey == "ertb_raw_wire" {
+			if argKey == "toolSummary" || argKey == "toolAction" {
 				continue
 			}
 			propSchema, foundProp := lookupPropSchemaCaseInsensitive(props, argKey)
@@ -383,14 +368,14 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 					}
 				}
 				if !mappedValid {
-					pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q does not accept unknown parameter %q", canonicalName, argKey))
+					pe := formatToolProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q does not accept unknown parameter %q", canonicalName, argKey))
 					pe.ArgumentPath, pe.ExpectedType, pe.ActualType = "/arguments", "declared properties", "additional_property"
 					return &pe
 				}
 			}
 			if foundProp && propSchema != nil {
 				if msg := validateSchemaValue(propSchema, argVal, argKey, 0, def.Parameters); msg != "" {
-					pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q: %s", canonicalName, msg))
+					pe := formatToolProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf("tool %q: %s", canonicalName, msg))
 					expected, _ := propSchema["type"].(string)
 					if expected == "" {
 						expected = "declared schema"
@@ -406,7 +391,7 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 	case "git_action":
 		if act, ok := lookupArgCaseInsensitive(normArgs, "action"); ok && strings.EqualFold(fmt.Sprint(act), "commit") {
 			if msg, okM := lookupArgCaseInsensitive(normArgs, "message"); !okM || strings.TrimSpace(fmt.Sprint(msg)) == "" {
-				pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, `tool "git_action" requires non-empty "message" when action="commit"`)
+				pe := formatToolProtocolError("INVALID_TOOL_ARGUMENTS", rawName, `tool "git_action" requires non-empty "message" when action="commit"`)
 				return &pe
 			}
 		}
@@ -416,7 +401,7 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 			if a == "delete" || a == "pause" || a == "resume" || a == "edit" || a == "run_now" {
 				if sid, okS := lookupArgCaseInsensitive(normArgs, "ScheduleID"); !okS || strings.TrimSpace(fmt.Sprint(sid)) == "" {
 					if sid2, okS2 := lookupArgCaseInsensitive(normArgs, "schedule_id"); !okS2 || strings.TrimSpace(fmt.Sprint(sid2)) == "" {
-						pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf(`tool "schedule" requires "ScheduleID" when Action=%q`, a))
+						pe := formatToolProtocolError("INVALID_TOOL_ARGUMENTS", rawName, fmt.Sprintf(`tool "schedule" requires "ScheduleID" when Action=%q`, a))
 						return &pe
 					}
 				}
@@ -424,7 +409,7 @@ func validateToolCallSchema(def capabilities.ToolDefinition, canonicalName, rawN
 		}
 		if dt, ok := lookupArgCaseInsensitive(normArgs, "DeliveryTarget"); ok && strings.EqualFold(strings.TrimSpace(fmt.Sprint(dt)), "file") {
 			if dp, okP := lookupArgCaseInsensitive(normArgs, "DeliveryPath"); !okP || strings.TrimSpace(fmt.Sprint(dp)) == "" {
-				pe := ertb.FormatERTBProtocolError("INVALID_TOOL_ARGUMENTS", rawName, `tool "schedule" requires "DeliveryPath" when DeliveryTarget="file"`)
+				pe := formatToolProtocolError("INVALID_TOOL_ARGUMENTS", rawName, `tool "schedule" requires "DeliveryPath" when DeliveryTarget="file"`)
 				return &pe
 			}
 		}
@@ -1235,7 +1220,7 @@ func (h *AgentRuntime) ExecuteApprovedPlan(ctx context.Context, sessionID string
 	return h.runAgent(ctx, sessionID, "Execute the approved plan, one step at a time.", "", nil, true)
 }
 
-// [AgentRuntime.runAgent] Vòng lặp ReAct chính: model tự quyết định gọi công cụ bằng chỉ thị ERTB; Runtime chỉ xác minh bằng biên nhận thực thi.
+// [AgentRuntime.runAgent] Vòng lặp ReAct chính: model tự quyết định gọi công cụ qua Native JSON; Runtime chỉ xác minh bằng biên nhận thực thi.
 func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verifyCmd string, targetFiles []string, explicitPlanExecution bool) (result *Plan, runErr error) {
 	profile := capabilities.ExecutionProfile(ctx, sessionID, "coding")
 	ctx = capabilities.WithExecutionProfile(ctx, profile.TaskID, profile.Origin)
@@ -1284,9 +1269,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	loopCtx = context.WithValue(loopCtx, sessionIDContextKey{}, sessionID)
 	failureGuard := &toolFailureGuard{}
 	loopCtx = context.WithValue(loopCtx, toolFailureGuardKey{}, failureGuard)
-	runConfig.ERTBCanaryEnabled = false
-	runConfig.ERTBShadowEnabled = false
-	runConfig.ERTBToolTransport = "native"
 	if harnessProfile.enabled() {
 		runConfig.HarnessProfile = harnessProfile
 		loopCtx = context.WithValue(loopCtx, harnessProfileContextKey{}, harnessProfile)
@@ -1646,11 +1628,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 
-	var executableUserWire string
-	if strings.HasPrefix(userGoal, "!patch ") && activeUserGoal == strings.TrimSpace(userGoal) {
-		executableUserWire = userGoal
-	}
-	contract := buildCompletionContract(extractActiveGoalForIntent(activeUserGoal), verifyCmd, targetFiles, executableUserWire)
+	contract := buildCompletionContract(extractActiveGoalForIntent(activeUserGoal), verifyCmd, targetFiles)
 	if assistantSession && requireIDEDelegation(ctx) && h.GetPermissionMode() != "plan" {
 		contract.RequiresAction, contract.requireIDEDelegation = true, true
 	}
@@ -1664,9 +1642,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	hostCeiling := ResolveHostCeilingScope(h.GetPermissionMode(), planningRequest, ceilingTargetFiles, workspaceRoot)
 	hostCeiling.SessionID = sessionID
 	hostCeiling.RequestID = requestID
-	if contract.RequestedPatch != nil {
-		hostCeiling.RequestedPatch = contract.RequestedPatch
-	}
+
 	taskAuth := ResolveTaskAuthorization(
 		ctx,
 		h.GetPermissionMode(),
@@ -1674,7 +1650,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		planningRequest,
 		planExecutionRequest,
 		approvedPlan,
-		contract.RequestedPatch,
 		verifyCmd,
 		authTargetFiles,
 		workspaceRoot,
@@ -1719,7 +1694,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 	}
 	isCompactProfile := strings.EqualFold(strings.TrimSpace(runConfig.AssistantPromptProfile), "compact")
-	includeContractBlock := !assistantSession || contract.RequiresAction || contract.RequestedPatch != nil || contract.requireIDEDelegation
+	includeContractBlock := !assistantSession || contract.RequiresAction || contract.requireIDEDelegation
 	useLeanProjection := isCompactProfile ||
 		(!planExecutionRequest && !planningRequest && !hasExplicitTaskAuth && !contract.RequiresAction && !includeContractBlock && promptRole != PromptRoleSubagent && !strings.EqualFold(strings.TrimSpace(runConfig.AssistantPromptProfile), "full_verbose"))
 	cmdSummary := ""
@@ -1737,7 +1712,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	if goalLedger == nil {
 		goalLedger = NewGoalLedger(sessionID)
 	}
-	initialGoalContract := ctxPropPtr != nil || contract.RequiresAction || contract.RequestedPatch != nil
+	initialGoalContract := ctxPropPtr != nil || contract.RequiresAction
 	if initialGoalContract || explicitUserCalendarWindow(activeUserGoal) != "" {
 		goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
 			SessionID:      sessionID,
@@ -1770,7 +1745,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		HarnessProfile:        harnessProfile,
 		Role:                  promptRole,
 		Profile:               runConfig.AssistantPromptProfile,
-		TransportERTB:         usesERTBTextTransport(runConfig),
 		PermissionMode:        h.GetPermissionMode(),
 		WorkspaceRoot:         workspaceRoot,
 		ActiveScope:           actionScope,
@@ -1979,9 +1953,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	planSubmissionFailures := 0
 	actionScope.SessionID = sessionID
 	actionScope.RequestID = requestID
-	if contract.RequestedPatch != nil {
-		actionScope.RequestedPatch = contract.RequestedPatch
-	}
+
 	h.setSessionScratchOnlyWrites(sessionID, !assistantSession && actionScope.HasCapability(CapScratchWrite) && !actionScope.HasCapability(CapProjectWrite))
 	taskProgress := newTaskProgressTrackerWithScope(userGoal, runConfig.MaxRepairs, actionScope)
 	loopCtx = WithParentGoalLedger(WithInheritedCompletionContract(WithActionScope(WithRequestID(loopCtx, requestID), actionScope), contract), goalLedger)
@@ -2200,7 +2172,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 	}
 	researchPolicy := func() bool {
 		_, managed := loopCtx.Value(domainAttemptContextKey{}).(*DomainAttempt)
-		return !managed && !orch.LegacyMode && !orch.ShadowReplay && !usesERTBTextTransport(runConfig) &&
+		return !managed && !orch.LegacyMode && !orch.ShadowReplay &&
 			!planningRequest && !planExecutionRequest && verifyCmd == "" && !contract.RequiresStateMutation &&
 			!contract.RequiresDeliverableArtifact && structuredResearchGoal(goalLedger) != nil &&
 			researchReceiptsReadOnly(executedToolCalls)
@@ -2275,15 +2247,10 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 		currentTurnReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 		hasTurnEvidence := HasCompletionEvidence(currentTurnReceipts)
-		if contract.RequestedPatch != nil {
-			hasTurnEvidence, _ = VerifyEvidenceAgainstContract(contract, actionScope, currentTurnReceipts)
-			if hasTurnEvidence && protocolErrorRetries > 0 {
-				activeTurnTools = nil
-			}
-		}
+
 		reqOutputMode, orchModeSource := resolveTurnOutputMode(activeTurnTools, protocolErrorRetries, requirePlanTool, actionRequired, hasTurnEvidence, consecutiveNoToolTurns)
 		if answerProtocolRecovery && !requirePlanTool {
-			reqOutputMode, orchModeSource = ertb.OutputModeAuto, "orchestrator_complete_answer_recovery"
+			reqOutputMode, orchModeSource = OutputModeAuto, "orchestrator_complete_answer_recovery"
 		}
 		turnCtx := WithTurnOutputMode(loopCtx, reqOutputMode, orchModeSource)
 		turnCtx = WithModelTurnIndex(turnCtx, turn)
@@ -2298,7 +2265,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				runtimeNotice += "\n[HOST_AUTHORITATIVE_REPORT_NOTICE] The host will render the official authoritative findings and metrics directly from verified execution receipts above your commentary. Provide concise interpretation clearly distinguishing proposed status from host-verified status and observed differences from statistically verified improvements."
 			}
 		}
-		if calendarWindow := explicitUserCalendarWindow(activeUserGoal); calendarWindow != "" && goalLedger.HasActiveNonConversationalGoal() && !usesERTBTextTransport(runConfig) && contract.RequestedPatch == nil {
+		if calendarWindow := explicitUserCalendarWindow(activeUserGoal); calendarWindow != "" && goalLedger.HasActiveNonConversationalGoal() {
 			now := goalLedger.referenceNow()
 			bounds := GoalConstraints{TimeWindow: calendarWindow}
 			if g := structuredResearchGoal(goalLedger); g != nil && g.Constraints.TimeWindow == calendarWindow {
@@ -2311,9 +2278,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				runtimeNotice += fmt.Sprintf("\nHost calendar interval [%s, %s], timezone %s. Use this for the relative-date constraint, without running a clock command.", bounds.WindowStart, bounds.WindowEnd, bounds.Timezone)
 			}
 		}
-		if contract.RequestedPatch != nil && hasTurnEvidence && len(activeTurnTools) == 0 {
-			runtimeNotice += "\nThe exact requested patch is already committed and verified. This is the final answer phase. Do not emit or repeat tool directives; summarize only the verified result."
-		}
+
 		modelHistory := history
 		if harnessProfile.enabled() {
 			modelHistory = projectRepeatedReadResults(history, currentTurnReceipts, activeUserMsg)
@@ -2349,7 +2314,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		var callErr error
 		phase := "model_call"
 		requireNativeCall := shouldRequireNativeToolChoice(
-			runConfig.ERTBToolTransport,
 			reqOutputMode,
 			requirePlanTool,
 			actionRequired,
@@ -2472,7 +2436,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						"content": "Textual `!call` directives are not allowed in native mode. Summarize ONLY the verified tool results already recorded in this session without invoking any tools or claiming unexecuted actions.",
 					})
 					if sumOut, _, sumErr := h.callModelWithRecoveryRoute(loopCtx, sessionID, sumHistory, nil, false, runConfig); sumErr == nil && sumOut != nil {
-						if cleaned := strings.TrimSpace(stripERTBCallLinesFromChatText(sumOut.ContentText)); cleaned != "" {
+						if cleaned := strings.TrimSpace(stripBareDirectiveLinesPure(sumOut.ContentText)); cleaned != "" {
 							if okContract, _ := VerifyCompletionAgainstContract(contract, actionScope, currentTurnReceipts, cleaned); okContract {
 								finalAnswer = cleaned
 								naturalCompletion = true
@@ -2587,9 +2551,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					actionScope = NarrowActionScopeByProposal(taskAuth.TrustedTaskScope, proposal)
 					actionScope.SessionID = sessionID
 					actionScope.RequestID = requestID
-					if contract.RequestedPatch != nil {
-						actionScope.RequestedPatch = contract.RequestedPatch
-					}
+
 					contract = RefineCompletionContractByProposal(contract, proposal, actionScope)
 					goalLedger = ReconcileGoalLedgerTurn(goalLedger, GoalReconcileInput{
 						SessionID:         sessionID,
@@ -2620,7 +2582,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						history.compactionState.SyncGoalLedger(goalLedger)
 					}
 					scopeLocked = true
-				} else if turn == 1 && hasExplicitTaskAuth && contract.RequestedPatch == nil {
+				} else if turn == 1 && hasExplicitTaskAuth {
 					if !hasCallerPinnedScope {
 						actionScope = NarrowActionScopeByProposal(taskAuth.TrustedTaskScope, proposal)
 						actionScope.SessionID = sessionID
@@ -2714,7 +2676,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 					loopCtx = WithActionScope(WithRequestID(loopCtx, requestID), actionScope)
 					taskProgress.UpdateScope(actionScope)
 					scopeLocked = true
-				} else if turn == 1 && hasExplicitTaskAuth && contract.RequestedPatch == nil {
+				} else if turn == 1 && hasExplicitTaskAuth {
 					if _, hasCallerSc := ctx.Value(actionScopeContextKey{}).(ActionScope); !hasCallerSc {
 						actionScope = NarrowActionScopeByProposal(taskAuth.TrustedTaskScope, TurnExecutionProposal{
 							Expectation:  ExpectationInspectionReport,
@@ -2757,7 +2719,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			}
 		}
 
-		if text := strings.TrimSpace(StripERTBWireBlocksFromChatText(parsedOutput.ContentText)); text != "" {
+		if text := strings.TrimSpace(stripBareDirectiveLinesPure(parsedOutput.ContentText)); text != "" {
 			latestAssistantText = text
 			if len(parsedOutput.ToolCalls) == 0 &&
 				strings.TrimSpace(parsedOutput.ProtocolError) == "" &&
@@ -2911,8 +2873,6 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				}
 				continue
 			}
-
-			// Giao thức tự phục hồi có giới hạn khi Model phát ra chỉ thị ERTB sai từ khóa hoặc sai cú pháp (VD: !콜, !gọi, !cаll, !Call, thiếu đối số key=value):
 			// 1. Batch của lượt hiện tại đã bị chặn hoàn toàn trước khi gây side effect (`turn_batch_executed=false`, `current_directive_executed=false`).
 			// 2. Đính kèm danh sách `prior_executed_operations` dựa trên `ExecutionReceipt` thực tế từ các lượt trước để Model biết rõ
 			//    những công cụ nào đã hoàn tất ở lượt trước và tuyệt đối không gọi trùng lại.
@@ -2921,7 +2881,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				truncatedResponseParts = nil
 				priorReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 				if !hostOwnsModelEvidence(ctx) {
-					LogERTBTurnOrchestrationTrace(
+					LogNativeTurnOrchestrationTrace(
 						workspaceRoot,
 						sessionID,
 						turn,
@@ -2934,12 +2894,11 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						fmt.Sprintf("REJECTED_PROTOCOL_ERROR (retry=%d/%d)", protocolErrorRetries+1, maxProtocolErrorRetries),
 					)
 				}
-				h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "ertb_protocol_error"})
+				h.emit("response_retracted", sessionID, map[string]any{"turn": turn, "reason": "native_protocol_error"})
 				recoveryContent, isAnsRec, errInfo := buildStructuredProtocolRecoveryPrompt(
 					parsedOutput,
 					actionScope,
 					activeTurnTools,
-					usesERTBTextTransport(runConfig),
 					priorReceipts,
 				)
 				failSig := protocolFailureSignature(errInfo, parsedOutput.RejectedProtocolText)
@@ -2962,9 +2921,9 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						"_transient_nudge": true,
 					})
 					if answerProtocolRecovery {
-						h.emit("status", sessionID, "ERTB answer recovery: asking the model for a complete answer with literal markers quoted as data.")
+						h.emit("status", sessionID, "Native answer recovery: asking the model for a complete answer with literal markers quoted as data.")
 					} else {
-						h.emit("status", sessionID, "ERTB protocol recovery: asking the model to re-emit the tool call with valid syntax.")
+						h.emit("status", sessionID, "Native protocol recovery: asking the model to re-emit the tool call with valid syntax.")
 					}
 					continue
 				}
@@ -2988,7 +2947,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						"content": "Do NOT call any tools and do NOT emit any `!call` directives. Provide a clear, concise plain-text final summary strictly grounded in the verified tool results already recorded in this session; do not claim any unexecuted action.",
 					})
 					if sumOut, _, sumErr := h.callModelWithRecoveryRoute(loopCtx, sessionID, summaryHistory, nil, false, runConfig); sumErr == nil && sumOut != nil {
-						if cleaned := strings.TrimSpace(stripERTBCallLinesFromChatText(sumOut.ContentText)); cleaned != "" {
+						if cleaned := strings.TrimSpace(stripBareDirectiveLinesPure(sumOut.ContentText)); cleaned != "" {
 							if okContract, _ := VerifyCompletionAgainstContract(contract, actionScope, priorReceipts, cleaned); okContract {
 								finalAnswer = cleaned
 								naturalCompletion = true
@@ -3155,7 +3114,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 						naturalCompletion = true
 					}
 					if !hostOwnsModelEvidence(ctx) {
-						LogERTBTurnOrchestrationTrace(
+						LogNativeTurnOrchestrationTrace(
 							workspaceRoot,
 							sessionID,
 							turn,
@@ -3174,7 +3133,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				latestAssistantText = ""
 				truncatedResponseParts = nil
 				if !hostOwnsModelEvidence(ctx) {
-					LogERTBTurnOrchestrationTrace(
+					LogNativeTurnOrchestrationTrace(
 						workspaceRoot,
 						sessionID,
 						turn,
@@ -3319,7 +3278,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 				finalVerdictLog = finalReason
 			}
 			if !hostOwnsModelEvidence(ctx) {
-				LogERTBTurnOrchestrationTrace(
+				LogNativeTurnOrchestrationTrace(
 					workspaceRoot,
 					sessionID,
 					turn,
@@ -3434,7 +3393,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 			}
 			dupReceipts := BuildExecutionReceipts(executedToolCalls, h.capManager)
 			if !hostOwnsModelEvidence(ctx) {
-				LogERTBTurnOrchestrationTrace(
+				LogNativeTurnOrchestrationTrace(
 					workspaceRoot,
 					sessionID,
 					turn,
@@ -4285,7 +4244,7 @@ func (h *AgentRuntime) runAgent(ctx context.Context, sessionID, userGoal, verify
 		}
 		_, batchReason := VerifyEvidenceAgainstContract(contract, actionScope, postBatchReceipts)
 		if !hostOwnsModelEvidence(ctx) {
-			LogERTBTurnOrchestrationTrace(
+			LogNativeTurnOrchestrationTrace(
 				workspaceRoot,
 				sessionID,
 				turn,
@@ -5002,7 +4961,6 @@ func canAttemptCompletionSummaryRecovery(
 			contract.RequiresStateMutation ||
 			contract.RequiresDeliverableArtifact ||
 			contract.requireIDEDelegation ||
-			contract.RequestedPatch != nil ||
 			strings.TrimSpace(contract.GateCommand) != "" ||
 			len(contract.TargetFiles) > 0 ||
 			len(contract.ExpectedDeliverables) > 0 ||

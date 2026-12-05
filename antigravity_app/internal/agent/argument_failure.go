@@ -2,10 +2,9 @@ package agent
 
 import (
 	"strings"
-	"ttgide/internal/agent/ertb"
 )
 
-func annotateArgumentFailure(e *ertb.ERTBProtocolError, argument, expected, actual string) {
+func annotateArgumentFailure(e *ToolProtocolError, argument, expected, actual string) {
 	switch expected {
 	case "string", "number", "integer", "boolean", "object", "array", "null", "required declared value", "nonempty string":
 	default:

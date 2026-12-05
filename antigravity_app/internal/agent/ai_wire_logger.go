@@ -89,7 +89,7 @@ func SetAIWireLogWorkspaceRoot(root string) {
 }
 
 // LogAIWireTraffic ghi lại toàn bộ gói tin Request và Response của một lượt gọi AI
-// kèm khối [PROTOCOL ROUTER] giải thích rõ chế độ giao thức (ERTB_ULTRA_UNIFIED vs NATIVE_JSON).
+// kèm khối [PROTOCOL ROUTER] giải thích rõ chế độ giao thức (Native tool calls vs direct chat).
 func LogAIWireTraffic(
 	workspaceRoot string,
 	reqURL string,
@@ -221,16 +221,12 @@ func LogAIWireTraffic(
 	// 2. Format Response JSON nguyên bản (diagnostic_full opt-in mode only)
 	respMap := make(map[string]any)
 	var toolNames []string
-	hallucinatedStripped := false
 	if output != nil {
 		respMap["role"] = "assistant"
 		respMap["content"] = output.ContentText
 		if output.RawMessage != nil {
-			if rawContent, ok := output.RawMessage["content"].(string); ok && rawContent != "" {
-				respMap["ertb_wire_directive"] = rawContent
-			}
+
 			if stripped, ok := output.RawMessage["hallucinated_tool_result_stripped"].(bool); ok && stripped {
-				hallucinatedStripped = true
 				respMap["hallucinated_tool_result_stripped"] = true
 			}
 		}
@@ -241,21 +237,7 @@ func LogAIWireTraffic(
 			for _, tc := range output.ToolCalls {
 				toolNames = append(toolNames, tc.Name)
 			}
-			if selectedProtocol == "ERTB_ULTRA_UNIFIED" {
-				// Biểu diễn dạng CanonicalToolIR (Go Struct) của Native Harness 2.0, KHÔNG hiển thị như Native JSON tool_calls
-				var canonicalOps []map[string]any
-				for _, tc := range output.ToolCalls {
-					canonicalOps = append(canonicalOps, map[string]any{
-						"irNodeId":      tc.ID,
-						"exactToolId":   tc.Name,
-						"cliDirective":  FormatERTBDirectCallLine(tc.Name, tc.Arguments),
-						"harnessTarget": "ResearchHarness20 (Native 2.0)",
-					})
-				}
-				respMap["canonical_tool_ir"] = canonicalOps
-			} else {
-				respMap["tool_calls"] = output.ToolCalls
-			}
+			respMap["tool_calls"] = output.ToolCalls
 		}
 		if output.FinishReason != "" {
 			respMap["finish_reason"] = output.FinishReason
@@ -288,20 +270,7 @@ func LogAIWireTraffic(
 		sb.WriteString(fmt.Sprintf("ResolvedOutputMode: %s (source=%s)\n", output.ResolvedOutputMode, output.GatewayModeSource))
 	}
 	sb.WriteString(fmt.Sprintf("Reason: %s\n", routerReason))
-	if len(toolNames) > 0 && selectedProtocol == "ERTB_ULTRA_UNIFIED" {
-		sb.WriteString("--------------------------------------------------------------------------------\n")
-		sb.WriteString("[ERTB EXECUTION TRACE]\n")
-		sb.WriteString("Protocol: ERTB_ULTRA_UNIFIED\n")
-		sb.WriteString("Harness: NATIVE_2_0\n")
-		sb.WriteString("Parser: DecodeERTBUltraUnified\n")
-		sb.WriteString("IR: CanonicalToolIR\n")
-		sb.WriteString("Executor: ResearchHarness20\n")
-		sb.WriteString(fmt.Sprintf("Tool: %s\n", strings.Join(toolNames, ", ")))
-		sb.WriteString("LegacyAdapterUsed: false\n")
-		sb.WriteString("NativeJSONFallbackUsed: false\n")
-		sb.WriteString("ToolResultSource: REAL_EXECUTOR\n")
-		sb.WriteString(fmt.Sprintf("HallucinatedToolResultStripped: %v\n", hallucinatedStripped))
-	}
+
 	sb.WriteString("--------------------------------------------------------------------------------\n")
 	sb.WriteString(fmt.Sprintf("[%s] >>> [GỬI ĐI TỚI AI - REQUEST PAYLOAD HOÀN CHỈNH]\n", nowStr))
 	sb.WriteString(fmt.Sprintf("Endpoint: POST %s\n", reqURL))
@@ -358,9 +327,9 @@ func LogAIWireTraffic(
 	}
 }
 
-// LogERTBTurnOrchestrationTrace ghi nhật ký điều phối OutputMode, kết quả ValidatingToolBatch,
+// LogNativeTurnOrchestrationTrace ghi nhật ký điều phối OutputMode, kết quả ValidatingToolBatch,
 // biên nhận thực thi (ExecutionReceipt) và phán quyết của Completion Verifier vào ai_traffic.log.
-func LogERTBTurnOrchestrationTrace(
+func LogNativeTurnOrchestrationTrace(
 	workspaceRoot string,
 	sessionID string,
 	turn int,
@@ -398,7 +367,7 @@ func LogERTBTurnOrchestrationTrace(
 
 	var sb bytes.Buffer
 	sb.WriteString("--------------------------------------------------------------------------------\n")
-	sb.WriteString(fmt.Sprintf("[ERTB TURN ORCHESTRATION & RECEIPT LEDGER — Session=%s | Turn=%d]\n", sessionID, turn))
+	sb.WriteString(fmt.Sprintf("[NATIVE TURN ORCHESTRATION & RECEIPT LEDGER — Session=%s | Turn=%d]\n", sessionID, turn))
 	sb.WriteString(fmt.Sprintf("OutputMode: Requested=%s (source=%s) -> Resolved=%s (source=%s)\n", requestedMode, orchestratorSource, resolvedMode, gatewaySource))
 	sb.WriteString(fmt.Sprintf("ValidatingToolBatch: %s\n", batchValidation))
 	sb.WriteString(fmt.Sprintf("ExecutionReceipts (%d):\n%s\n", len(receipts), receiptBlock))

@@ -12,13 +12,13 @@ export function isIncompleteTurn(plan: Pick<Plan, 'taskCompleted' | 'taskStatus'
   return plan.taskCompleted === false;
 }
 
-const ERTB_DIRECTIVE_LINE_RE = /^\s*(?:\*\*|__|~~|`+|[-*+]\s+|>\s+)*[A-Za-z0-9_]*!(?:call|patch|delta|graph)(?:\b|\s|$)/i;
+const LEGACY_DIRECTIVE_LINE_RE = /^\s*(?:\*\*|__|~~|`+|[-*+]\s+|>\s+)*[A-Za-z0-9_]*!(?:call|patch|delta|graph)(?:\b|\s|$)/i;
 const HAS_ALPHANUM_RE = /[\p{L}\p{N}]/u;
 
 export function isTransientOrDirectiveText(text: string): boolean {
   const trimmed = (text || '').trim();
   if (!trimmed || !HAS_ALPHANUM_RE.test(trimmed)) return true;
-  return ERTB_DIRECTIVE_LINE_RE.test(trimmed);
+  return LEGACY_DIRECTIVE_LINE_RE.test(trimmed);
 }
 
 // [retractTurnText] Tác dụng: Component/Hàm giao diện xử lý retract turn text | Liên kết: frontend/src/services/turnState.ts.

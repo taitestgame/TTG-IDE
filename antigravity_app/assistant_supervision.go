@@ -213,7 +213,7 @@ func contractRequiresProjectEdit(contract *agent.CompletionContract) bool {
 	if contract == nil {
 		return false
 	}
-	if contract.RequestedPatch != nil || contractHasCap(contract, agent.CapProjectWrite) {
+	if contractHasCap(contract, agent.CapProjectWrite) {
 		return true
 	}
 	if len(contract.TargetFiles) > 0 && contract.RequiresAction && (contract.RequiresStateMutation || contract.Expectation == agent.ExpectationStateChange) {

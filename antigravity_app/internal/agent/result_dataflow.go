@@ -10,7 +10,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"ttgide/internal/agent/ertb"
 	"ttgide/internal/capabilities"
 )
 
@@ -208,7 +207,7 @@ func decodeSealedResult(output string, schema map[string]string) (map[string]any
 			return map[string]any{name: value}, nil
 		}
 	}
-	return ertb.DecodeToolArgumentObject(output)
+	return decodeToolArgumentObject(output)
 }
 
 // The receipt keeps dependency identities for audit across checkpoint/replay.

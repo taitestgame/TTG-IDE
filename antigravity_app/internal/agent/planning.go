@@ -22,7 +22,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"ttgide/internal/agent/ertb"
 	"ttgide/internal/capabilities"
 	fsTool "ttgide/internal/capabilities/tools/fs"
 	tfContext "ttgide/internal/context"
@@ -633,21 +632,20 @@ func (h *AgentRuntime) injectTodoContext(history *ContextHistory, sessionID stri
 // contract and later verifies it against real execution receipts.
 // [CompletionContract] Cấu trúc dữ liệu (struct) biểu diễn completion contract (internal/agent/planning.go).
 type CompletionContract struct {
-	Outcome                     string                 `json:"outcome"`
-	Verification                string                 `json:"verification"`
-	Constraints                 string                 `json:"constraints"`
-	Boundaries                  string                 `json:"boundaries"`
-	StopWhen                    string                 `json:"stop_when"`
-	Expectation                 CompletionExpectation  `json:"expectation,omitempty"`
-	RequiredCapabilities        []ActionCapability     `json:"required_capabilities,omitempty"`
-	TargetFiles                 []string               `json:"target_files,omitempty"`
-	ExpectedDeliverables        []string               `json:"expected_deliverables,omitempty"`
-	GateCommand                 string                 `json:"-"`
-	GateWorkDir                 string                 `json:"-"` // optional host-verified submodule/working directory for GateCommand
-	RequiresAction              bool                   `json:"requires_action,omitempty"`
-	RequiresStateMutation       bool                   `json:"requires_state_mutation,omitempty"`
-	RequiresDeliverableArtifact bool                   `json:"requires_deliverable_artifact,omitempty"`
-	RequestedPatch              *ertb.V4PatchDirective `json:"-"`
+	Outcome                     string                `json:"outcome"`
+	Verification                string                `json:"verification"`
+	Constraints                 string                `json:"constraints"`
+	Boundaries                  string                `json:"boundaries"`
+	StopWhen                    string                `json:"stop_when"`
+	Expectation                 CompletionExpectation `json:"expectation,omitempty"`
+	RequiredCapabilities        []ActionCapability    `json:"required_capabilities,omitempty"`
+	TargetFiles                 []string              `json:"target_files,omitempty"`
+	ExpectedDeliverables        []string              `json:"expected_deliverables,omitempty"`
+	GateCommand                 string                `json:"-"`
+	GateWorkDir                 string                `json:"-"` // optional host-verified submodule/working directory for GateCommand
+	RequiresAction              bool                  `json:"requires_action,omitempty"`
+	RequiresStateMutation       bool                  `json:"requires_state_mutation,omitempty"`
+	RequiresDeliverableArtifact bool                  `json:"requires_deliverable_artifact,omitempty"`
 	unresolvedWriteAttempts     []writeAttemptEvidence
 	requireIDEDelegation        bool // host-only requirement; never grants permission
 }
@@ -662,10 +660,10 @@ type writeAttemptEvidence struct {
 // BuildCompletionContract parses the recognized inline fields from a goal and
 // supplies conservative defaults. It never guesses intent from natural-language keywords.
 func BuildCompletionContract(goal, verifyCmd string, targetFiles []string, _ string) CompletionContract {
-	return buildCompletionContract(goal, verifyCmd, targetFiles, goal)
+	return buildCompletionContract(goal, verifyCmd, targetFiles)
 }
 
-func buildCompletionContract(goal, verifyCmd string, targetFiles []string, executableSource string) CompletionContract {
+func buildCompletionContract(goal, verifyCmd string, targetFiles []string) CompletionContract {
 	activeGoal := extractActiveGoalForIntent(goal)
 	contract := CompletionContract{
 		Outcome:        strings.TrimSpace(activeGoal),
@@ -674,27 +672,10 @@ func buildCompletionContract(goal, verifyCmd string, targetFiles []string, execu
 		RequiresAction: strings.TrimSpace(verifyCmd) != "" || len(targetFiles) > 0,
 		TargetFiles:    append([]string(nil), targetFiles...),
 	}
-	// A request beginning with executable wire is an explicit operation contract,
-	// unlike prose, quoted examples, or text supplied by a tool.
-	if strings.HasPrefix(executableSource, "!patch ") {
-		if wire := ExtractCleanERTBWireBlock(executableSource); wire != "" {
-			if decoded, err := ertb.DecodeERTBUltraUnified(wire); err == nil && decoded.SinglePatch != nil {
-				contract.RequestedPatch, contract.RequiresAction = decoded.SinglePatch, true
-				contract.RequiresStateMutation = true
-				contract.Expectation = ExpectationStateChange
-				contract.RequiredCapabilities = []ActionCapability{CapProjectWrite}
-				if decoded.SinglePatch.TargetFile != "" {
-					contract.TargetFiles = appendUniqueString(contract.TargetFiles, decoded.SinglePatch.TargetFile)
-				}
-				contract.Outcome = "Apply the exact guarded ERTB patch to " + decoded.SinglePatch.TargetFile
-			}
-		}
-	}
+
 	var headline []string
 	for _, raw := range strings.Split(activeGoal, "\n") {
-		if contract.RequestedPatch != nil {
-			break
-		}
+
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -777,7 +758,6 @@ func buildCompletionContract(goal, verifyCmd string, targetFiles []string, execu
 // Model output, Memory, RAG, and tool results can NEVER expand an ActionScope.
 type ActionScope struct {
 	ExpectedFileSHA256              map[string]string         `json:"-"` // Trusted caller postconditions; never taken from model arguments.
-	RequestedPatch                  *ertb.V4PatchDirective    `json:"-"`
 	sharedBudget                    *SharedSlotBudget         `json:"-"`
 	Enforced                        bool                      `json:"enforced"`
 	Source                          string                    `json:"source"`
@@ -1013,13 +993,13 @@ func ResolveTrustedActionScope(ctx context.Context, permissionMode string, planO
 	ceiling := ResolveHostCeilingScope(permissionMode, planOnly, targetFiles, workspaceRoot)
 	ceiling.RequestID = reqID
 	if ctx == nil {
-		auth := ResolveTaskAuthorization(context.Background(), permissionMode, ceiling, planOnly, false, nil, nil, "", targetFiles, workspaceRoot)
+		auth := ResolveTaskAuthorization(context.Background(), permissionMode, ceiling, planOnly, false, nil, "", targetFiles, workspaceRoot)
 		if !auth.HasExplicitTaskGrant {
 			auth.TrustedTaskScope.Source = ceiling.Source + "/nil_context_readonly"
 		}
 		return auth.TrustedTaskScope
 	}
-	auth := ResolveTaskAuthorization(ctx, permissionMode, ceiling, planOnly, false, nil, nil, "", targetFiles, workspaceRoot)
+	auth := ResolveTaskAuthorization(ctx, permissionMode, ceiling, planOnly, false, nil, "", targetFiles, workspaceRoot)
 	if !auth.HasExplicitTaskGrant {
 		auth.TrustedTaskScope.Source = ceiling.Source + "/conservative_unscoped_readonly"
 	}
@@ -1483,11 +1463,9 @@ func authorizeCallWithOperation(scope ActionScope, canonicalName string, effects
 			canonicalName, effStrs, scope.Source, allowedStrs,
 		)
 	}
-	if scope.RequestedPatch != nil && receiptHasEffect(effectiveEffects, EffectFileWrite) {
-		return "EXACT_ERTB_PATCH_REQUIRED", fmt.Errorf("the active request specifies an exact guarded !patch; apply that patch with its original target, hash and payload instead of using another write tool")
-	}
+
 	if len(scope.ExpectedFileSHA256) > 0 && receiptHasEffect(effectiveEffects, EffectFileWrite) {
-		return "EXACT_FILE_POSTCONDITION_REQUIRED", fmt.Errorf("trusted exact-file postconditions require the guarded ERTB transaction path; another write tool cannot bypass its staging and readback verification")
+		return "EXACT_FILE_POSTCONDITION_REQUIRED", fmt.Errorf("trusted exact-file postconditions cannot be bypassed by an ordinary write tool")
 	}
 	if !scope.AllowsTarget(canonicalName, effectiveEffects, call) {
 		return "TARGET_OUT_OF_SCOPE", fmt.Errorf(
@@ -1618,7 +1596,7 @@ func CanonicalOperationKeyWithOrdinal(requestID, canonicalName string, args map[
 	}
 	cleanArgs := make(map[string]any, len(args))
 	for k, v := range args {
-		if k == "toolSummary" || k == "toolAction" || k == "ertb_raw_wire" || k == "_session_id" || k == "_idempotency_key" || k == "_user_approved" {
+		if k == "toolSummary" || k == "toolAction" || k == "_session_id" || k == "_idempotency_key" || k == "_user_approved" {
 			continue
 		}
 		lowerK := strings.ToLower(strings.TrimSpace(k))
@@ -1664,19 +1642,19 @@ const (
 
 // PersistedOpRecord lưu trạng thái bền vững của từng thao tác có tác dụng phụ.
 type PersistedOpRecord struct {
-	Continuation  *DomainContinuation `json:"continuation,omitempty"` // existing journal control record, never a task dispatcher
-	WorkerClaim   json.RawMessage     `json:"workerClaim,omitempty"`  // native dispatch observation, not task authority
-	ERTBCommit    json.RawMessage     `json:"ertbCommit,omitempty"`
-	RequestID     string              `json:"requestId"`
-	OperationID   string              `json:"operationId"`
-	AttemptID     string              `json:"attemptId,omitempty"`
-	OpKey         string              `json:"opKey"`
-	Tool          string              `json:"tool"`
-	Arguments     map[string]any      `json:"arguments,omitempty"`
-	Status        string              `json:"status"` // PREPARED, EXECUTING, UNKNOWN_OUTCOME, COMMITTED, FAILED
-	AttemptCount  int                 `json:"attemptCount"`
-	ResultSummary string              `json:"resultSummary,omitempty"`
-	UpdatedAt     string              `json:"updatedAt"`
+	Continuation *DomainContinuation `json:"continuation,omitempty"` // existing journal control record, never a task dispatcher
+	WorkerClaim  json.RawMessage     `json:"workerClaim,omitempty"`  // native dispatch observation, not task authority
+
+	RequestID     string         `json:"requestId"`
+	OperationID   string         `json:"operationId"`
+	AttemptID     string         `json:"attemptId,omitempty"`
+	OpKey         string         `json:"opKey"`
+	Tool          string         `json:"tool"`
+	Arguments     map[string]any `json:"arguments,omitempty"`
+	Status        string         `json:"status"` // PREPARED, EXECUTING, UNKNOWN_OUTCOME, COMMITTED, FAILED
+	AttemptCount  int            `json:"attemptCount"`
+	ResultSummary string         `json:"resultSummary,omitempty"`
+	UpdatedAt     string         `json:"updatedAt"`
 }
 
 type persistedOpLedger struct {
@@ -3183,12 +3161,11 @@ func findUnfencedToolDirectiveLeak(text string) string {
 		if inFence || line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '>' || line[0] == '`' {
 			continue
 		}
-		if _, token := ertb.FindInlineToolDirective(line); token != "" {
+		if _, token := findInlineToolDirective(line); token != "" {
 			return token
 		}
 		fields := strings.Fields(line)
-		classification, _, _ := ertb.ClassifyERTBLine(line)
-		if len(fields) > 0 && (classification == ertb.ERTBLineInvalidDirective || classification == ertb.ERTBLineToolCall || classification == ertb.ERTBLineMultilineDirective) {
+		if len(fields) > 0 && hasLegacyDirectivePrefix(line) {
 			return fields[0]
 		}
 		if len(fields) >= 2 && leakedToolDirectiveTokenPattern.MatchString(fields[0]) {
@@ -3386,7 +3363,7 @@ func verifyMandatoryGateCommand(contract CompletionContract, scope ActionScope, 
 }
 
 func verifyFilePostconditions(contract CompletionContract, scope ActionScope, receipts []ExecutionReceipt) bool {
-	if contract.RequestedPatch == nil && len(scope.ExpectedFileSHA256) == 0 {
+	if len(scope.ExpectedFileSHA256) == 0 {
 		return false
 	}
 	for i, rec := range receipts {
@@ -3761,19 +3738,7 @@ func verifyCompletionContract(contract CompletionContract, scope ActionScope, re
 			)
 		}
 	}
-	if contract.RequestedPatch != nil {
-		matched := false
-		for idx, rec := range receipts {
-			wire, _ := rec.Arguments["ertb_raw_wire"].(string)
-			if rec.Success && rec.Verified && matchesRequestedERTBPatch(contract.RequestedPatch, wire) && isReceiptArtifactFresh(rec, receipts[idx+1:]) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false, "REJECTED_REQUESTED_PATCH_NOT_EXECUTED (CompletionVerified=false, TaskCompleted=false; reading the file does not satisfy the exact guarded !patch requested by the user)"
-		}
-	}
+
 	if contract.requireIDEDelegation {
 		matched := false
 		for _, rec := range receipts {
@@ -4251,18 +4216,8 @@ func (c CompletionContract) PromptBlock() string {
 	if c.requireIDEDelegation {
 		text += "\nRequired handoff: call ide_control with action=run_task and goal containing the user's coding task (the argument is goal, not task). Follow permissions; if unavailable, report the blocker. Do not print a command for the user to run. A successful handoff only proves delegation; do not claim a file exists or coding succeeded without task_status or completed worker evidence."
 	}
-	if c.RequestedPatch != nil {
-		text += "\nExact ERTB patch required: only a successful guarded patch receipt matching the user's original target, anchor hash, line range and complete payload satisfies this request. A read receipt or another write tool does not complete it."
-	}
-	return text
-}
 
-func matchesRequestedERTBPatch(expected *ertb.V4PatchDirective, wire string) bool {
-	if expected == nil || wire == "" {
-		return false
-	}
-	decoded, err := ertb.DecodeERTBUltraUnified(wire)
-	return err == nil && decoded.SinglePatch != nil && *decoded.SinglePatch == *expected
+	return text
 }
 
 // -----------------------------------------------------------------------------
@@ -4911,11 +4866,7 @@ func (h *AgentRuntime) scheduleBackgroundReview(sessionID, rootTaskID, userGoal,
 	h.reviewRunning, h.reviewCancel, h.reviewDone = true, cancel, doneCh
 	h.reviewMu.Unlock()
 	cfg = cloneRuntimeConfig(cfg)
-	if !usesERTBTextTransport(cfg) {
-		cfg.ERTBCanaryEnabled = false
-		cfg.ERTBShadowEnabled = false
-		cfg.ERTBToolTransport = "native"
-	}
+
 	if cfg.MaxOutputTokens <= 0 || cfg.MaxOutputTokens > 2048 {
 		cfg.MaxOutputTokens = 2048
 	}

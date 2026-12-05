@@ -129,7 +129,7 @@ export const VI = {
     } as Record<string, string>,
     transports: {
       native: 'Gọi công cụ gốc (Native)',
-      text: 'Giao thức văn bản ERTB',
+
     } as Record<string, string>,
     managedOutputTitle: 'Nhật ký thực thi (Chỉ đọc)',
     advancedDetails: 'Chi tiết kỹ thuật nâng cao',
