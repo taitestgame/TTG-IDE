@@ -110,6 +110,7 @@ type nativeSessionModel struct {
 	attempts        int
 	scaledOutput    bool
 	escalated       bool
+	phaseRetried    bool
 }
 
 var errNativeSynthesisWindow = errors.New("exploratory request reached the reserved synthesis window")
@@ -164,7 +165,26 @@ func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.M
 	continuedAtSameLimit := false
 	retriedEmpty := false
 	for {
-		payload, reason, err := m.completeRoute(ctx, history, tools)
+		activity := &modelStreamActivity{attemptID: fmt.Sprintf("native_attempt_%d", m.attempts+1)}
+		attemptCtx := context.WithValue(ctx, modelStreamActivityKey{}, activity)
+		payload, reason, err := m.completeRoute(attemptCtx, history, tools)
+		if delay, retry := m.phaseRetryDelay(ctx, err, len(tools) > 0); retry {
+			m.phaseRetried = true
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, "", ctx.Err()
+			case <-timer.C:
+			}
+			if activity.emitted.Load() {
+				m.host.emit("response_retracted", m.session, map[string]any{
+					"attemptId": activity.attemptID, "reason": "transient_stream_error_retry",
+				})
+			}
+			m.host.emit("status", m.session, "Model timeout. Retrying the same request with the recorded tool results.")
+			continue
+		}
 		if errors.Is(err, errNativeEmptyResponse) && !retriedEmpty && ctx.Err() == nil {
 			remaining := m.RemainingRequests(ctx)
 			if remaining < 0 || remaining > 1 || remaining == 1 && len(tools) == 0 {
@@ -238,6 +258,33 @@ func (m *nativeSessionModel) Complete(ctx context.Context, history, tools []nh.M
 			return nil, "", err
 		}
 	}
+}
+
+// Retry one provider attempt at the model boundary. Core has not accepted
+// this response or dispatched its tool calls. The adapter still accounts for
+// both attempts through the same request, token, and provider limits.
+func (m *nativeSessionModel) phaseRetryDelay(ctx context.Context, err error, hasTools bool) (time.Duration, bool) {
+	if m.phaseRetried || ctx.Err() != nil || m.partialFinal != "" || modelRequestGuardFromContext(ctx) != nil {
+		return 0, false
+	}
+	var failure *nativeProviderFailure
+	var timeout *providerPhaseTimeout
+	if !errors.As(err, &failure) || !errors.As(failure, &timeout) {
+		return 0, false
+	}
+	remaining := m.RemainingRequests(ctx)
+	if remaining == 0 || remaining == 1 && hasTools {
+		return 0, false
+	}
+	delay := 500 * time.Millisecond
+	window := min(15*time.Second, timeoutSeconds(m.cfg.Timeouts.RequestSeconds, 120))
+	if hasTools {
+		window += m.synthesisReserve()
+	}
+	if deadline, ok := nativeExecutionDeadline(ctx); ok && time.Until(deadline) <= delay+window {
+		return 0, false
+	}
+	return delay, true
 }
 
 // Respect the configured output ceiling and optional escalation route once
@@ -952,6 +999,10 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		var status *ProviderError
 		if errors.As(err, &status) {
 			plan.ProviderFailure.HTTPStatus = status.HTTPStatus
+		}
+		var timeout *providerPhaseTimeout
+		if errors.As(err, &timeout) {
+			plan.ProviderFailure.Message = timeout.Error()
 		}
 	}
 	exhausted := errors.Is(err, nh.ErrBudget)
