@@ -338,6 +338,29 @@ func reconcileExecutedCommandSideEffects(
 	procVerified := proc != nil && proc.Done && !proc.Canceled && proc.ExitCode != nil && strings.TrimSpace(proc.WorkDir) != ""
 	res.ProcessExecutionVerified = procVerified
 
+	// Version probes run from a private, read-only AppContainer staging area
+	// with no workspace inputs. A workspace snapshot cannot observe that
+	// boundary and may omit virtualenvs or include concurrent IDE writes.
+	if b := hostEv.Boundary; b != nil && b.Kind == capabilities.ToolchainVersionBoundary &&
+		b.Enforced && b.ExternalEffectsBlocked && len(hostEv.Files) == 0 {
+		if proc == nil && b.PreLaunchBlocked && execErr != nil {
+			res.PreLaunchBlocked = true
+			res.ExternalSideEffects = "none_process_not_started"
+		} else if procVerified && ctxErr == nil && b.DirectArgv && b.LowIntegrityToken && b.JobObjectIsolated && b.SanitizedEnv {
+			res.ExternalSideEffects = "blocked_by_host_boundary"
+		} else {
+			res.Outcome = capabilities.OutcomeUnknown
+			res.UnverifiedReason = "TOOLCHAIN_PROBE_EXIT_OR_ISOLATION_UNVERIFIED"
+			return res
+		}
+		res.ExecutionBoundaryVerified = true
+		res.WorkspaceChangesReconciled = true
+		res.Outcome = capabilities.OutcomeNoEffect
+		res.VerifiedFiles = map[string]string{}
+		res.HasFileList = true
+		return res
+	}
+
 	workDirInWorkspace := false
 	if proc != nil && strings.TrimSpace(proc.WorkDir) != "" {
 		wd := strings.TrimSpace(proc.WorkDir)

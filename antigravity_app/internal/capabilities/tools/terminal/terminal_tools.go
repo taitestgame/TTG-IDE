@@ -1260,7 +1260,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:         "run_command",
-			Description:  "Execute a shell command OR run a .py/.js/.mjs/.cjs/.ps1 script directly via script_path + script_args (no shell escaping needed). Scripts in Assistant scratch (.ttgide/assistant/workspace) resolve automatically; large output spills to .ttgide/command-output. When project_write is disabled on Windows, child processes run under a Low Mandatory Integrity Level token (S-1-16-4096) with an isolated temp directory; if OS-level isolation cannot be established, execution fails closed before starting.",
+			Description:  "Execute a shell command OR run a .py/.js/.mjs/.cjs/.ps1 script directly via script_path + script_args (no shell escaping needed). Scripts in Assistant scratch (.ttgide/assistant/workspace) resolve automatically; large output spills to .ttgide/command-output. On Windows, Node, Python, and npm version-only queries run as separate AppContainer probes, including semicolon-separated version queries. npm reports the version from its installation manifest. When project_write is disabled on Windows, other child processes run under a Low Mandatory Integrity Level token (S-1-16-4096) with an isolated temp directory; if OS-level isolation cannot be established, execution fails closed before starting.",
 			Category:     "terminal",
 			RequiresAuth: true,
 			Parameters: map[string]any{
@@ -1381,6 +1381,19 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				}
 				targetCwd = resolved
 			}
+			managedArgv, managedEnv, managedRoot, typedProcess := capabilities.ManagedProcessFromContext(ctx)
+			if runtime.GOOS == "windows" && !typedProcess && scriptPathArg == "" {
+				shell := strings.ToLower(strings.TrimSpace(shellArg))
+				if shell == "" || shell == "powershell" || shell == "pwsh" {
+					if probes := parseToolchainVersionCommands(cmdStr); len(probes) != 0 {
+						return runToolchainVersions(ctx, workspaceRoot, cmdStr, probes, time.Duration(waitMs)*time.Millisecond, func() {
+							if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
+								startedCmdOps.Store(meta.OperationID, true)
+							}
+						})
+					}
+				}
+			}
 
 			var directArgv []string
 			var ps1UTF8Env map[string]string
@@ -1435,7 +1448,6 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 
 			var selectedShell terminalShellSpec
 			var compiledPS5Script string
-			managedArgv, managedEnv, managedRoot, typedProcess := capabilities.ManagedProcessFromContext(ctx)
 			hermeticGoTest := false
 			nodeTest := false
 			if runtime.GOOS == "windows" && !typedProcess && strings.TrimSpace(scriptPathArg) == "" && strings.TrimSpace(shellArg) == "" {

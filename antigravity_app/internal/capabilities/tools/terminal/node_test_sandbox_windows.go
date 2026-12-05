@@ -44,13 +44,31 @@ type appContainerCapabilities struct {
 
 // Each invocation gets a fresh package SID and a read-only system capability.
 func startNodeTestSandbox(ctx, taskCtx context.Context, cmd *exec.Cmd, output io.Writer, workspaceRoot string) (io.WriteCloser, func() (int, error), func(), error) {
+	return startTerminalAppContainer(ctx, taskCtx, cmd, output, func(stage, work string) ([]string, error) {
+		if err := verifyNoReparsePointOnPath(cmd.Dir); err != nil {
+			return nil, err
+		}
+		if err := stageNodeTestInputs(ctx, cmd.Dir, work); err != nil {
+			return nil, err
+		}
+		node := filepath.Join(stage, "node.exe")
+		if err := stageNodeInterpreter(cmd.Path, node, workspaceRoot); err != nil {
+			return nil, err
+		}
+		// Node test-worker pipes are unavailable in AppContainer. Preserve paths
+		// within the private snapshot so Node does not stat inaccessible ancestors.
+		return []string{node, "--preserve-symlinks", "--preserve-symlinks-main", "--test", "--test-isolation=none"}, nil
+	})
+}
+
+func startTerminalAppContainer(ctx, taskCtx context.Context, cmd *exec.Cmd, output io.Writer, prepare func(stage, work string) ([]string, error)) (io.WriteCloser, func() (int, error), func(), error) {
 	if err := createAppContainerProfile.Find(); err != nil {
 		return nil, nil, nil, err
 	}
 	if err := deleteAppContainerProfile.Find(); err != nil {
 		return nil, nil, nil, err
 	}
-	name, err := windows.UTF16PtrFromString("TTG.NodeTest." + rand.Text())
+	name, err := windows.UTF16PtrFromString("TTG.Terminal." + rand.Text())
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -64,7 +82,7 @@ func startNodeTestSandbox(ctx, taskCtx context.Context, cmd *exec.Cmd, output io
 		_, _, _ = deleteAppContainerProfile.Call(uintptr(unsafe.Pointer(name)))
 		_ = windows.FreeSid(sid)
 	}
-	stage, err := os.MkdirTemp("", "ttg-node-test-")
+	stage, err := os.MkdirTemp("", "ttg-terminal-sandbox-")
 	if err != nil {
 		releaseProfile()
 		return nil, nil, nil, err
@@ -80,9 +98,6 @@ func startNodeTestSandbox(ctx, taskCtx context.Context, cmd *exec.Cmd, output io
 		}
 	}()
 	if err := verifyNoReparsePointOnPath(stage); err != nil {
-		return nil, nil, nil, err
-	}
-	if err := verifyNoReparsePointOnPath(cmd.Dir); err != nil {
 		return nil, nil, nil, err
 	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
@@ -104,23 +119,15 @@ func startNodeTestSandbox(ctx, taskCtx context.Context, cmd *exec.Cmd, output io
 	if err := os.Mkdir(work, 0700); err != nil {
 		return nil, nil, nil, err
 	}
-	if err := stageNodeTestInputs(ctx, cmd.Dir, work); err != nil {
-		return nil, nil, nil, err
-	}
-	node := filepath.Join(stage, "node.exe")
-	if err := stageNodeInterpreter(cmd.Path, node, workspaceRoot); err != nil {
-		return nil, nil, nil, err
-	}
-	appName, err := windows.UTF16PtrFromString(node)
+	argv, err := prepare(stage, work)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	// Current Node LTS cannot create its test-worker pipes in AppContainer.
-	// The host already excluded reparse points from this private snapshot.
-	// Preserve its paths so the loader does not stat inaccessible ancestors.
-	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{
-		node, "--preserve-symlinks", "--preserve-symlinks-main", "--test", "--test-isolation=none",
-	}))
+	appName, err := windows.UTF16PtrFromString(argv[0])
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cmdLine, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(argv))
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -328,21 +335,28 @@ func stageNodeInterpreter(source, dest, workspaceRoot string) error {
 		return err
 	}
 	defer f.Close()
+	installedPath, err := terminalFilePath(f)
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(workspaceRoot, installedPath); err == nil && filepath.IsLocal(rel) {
+		return fmt.Errorf("sandbox requires a toolchain installed outside the workspace")
+	}
+	_, err = writeNodeTestFile(f, dest, 256<<20)
+	return err
+}
+
+func terminalFilePath(f *os.File) (string, error) {
 	// Resolve aliases such as fnm junctions from the same handle we copy.
 	var path [32768]uint16
 	n, err := windows.GetFinalPathNameByHandle(windows.Handle(f.Fd()), &path[0], uint32(len(path)), 0)
 	if err != nil {
-		return fmt.Errorf("resolve Node test interpreter: %w", err)
+		return "", fmt.Errorf("resolve installed toolchain path: %w", err)
 	}
 	if n == 0 || n >= uint32(len(path)) {
-		return fmt.Errorf("invalid Node test interpreter path")
+		return "", fmt.Errorf("invalid installed toolchain path")
 	}
-	installedPath := strings.TrimPrefix(windows.UTF16ToString(path[:n]), `\\?\`)
-	if rel, err := filepath.Rel(workspaceRoot, installedPath); err == nil && filepath.IsLocal(rel) {
-		return fmt.Errorf("Node test sandbox requires an interpreter installed outside the workspace")
-	}
-	_, err = writeNodeTestFile(f, dest, 256<<20)
-	return err
+	return strings.TrimPrefix(windows.UTF16ToString(path[:n]), `\\?\`), nil
 }
 
 func writeNodeTestFile(source io.Reader, dest string, budget int64) (int64, error) {

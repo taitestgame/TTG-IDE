@@ -28,6 +28,7 @@ type ToolEvidence struct {
 }
 
 const NodeTestBoundary = "windows_lpac_node_test"
+const ToolchainVersionBoundary = "windows_lpac_toolchain_version"
 
 // Authoritative host verdict kinds (domain-agnostic; produced only by host tools/oracles).
 const (
