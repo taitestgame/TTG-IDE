@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -269,7 +270,7 @@ func (m *nativeSessionModel) phaseRetryDelay(ctx context.Context, err error, has
 	}
 	var failure *nativeProviderFailure
 	var timeout *providerPhaseTimeout
-	if !errors.As(err, &failure) || !errors.As(failure, &timeout) {
+	if !errors.As(err, &failure) || !(errors.As(failure, &timeout) || isNativeNetworkTimeout(failure)) {
 		return 0, false
 	}
 	remaining := m.RemainingRequests(ctx)
@@ -285,6 +286,11 @@ func (m *nativeSessionModel) phaseRetryDelay(ctx context.Context, err error, has
 		return 0, false
 	}
 	return delay, true
+}
+
+func isNativeNetworkTimeout(err error) bool {
+	var transport net.Error
+	return errors.As(err, &transport) && transport.Timeout()
 }
 
 // Respect the configured output ceiling and optional escalation route once
@@ -1003,6 +1009,8 @@ func RunNativeSession(ctx context.Context, db *sql.DB, h *AgentRuntime, id, syst
 		var timeout *providerPhaseTimeout
 		if errors.As(err, &timeout) {
 			plan.ProviderFailure.Message = timeout.Error()
+		} else if !taskDeadline && isNativeNetworkTimeout(err) {
+			plan.ProviderFailure.Message = "The provider connection or response timed out before a complete model reply."
 		}
 	}
 	exhausted := errors.Is(err, nh.ErrBudget)

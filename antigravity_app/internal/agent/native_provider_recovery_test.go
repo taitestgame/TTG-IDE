@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -15,6 +17,24 @@ import (
 	projectcontext "ttgide/internal/context"
 	"ttgide/internal/storage/sqlite"
 )
+
+func TestNativeProviderTimeoutRetryKeepsFinalRequest(t *testing.T) {
+	cfg := DefaultAgentRuntimeConfig()
+	model := nativeSessionModel{cfg: cfg, attempts: 2}
+	model.cfg.MaxTurns = 4
+	transport := &nativeProviderFailure{cause: &url.Error{Op: "Post", Err: &net.DNSError{IsTimeout: true}}}
+	if _, ok := model.phaseRetryDelay(context.Background(), transport, true); !ok {
+		t.Fatal("an incomplete transport attempt with room for both retry and synthesis should be eligible")
+	}
+	model.cfg.MaxTurns = 3
+	if _, ok := model.phaseRetryDelay(context.Background(), transport, true); ok {
+		t.Fatal("an exploratory retry must preserve the final request")
+	}
+	model.cfg.MaxTurns = 4
+	if _, ok := model.phaseRetryDelay(context.Background(), &nativeProviderFailure{cause: &ProviderError{HTTPStatus: 429}}, true); ok {
+		t.Fatal("a rate limit must remain governed by the provider limiter")
+	}
+}
 
 func TestNativeProviderTimeoutRecoversAfterCommittedToolResult(t *testing.T) {
 	var attempts, reads, retractions atomic.Int32
