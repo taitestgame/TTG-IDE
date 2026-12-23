@@ -23,7 +23,9 @@ if ((Test-Path -LiteralPath $target) -and (Get-ChildItem -LiteralPath $target -F
 }
 if (-not (Test-Path -LiteralPath (Join-Path $payload 'TTG-IDE.exe') -PathType Leaf)) { throw 'Thiếu payload. Giải nén toàn bộ trước khi cài.' }
 New-Item -ItemType Directory -Path $target -Force | Out-Null
-foreach ($item in 'TTG-IDE.exe','LanguageServers','NodeRuntime') {
+$items = @('TTG-IDE.exe','LanguageServers','NodeRuntime')
+if (Test-Path -LiteralPath (Join-Path $payload 'WebView2') -PathType Container) { $items += 'WebView2' }
+foreach ($item in $items) {
     Copy-Item -LiteralPath (Join-Path $payload $item) -Destination $target -Recurse
 }
 if (-not $NoShortcut) {

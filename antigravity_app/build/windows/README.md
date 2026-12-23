@@ -2,7 +2,7 @@
 
 ## Bản cài Windows
 
-Bản cài gồm tệp thực thi, NodeRuntime và LanguageServers. Máy cài cần WebView2 Runtime. Giải nén toàn bộ, mở Install-TTG-IDE.cmd rồi chọn thư mục trống. Bộ cài đặt theo tài khoản hiện tại và tạo lối tắt Start Menu.
+Bản cài gồm tệp thực thi, NodeRuntime và LanguageServers. Gói cài ngoại tuyến kèm WebView2 Runtime cạnh chương trình. Giải nén toàn bộ, mở Install-TTG-IDE.cmd rồi chọn thư mục trống. Bộ cài đặt theo tài khoản hiện tại và tạo lối tắt Start Menu.
 
 ## Workspace và dữ liệu
 
