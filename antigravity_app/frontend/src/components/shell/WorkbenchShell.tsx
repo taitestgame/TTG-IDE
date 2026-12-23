@@ -86,10 +86,10 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       return SIDEBAR_DEFAULT_WIDTH;
     }
   });
-  const vibe = modeKey === 'vibe';
-  const detailsMin = vibe ? 256 : DETAILS_MIN_WIDTH;
-  const detailsMax = vibe ? 340 : DETAILS_MAX_WIDTH;
-  const detailsDefault = vibe ? 296 : DETAILS_DEFAULT_WIDTH;
+  const chatMode = modeKey === 'vibe' || modeKey === 'assistant';
+  const detailsMin = chatMode ? 256 : DETAILS_MIN_WIDTH;
+  const detailsMax = chatMode ? 340 : DETAILS_MAX_WIDTH;
+  const detailsDefault = chatMode ? 296 : DETAILS_DEFAULT_WIDTH;
   const [detailsWidth, setDetailsWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(`ttg_shell_details_${modeKey}`));
@@ -226,7 +226,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
       <main className="ttg-shell-center-col">{children}</main>
 
       <aside
-        className={`ttg-shell-details-col${vibe && cols.details > 0 ? ' ttg-liquid-glass' : ''}`}
+        className={`ttg-shell-details-col${chatMode && cols.details > 0 ? ' ttg-liquid-glass' : ''}`}
         aria-label="Bảng chi tiết ngữ cảnh"
         aria-hidden={cols.details === 0}
       >

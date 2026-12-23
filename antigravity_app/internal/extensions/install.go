@@ -169,7 +169,7 @@ func readPackage(root string, manifest Manifest) (*Package, error) {
 			pkg.Skills = append(pkg.Skills, dir)
 		}
 	}
-	if pkg.MCP == nil && len(pkg.Skills) == 0 {
+	if (pkg.MCP == nil || len(pkg.MCP.Servers) == 0) && len(pkg.Skills) == 0 {
 		return nil, fmt.Errorf("package %q ships neither mcp.json nor skills/*/SKILL.md", manifest.Name)
 	}
 	return pkg, nil

@@ -65,6 +65,7 @@ func runToolchainVersions(ctx context.Context, workspace, command string, probes
 		}
 		started()
 		boundary.PreLaunchBlocked = false
+		boundary.WorkspaceWritesBlocked = true
 		boundary.DirectArgv = true
 		boundary.LowIntegrityToken = true
 		boundary.JobObjectIsolated = true

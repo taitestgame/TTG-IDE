@@ -1,0 +1,7 @@
+.ttg-ctx{--tone:#69b7ff;display:block;width:100%;min-width:0;flex:0 0 auto;font-size:11px;line-height:1.45;color:inherit;overflow-wrap:anywhere;padding:0 0 5px}
+.ttg-ctx.warn{--tone:#efa944}
+.ttg-ctx button{display:flex;align-items:center;flex-wrap:wrap;gap:7px;color:inherit;border:none;cursor:pointer;background:none;padding:2px 0;font:inherit;opacity:.88}
+.ttg-ctx strong{font-variant-numeric:tabular-nums;color:var(--tone)}
+.ttg-ctx-track{width:72px;height:4px;background:#8885;border-radius:9px;overflow:hidden}
+.ttg-ctx-track i{display:block;height:100%;border-radius:9px;background:var(--tone);transition:width .25s ease}
+@media(prefers-reduced-motion:no-preference){.ttg-ctx.busy i{animation:ttg-ctx-pulse .65s ease-in-out infinite alternate}@keyframes ttg-ctx-pulse{to{opacity:.25}}}

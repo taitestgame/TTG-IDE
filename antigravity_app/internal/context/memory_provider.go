@@ -120,7 +120,7 @@ func (p *HTTPMemoryProvider) Prefetch(ctx context.Context, workspace, query, ses
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&result); err != nil {
 		return "", err
 	}
-	return result.Context, nil
+	return redactMemoryEgress(result.Context), nil
 }
 
 // [HTTPMemoryProvider.SyncTurn] Tác dụng: Xử lý nghiệp vụ sync turn | Gọi tới: p.turnEndpoint, json.Marshal, redactMemoryEgress, http.NewRequestWithContext, Set, Do, Close.
@@ -190,7 +190,7 @@ func (p *HTTPMemoryProvider) Load(workspace string) (ProjectMemory, []string, er
 	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
 		return zero, nil, err
 	}
-	return envelope.Memory, envelope.Preferences, nil
+	return sanitizedMemory(envelope.Memory), sanitizedStrings(envelope.Preferences), nil
 }
 
 // [HTTPMemoryProvider.Save] Tác dụng: Lưu trữ dữ liệu save | Gọi tới: p.endpoint, json.Marshal, http.NewRequest, Set, Do, Close.
@@ -199,7 +199,7 @@ func (p *HTTPMemoryProvider) Save(workspace string, memory ProjectMemory, prefer
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(memoryEnvelope{Memory: memory, Preferences: preferences})
+	body, err := json.Marshal(memoryEnvelope{Memory: sanitizedMemory(memory), Preferences: sanitizedStrings(preferences)})
 	if err != nil {
 		return err
 	}

@@ -7,6 +7,11 @@ import (
 
 type nativeApprovalTimeKey struct{}
 
+func waitsForInteractiveClarification(ctx context.Context, tool string) bool {
+	_, interactive := ctx.Value(nativeApprovalTimeKey{}).(*nativeApprovalTime)
+	return tool == "ask_question" && interactive
+}
+
 // The Core runs model requests, approval, and tool execution sequentially.
 // Only the operator prompt pauses the execution budget. The parent context
 // remains cancellable and any caller-supplied deadline still applies.

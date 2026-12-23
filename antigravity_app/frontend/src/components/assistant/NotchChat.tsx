@@ -37,7 +37,37 @@ export default function NotchChat(){
  sessionByTarget.current[state.target]=state.session;
  useEffect(()=>{const lockScroll=()=>{if(document.documentElement.scrollTop)document.documentElement.scrollTop=0;if(document.body.scrollTop)document.body.scrollTop=0;if(root.current?.scrollTop)root.current.scrollTop=0};window.addEventListener('scroll',lockScroll,true);return()=>window.removeEventListener('scroll',lockScroll,true)},[]);
  useEffect(()=>{(window as any).__ttgReceive=(event:any)=>{if(event.type==='rpc'){bridge.receive(event)}else if(event.type==='state'){lastLayout.current='';setState(event.state);setExpanded(event.expanded);setRevealing(!event.expanded||!!event.revealing);setPreview(event.preview);setLayout(event.layout||0)}};rpc('ready').then((next:State)=>{sessionByTarget.current[next.target]=next.session;setState(s=>s.session===next.session&&s.revision>next.revision?s:next);setInitialized(true)}).catch(e=>{setError(String(e));setInitialized(true)});return()=>{delete (window as any).__ttgReceive}},[]);
- useEffect(()=>{const id=state.session,revision=state.revision;let active=true;userScrolledUp.current=false;if(!id){setHistory({session:'',revision,rows:[]});return}rpc('history',{id}).then(rows=>{if(active&&current.current.session===id){setHistory({session:id,revision,rows:(rows||[]).slice(-8)});setError(clearRecoveredHistoryError)}}).catch(e=>{if(active){setError(String(e.message||e));setHistory({session:id,revision,rows:[]})}});return()=>{active=false}},[state.session,state.revision]);
+ const historyRevision = state.running ? 0 : state.revision;
+ useEffect(() => {
+  const id = state.session;
+  const revision = historyRevision;
+  let active = true;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  if (!id) {
+   setHistory({session:'',revision,rows:[]});
+   return;
+  }
+  const load = async (attempt: number) => {
+   try {
+    const rows = await rpc('history', {id});
+    if (active && current.current.session === id) {
+     setHistory({session:id,revision,rows:rows || []});
+     setError(clearRecoveredHistoryError);
+    }
+   } catch {
+    if (!active) return;
+    if (attempt === 0) {
+     retry = setTimeout(() => void load(1), 400);
+    }
+   }
+  };
+  // Streaming progress already arrives in state events.
+  if (!state.running || history.session !== id) void load(0);
+  return () => {
+   active = false;
+   clearTimeout(retry);
+  };
+ },[state.session,historyRevision]);
  useLayoutEffect(()=>{const el=conversation.current;if(!el)return;const bottom=()=>{if(!userScrolledUp.current)el.scrollTop=el.scrollHeight};const observer=new ResizeObserver(bottom);observer.observe(el);bottom();return()=>observer.disconnect()},[history,state.text,state.pending]);
  const messages=history.session===state.session?latestNotchTurn(history.rows):[];
  const key=state.target,text=drafts[key]||'',files=images[key]||[];
@@ -46,7 +76,7 @@ export default function NotchChat(){
  useLayoutEffect(()=>{
   const el=root.current;if(!el)return;
   const measure=()=>{
-   if(!initialized||(!preview&&state.session&&(history.session!==state.session||history.revision!==state.revision)))return;
+   if(!initialized)return;
    const field=input.current;if(field){field.style.height='auto';field.style.height=`${Math.min(96,field.scrollHeight)}px`}
    const blocks=el.querySelectorAll<HTMLElement>(':scope > header, .notch-messages, :scope > .notch-preview-note, :scope > .notch-inline-error, :scope > .notch-command-menu, :scope > .notch-composer');
    let height=23+(conversation.current?4:0);blocks.forEach(block=>{const style=getComputedStyle(block);height+=Math.min(block.classList.contains('notch-messages')?390:Infinity,block.getBoundingClientRect().height)+parseFloat(style.marginTop)+parseFloat(style.marginBottom)});

@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -184,11 +185,24 @@ func (h *AgentRuntime) registerSystemTools() {
 
 // HasQuestionResponder reports whether ctx carries a non-blocking/channel-bound question responder (e.g. Telegram or test harness).
 func HasQuestionResponder(ctx context.Context) bool {
+	return QuestionResponder(ctx) != nil
+}
+
+// QuestionResponder returns the operator channel captured for the parent turn.
+func QuestionResponder(ctx context.Context) func(context.Context, string, []string, bool) (string, error) {
 	if ctx == nil {
-		return false
+		return nil
 	}
-	_, ok := ctx.Value(questionResponderKey{}).(func(context.Context, string, []string, bool) (string, error))
-	return ok
+	ask, _ := ctx.Value(questionResponderKey{}).(func(context.Context, string, []string, bool) (string, error))
+	return ask
+}
+
+type taskClarificationKey struct{}
+
+// WithTaskClarificationResponder handles ask_question only. Approval prompts
+// continue to use the operator's original approval channel.
+func WithTaskClarificationResponder(ctx context.Context, answer func(context.Context, string, []string, bool) (string, bool, error)) context.Context {
+	return context.WithValue(ctx, taskClarificationKey{}, answer)
 }
 
 // AskSingleChoiceQuestion binds a capability decision to the active prompt ID.
@@ -226,17 +240,17 @@ func (h *AgentRuntime) AskSingleChoiceQuestion(ctx context.Context, question str
 
 // AskQuestion gửi câu hỏi tương tác lên giao diện người dùng qua Wails và chờ phản hồi.
 func (h *AgentRuntime) AskQuestion(ctx context.Context, question string, options []string, allowCustom bool) (string, error) {
+	if clarify, ok := ctx.Value(taskClarificationKey{}).(func(context.Context, string, []string, bool) (string, bool, error)); ok {
+		if answer, handled, err := clarify(ctx, question, options, allowCustom); handled || err != nil {
+			return answer, err
+		}
+	}
 	if ask, ok := ctx.Value(questionResponderKey{}).(func(context.Context, string, []string, bool) (string, error)); ok {
 		reportProgress(ctx, "Đang chờ bạn trả lời")
 		return ask(ctx, question, options, allowCustom)
 	}
-	h.askMu.Lock()
-	defer h.askMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return "", err
-	}
-	if h.askChan == nil {
-		h.askChan = make(chan string, 1)
 	}
 
 	sessID, _ := ctx.Value(sessionIDContextKey{}).(string)
@@ -264,31 +278,74 @@ func (h *AgentRuntime) AskQuestion(ctx context.Context, question string, options
 		return "Interactive user prompt is unavailable in this non-interactive session; proceed directly using the information and constraints already provided, and state any irreducible assumptions explicitly.", nil
 	}
 
-	select {
-	case <-h.askChan:
-	default:
+	pending := pendingAgentQuestion{
+		id:    fmt.Sprintf("question_%d", agentQuestionCounter.Add(1)),
+		reply: make(chan string, 1),
 	}
+	h.askMu.Lock()
+	if h.pendingQuestions == nil {
+		h.pendingQuestions = make(map[string]pendingAgentQuestion)
+	}
+	if _, exists := h.pendingQuestions[sessID]; exists {
+		h.askMu.Unlock()
+		return "", fmt.Errorf("this session already has a pending question")
+	}
+	h.pendingQuestions[sessID] = pending
+	h.askMu.Unlock()
+	defer func() {
+		h.askMu.Lock()
+		delete(h.pendingQuestions, sessID)
+		h.askMu.Unlock()
+		h.emit("question_resolved", sessID, map[string]any{"questionId": pending.id})
+	}()
 
 	h.emit("ask_question", sessID, map[string]any{
-		"question":    question,
-		"options":     options,
-		"allowCustom": allowCustom,
+		"question": question, "options": options,
+		"allowCustom": allowCustom, "questionId": pending.id,
 	})
-	defer h.emit("question_resolved", sessID, nil)
-
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
-	case ans := <-h.askChan:
-		return ans, nil
+	case ans := <-pending.reply:
+		return ans, ctx.Err()
 	}
 }
 
-// AnswerQuestion tiếp nhận câu trả lời của người dùng gửi vào kênh tương tác của AgentRuntime
-// [AgentRuntime.AnswerQuestion] Tác dụng: Xử lý nghiệp vụ answer question | Gọi tới: logger.Log.
+type pendingAgentQuestion struct {
+	id    string
+	reply chan string
+}
+
+var agentQuestionCounter atomic.Uint64
+
+// AnswerSessionQuestion accepts the current question for exactly one session.
+func (h *AgentRuntime) AnswerSessionQuestion(sessionID, questionID, answer string) bool {
+	h.askMu.Lock()
+	defer h.askMu.Unlock()
+	pending, ok := h.pendingQuestions[sessionID]
+	if !ok || questionID == "" || pending.id != questionID {
+		return false
+	}
+	select {
+	case pending.reply <- answer:
+		return true
+	default:
+		return false
+	}
+}
+
+// AnswerQuestion supports callers using the legacy single-question API.
 func (h *AgentRuntime) AnswerQuestion(answer string) {
-	logger.Log("INFO", "Agent", "Received a response for an agent question")
-	if h.askChan != nil {
+	h.askMu.Lock()
+	defer h.askMu.Unlock()
+	if len(h.pendingQuestions) == 1 {
+		for _, pending := range h.pendingQuestions {
+			select {
+			case pending.reply <- answer:
+			default:
+			}
+		}
+	} else if len(h.pendingQuestions) == 0 && (os.Getenv("TTG_ASSISTANT_TEST") == "1" || os.Getenv("TTG_LIVE_CANARY") == "1") {
 		select {
 		case h.askChan <- answer:
 		default:
@@ -559,6 +616,26 @@ func (h *AgentRuntime) RunSubAgent(ctx context.Context, parentSessionID, task, i
 	}
 
 	var workerCalls []ToolCall
+	defer func() {
+		if runErr == nil || ctx.Err() != nil || worktree != nil || !effectiveWorkerScope.Enforced ||
+			scopeHasAnyMutationCapability(effectiveWorkerScope) || effectiveWorkerScope.HasCapability(CapCommandExec) ||
+			effectiveWorkerScope.HasCapability(CapAgentDelegation) {
+			return
+		}
+		for _, receipt := range BuildExecutionReceipts(workerCalls, workerCapManager) {
+			if receipt.Outcome == capabilities.OutcomeUnknown {
+				return
+			}
+			for _, effect := range receipt.Effects {
+				if effect != EffectRead {
+					return
+				}
+			}
+		}
+		capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+			TaskID: subSessionID, AttemptID: subSessionID, TaskState: "failed_no_effect",
+		})
+	}()
 	workerContract := BuildCompletionContract(task, "", nil, "")
 	if parentContract, ok := InheritedCompletionContractFromContext(ctx); ok {
 		workerScope := ResolveTrustedActionScope(subCtx, h.GetPermissionMode(), false, nil, subagentConfig.WorkspaceRoot)
@@ -993,13 +1070,7 @@ func errorsIsContextDone(err error) bool {
 
 // [AgentRuntime.ManageSubagents] Tác dụng: Xử lý nghiệp vụ manage các Agent nhánh | Gọi tới: ctx.Value, activeSession, snapshotSubagentJob, Before, marshalSubagentJobs, job.cancel, ctx.Err, json.Marshal.
 func (h *AgentRuntime) ManageSubagents(ctx context.Context, action, id, message string) (string, error) {
-	parentID, _ := ctx.Value(sessionIDContextKey{}).(string)
-	if parentID == "" {
-		parentID = h.sessions.lifecycle.activeSession()
-	}
-	if parentID == "" {
-		parentID = "active_session"
-	}
+	parentID := h.subagentParentSession(ctx)
 	action = strings.ToLower(strings.TrimSpace(action))
 	if action == "list" {
 		h.subagentJobsMu.Lock()
@@ -1021,22 +1092,11 @@ func (h *AgentRuntime) ManageSubagents(ctx context.Context, action, id, message 
 	if strings.TrimSpace(id) == "" {
 		return "", fmt.Errorf("job_id is required for %s", action)
 	}
+	job, err := h.subagentJobForParent(parentID, id)
+	if err != nil {
+		return "", err
+	}
 	h.subagentJobsMu.Lock()
-	job := h.subagentJobs[id]
-	if job == nil {
-		h.subagentJobsMu.Unlock()
-		if restored, err := h.findWorkerClaim(parentID, id); err != nil {
-			return "", err
-		} else if restored != nil {
-			h.restoreWorkerClaim(restored)
-		}
-		h.subagentJobsMu.Lock()
-		job = h.subagentJobs[id]
-	}
-	if job == nil || job.ParentSessionID != parentID {
-		h.subagentJobsMu.Unlock()
-		return "", fmt.Errorf("subagent job not found")
-	}
 	if action == "stop" && job.cancel != nil {
 		job.Status = "stopping"
 		job.cancel()
@@ -1072,6 +1132,71 @@ func (h *AgentRuntime) ManageSubagents(ctx context.Context, action, id, message 
 	}
 	h.subagentJobsMu.Lock()
 	snapshot := snapshotSubagentJob(job)
+	h.subagentJobsMu.Unlock()
+	encoded, err := json.Marshal(snapshot)
+	return string(encoded), err
+}
+
+func (h *AgentRuntime) subagentParentSession(ctx context.Context) string {
+	parentID, _ := ctx.Value(sessionIDContextKey{}).(string)
+	if parentID == "" {
+		parentID = h.sessions.lifecycle.activeSession()
+	}
+	if parentID == "" {
+		parentID = "active_session"
+	}
+	return parentID
+}
+
+func (h *AgentRuntime) subagentJobForParent(parentID, id string) (*subagentJob, error) {
+	h.subagentJobsMu.Lock()
+	job := h.subagentJobs[id]
+	if job == nil {
+		h.subagentJobsMu.Unlock()
+		if restored, err := h.findWorkerClaim(parentID, id); err != nil {
+			return nil, err
+		} else if restored != nil {
+			h.restoreWorkerClaim(restored)
+		}
+		h.subagentJobsMu.Lock()
+		job = h.subagentJobs[id]
+	}
+	if job == nil || job.ParentSessionID != parentID {
+		h.subagentJobsMu.Unlock()
+		return nil, fmt.Errorf("subagent job not found")
+	}
+	h.subagentJobsMu.Unlock()
+	return job, nil
+}
+
+// WaitForAnySubagent waits without changing the owned jobs, including on cancellation.
+func (h *AgentRuntime) WaitForAnySubagent(ctx context.Context, ids []string) (string, error) {
+	if len(ids) < 1 || len(ids) > 10 {
+		return "", fmt.Errorf("wait_any requires 1 to 10 job IDs")
+	}
+	parent := h.subagentParentSession(ctx)
+	jobs := make([]*subagentJob, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	cases := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return "", fmt.Errorf("wait_any requires distinct, nonempty job IDs")
+		}
+		seen[id] = true
+		job, err := h.subagentJobForParent(parent, id)
+		if err != nil {
+			return "", err
+		}
+		jobs = append(jobs, job)
+		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(job.done)})
+	}
+	selected, _, _ := reflect.Select(cases)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	h.subagentJobsMu.Lock()
+	snapshot := snapshotSubagentJob(jobs[selected-1])
 	h.subagentJobsMu.Unlock()
 	encoded, err := json.Marshal(snapshot)
 	return string(encoded), err

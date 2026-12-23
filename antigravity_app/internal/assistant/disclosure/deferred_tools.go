@@ -88,7 +88,6 @@ var (
 		"manage_task",
 		"memory",
 		"move_file",
-		"quantum_council",
 		"read_mcp_resource",
 		"remember_lesson",
 		"remember_preference",

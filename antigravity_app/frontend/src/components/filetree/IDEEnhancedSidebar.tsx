@@ -69,7 +69,7 @@ export const IDEEnhancedSidebar: React.FC<IDEEnhancedSidebarProps> = ({
   activeFile,
   onSelectFile,
   onRefreshFiles,
-  workspaceName = 'Anchuyennganh',
+  workspaceName = 'Workspace',
   sidebarWidth = 260,
   onOpenSettings,
   isCollapsed = false,

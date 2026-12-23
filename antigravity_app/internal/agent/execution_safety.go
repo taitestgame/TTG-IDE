@@ -24,6 +24,7 @@ type journaledTool struct {
 	replayed                                              bool
 	outcome                                               capabilities.EffectOutcome
 	reconciled                                            bool
+	observedCommand                                       *bool
 }
 
 func (h *AgentRuntime) beginToolIntent(ctx context.Context, session string, tc ToolCall, manager *capabilities.Manager) (context.Context, *journaledTool, string, error) {
@@ -68,7 +69,7 @@ func (h *AgentRuntime) beginToolIntent(ctx context.Context, session string, tc T
 		return ctx, nil, "", err
 	}
 	if receiptHasEffect(effects, EffectFileWrite) {
-		unlockTargets, targetErr := lockWorkspaceTargets(root, toolMutationTargets(tc))
+		unlockTargets, targetErr := waitForWorkspaceTargets(ctx, root, toolMutationTargets(tc))
 		if targetErr != nil {
 			unlock()
 			return ctx, nil, "", targetErr
@@ -123,7 +124,7 @@ func (h *AgentRuntime) beginToolIntent(ctx context.Context, session string, tc T
 		if rec.Status != OpStatusCommitted {
 			return ctx, nil, "", fmt.Errorf("UNKNOWN_OUTCOME: replay lacks committed operation record")
 		}
-		return ctx, &journaledTool{replayed: true, operation: operation, attempt: rec.AttemptID}, results[operation], nil
+		return ctx, &journaledTool{replayed: true, operation: operation, attempt: rec.AttemptID, observedCommand: rec.ObservedCommand}, results[operation], nil
 	}
 	attempt, err := recordPreExecutionIntentContext(ctx, root, cfg.SessionDir, session, request, operation, name, tc.Arguments)
 	if err != nil {
@@ -142,12 +143,47 @@ func finishToolIntent(ctx context.Context, j *journaledTool, manager *capabiliti
 	}
 	reconciledHint := tc.hostOutcome
 	j.outcome = capabilities.OutcomeUnknown
+	if executionErr == nil && ctx.Err() == nil && !tc.IsError && j.name == "desktop_control" &&
+		terminalAction(tc.Arguments) == "launch_app" && evidence.Boundary != nil && evidence.Boundary.Kind == "desktop_launch_app" &&
+		evidence.Process != nil && evidence.Process.PID > 0 && !evidence.Process.Canceled && !evidence.Process.Done &&
+		evidence.Process.LifecycleState == capabilities.ProcessLifecycleVerified {
+		if err := savePersistedExecutedKey(j.root, j.dir, j.session, j.request, j.operation, j.name, tc.Result); err != nil {
+			return fmt.Errorf("UNKNOWN_OUTCOME: desktop window receipt could not persist: %w", err)
+		}
+		j.outcome, j.reconciled = capabilities.OutcomeCommitted, true
+		return nil
+	}
+	if executionErr == nil && !tc.IsError && j.name == "manage_task" && terminalAction(tc.Arguments) == "kill" && trustedJobStopped(&evidence) {
+		if err := savePersistedExecutedKey(j.root, j.dir, j.session, j.request, j.operation, j.name, tc.Result); err != nil {
+			return fmt.Errorf("UNKNOWN_OUTCOME: job stop journal could not persist: %w", err)
+		}
+		j.outcome, j.reconciled = capabilities.OutcomeCommitted, true
+		return ctx.Err()
+	}
+	if reconciledHint == capabilities.OutcomeObserved && (j.name == "run_command" ||
+		j.name == "manage_task" && (terminalAction(tc.Arguments) == "pty_input" || stdinDelivered(tc.Arguments, evidence.Process))) {
+		if err := savePersistedExecutedKey(j.root, j.dir, j.session, j.request, j.operation, j.name, tc.Result, executionErr != nil || ctx.Err() != nil); err != nil {
+			return fmt.Errorf("UNKNOWN_OUTCOME: trusted command execution journal could not persist: %w", err)
+		}
+		j.outcome = capabilities.OutcomeObserved
+		return executionErr
+	}
 	if tc.IsError {
-		if reconciledHint == capabilities.OutcomeNoEffect {
+		localObservationFailed := evidence.ExternalCall != nil &&
+			evidence.ExternalCall.Protocol == capabilities.AgentDesktopLocalProtocol && evidence.ExternalCall.ReadOnlyTool &&
+			!evidence.ExternalCall.IdentityMismatch && evidence.ExternalCall.EffectState == capabilities.ExternalEffectReadOnly &&
+			evidence.ExternalCall.RemoteState == capabilities.ExternalRemoteFailed
+		readOnlyWorkerFailed := j.name == "spawn_subagent" && evidence.TaskID != "" &&
+			evidence.AttemptID == evidence.TaskID && evidence.TaskState == "failed_no_effect" && len(evidence.Files) == 0
+		forgeValidationFailed := j.name == "tool_forge" && terminalAction(tc.Arguments) == "create" &&
+			evidence.Boundary != nil && evidence.Boundary.Kind == capabilities.ToolForgeValidationBoundary &&
+			evidence.Boundary.Enforced && evidence.Boundary.PreLaunchBlocked && evidence.Process == nil && len(evidence.Files) == 0
+		if reconciledHint == capabilities.OutcomeNoEffect || readOnlyWorkerFailed || localObservationFailed || forgeValidationFailed {
 			if clearErr := clearProvenNoEffectIntent(j.root, j.dir, j.session, j.operation); clearErr != nil {
 				return fmt.Errorf("UNKNOWN_OUTCOME: failed intent could not persist: %w", clearErr)
 			}
 			j.outcome = capabilities.OutcomeNoEffect
+			j.reconciled = j.reconciled || readOnlyWorkerFailed || localObservationFailed || forgeValidationFailed
 			return executionErr
 		}
 		if reconciledHint == capabilities.OutcomeUnknown {

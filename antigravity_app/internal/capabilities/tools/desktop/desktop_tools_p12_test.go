@@ -13,6 +13,53 @@ import (
 	"ttgide/internal/capabilities"
 )
 
+func TestDesktopControlOnlyAllowsOpeningApps(t *testing.T) {
+	manager := capabilities.NewManager()
+	RegisterDesktopTools(manager, t.TempDir())
+	for _, action := range []string{"close_app", "run_desktop_command", "screenshot", "list_apps"} {
+		t.Run(action, func(t *testing.T) {
+			ctx, evidence := capabilities.WithToolEvidenceSink(t.Context())
+			_, err := manager.Execute(ctx, "desktop_control", map[string]any{"action": action, "app_name": "fixture"})
+			if err == nil || evidence.Snapshot().Process != nil {
+				t.Fatalf("unavailable action reached execution: %s, %v", action, err)
+			}
+		})
+	}
+}
+
+func TestDesktopLaunchTargetUsesCurrentAbsolutePath(t *testing.T) {
+	name := "ttg-desktop-resolver-fixture"
+	directory := t.TempDir()
+	t.Chdir(directory)
+	executable := filepath.Join(directory, name+".exe")
+	if err := os.WriteFile(executable, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", ".")
+	if target, err := ResolveDesktopLaunchTarget(name); err == nil || target != "" {
+		t.Fatalf("resolved an executable from an implicit current directory: %q, %v", target, err)
+	}
+
+	t.Setenv("PATH", directory)
+	want, err := filepath.EvalSymlinks(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if target, err := ResolveDesktopLaunchTarget(name); err != nil || target != want {
+		t.Fatalf("resolve %q = %q, %v; want %q", name, target, err, want)
+	}
+
+	secondDirectory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(secondDirectory, name+".exe"), nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", directory+string(os.PathListSeparator)+secondDirectory)
+	if target, err := ResolveDesktopLaunchTarget(name); err == nil || target != "" || !strings.Contains(err.Error(), "APPLICATION_AMBIGUOUS") {
+		t.Fatalf("resolved an ambiguous executable: %q, %v", target, err)
+	}
+}
+
 // TestP1201_InFlightCancelPreventsLateChildEffects proves that in-flight cancellation
 // terminates the entire Windows Job Object process tree BEFORE returning so no orphaned
 // child process can write late side effects to disk after cancellation.
@@ -22,12 +69,13 @@ func TestP1201_InFlightCancelPreventsLateChildEffects(t *testing.T) {
 	}
 	dir := t.TempDir()
 	startedFile := filepath.Join(dir, "started.txt")
+	releaseFile := filepath.Join(dir, "release.txt")
 	lateFile := filepath.Join(dir, "late_effect.txt")
 
-	// Child PowerShell script immediately writes started.txt, sleeps 1.5s, then tries to write late_effect.txt.
+	// Keep the process in flight until the test explicitly releases the write.
 	psScript := `$ErrorActionPreference='Stop'; ` +
 		`Set-Content -Path '` + strings.ReplaceAll(startedFile, "'", "''") + `' -Value $PID; ` +
-		`Start-Sleep -Milliseconds 1500; ` +
+		`while (-not (Test-Path -LiteralPath '` + strings.ReplaceAll(releaseFile, "'", "''") + `')) { Start-Sleep -Milliseconds 30 }; ` +
 		`Set-Content -Path '` + strings.ReplaceAll(lateFile, "'", "''") + `' -Value 'LATE_EFFECT_OCCURRED'`
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -45,16 +93,21 @@ func TestP1201_InFlightCancelPreventsLateChildEffects(t *testing.T) {
 	}()
 
 	// Wait until the process has genuinely started in-flight (NOT pre-canceled!).
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
+	startDeadline := time.NewTimer(30 * time.Second)
+	defer startDeadline.Stop()
+	poll := time.NewTicker(30 * time.Millisecond)
+	defer poll.Stop()
+	for {
 		if _, err := os.Stat(startedFile); err == nil {
 			break
 		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	if _, err := os.Stat(startedFile); err != nil {
-		cancel()
-		t.Fatalf("managed desktop process never started in-flight before cancel")
+		select {
+		case r := <-doneCh:
+			t.Fatalf("managed desktop process exited before the start marker: evidence=%+v, err=%v", r.ev, r.err)
+		case <-startDeadline.C:
+			t.Fatal("managed desktop process never wrote its start marker")
+		case <-poll.C:
+		}
 	}
 
 	// Cancel in-flight!
@@ -77,8 +130,11 @@ func TestP1201_InFlightCancelPreventsLateChildEffects(t *testing.T) {
 		t.Fatalf("in-flight canceled process did not terminate promptly")
 	}
 
-	// Wait past the child's 1.5s sleep window and verify ZERO late side effects occurred!
-	time.Sleep(2 * time.Second)
+	// A surviving process could now perform its pending write.
+	if err := os.WriteFile(releaseFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
 	if _, err := os.Stat(lateFile); err == nil {
 		t.Fatalf("SECURITY_VIOLATION: canceled desktop process wrote late effect file %s after cancellation!", lateFile)
 	}

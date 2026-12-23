@@ -619,7 +619,9 @@ func (h *AgentRuntime) MissingCapabilitiesForToolBatch(
 		if p := strings.TrimSpace(extractPathArg(tc.Arguments)); p != "" {
 			targets = appendUniqueString(targets, p)
 		}
-		for _, req := range h.RequiredCapabilitiesForTool(canonical, evalScope) {
+		effects := capabilities.ResolveToolCallEffects(h.capManager, canonical, tc.Arguments)
+		_, required := effectiveEffectsForCapabilityCheck(evalScope, strings.ToLower(canonical), effects, tc)
+		for _, req := range required {
 			if req == CapProjectRead {
 				continue
 			}
@@ -674,19 +676,27 @@ func (h *AgentRuntime) filterToolSchemasForActiveTurn(
 	if len(hydrated) == 0 {
 		return filtered
 	}
-	seen := make(map[string]bool, len(filtered))
-	for _, ts := range filtered {
+	positions := make(map[string]int, len(filtered))
+	for i, ts := range filtered {
 		if fn, ok := ts["function"].(map[string]any); ok {
 			if nm, ok := fn["name"].(string); ok {
-				seen[nm] = true
+				positions[nm] = i
 			}
 		}
 	}
 	ceilingAllowed := h.filterToolSchemasByActionScope(hydrated, hostCeiling, true)
 	for _, ts := range ceilingAllowed {
 		if fn, ok := ts["function"].(map[string]any); ok {
-			if nm, ok := fn["name"].(string); ok && !seen[nm] {
-				seen[nm] = true
+			if nm, ok := fn["name"].(string); ok {
+				if i, exists := positions[nm]; exists {
+					// Keep negotiable actions visible after explicit discovery.
+					// PreparedOperation still authorizes the specific call.
+					if _, actionTool := h.scopeToolActionSchema(hostCeiling, nm, ts); actionTool {
+						filtered[i] = ts
+					}
+					continue
+				}
+				positions[nm] = len(filtered)
 				filtered = append(filtered, ts)
 			}
 		}

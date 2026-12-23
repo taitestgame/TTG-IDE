@@ -76,7 +76,7 @@ interface IDEModeProps {
   liveSeconds: number;
   selectedModel: string;
   onSelectModel: (m: string) => void;
-  onSendMessage: (text: string, images?: string[], files?: string[], intent?: 'execute_plan' | 'quantum_lab', arenaModels?: string[]) => void;
+  onSendMessage: (text: string, images?: string[], files?: string[], intent?: 'execute_plan', arenaModels?: string[]) => void;
   onCancelChat: () => void;
   onSelectSession: (sess: { id: string; title: string }) => void;
   onNewConversation: () => void;

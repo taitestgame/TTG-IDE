@@ -597,11 +597,9 @@ func (l *sharedProviderRateLimiter) ObserveRateLimitScope(scope providerQuotaSco
 	if retryAfter <= 0 {
 		retryAfter = 3 * time.Second
 	}
-	if retryAfter > 45*time.Second {
-		retryAfter = 45 * time.Second
-	}
-	jitter := time.Duration(float64(retryAfter) * (0.10 + rand.Float64()*0.15))
-	until := time.Now().Add(retryAfter + jitter)
+	// A caller may stop waiting earlier, but must not shorten the server's cooldown for other tabs.
+	jitter := time.Duration(float64(min(retryAfter, 10*time.Second)) * (0.10 + rand.Float64()*0.15))
+	until := time.Now().Add(retryAfter).Add(jitter)
 	for _, b := range bs {
 		b.mu.Lock()
 		if until.After(b.cooldownUntil) {

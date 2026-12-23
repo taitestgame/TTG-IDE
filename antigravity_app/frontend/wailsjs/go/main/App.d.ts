@@ -30,6 +30,8 @@ export function AnalyzeCodeImpact(arg1:impact.Request):Promise<impact.Result>;
 
 export function AnswerAgentQuestion(arg1:string):Promise<void>;
 
+export function AnswerAgentSessionQuestion(arg1:string,arg2:string,arg3:string):Promise<boolean>;
+
 export function AnswerMultiAIQuestion(arg1:string,arg2:string):Promise<void>;
 
 export function ApproveAndActivateSkill(arg1:string,arg2:string,arg3:string,arg4:Array<string>,arg5:number):Promise<void>;
@@ -195,6 +197,8 @@ export function GetTelegramMessages(arg1:number):Promise<Array<sqlite.MessageRec
 export function GetTelegramSessions():Promise<Array<sqlite.SessionRecord>>;
 
 export function GetVerifiedCodingProposal(arg1:string):Promise<main.VerifiedCodingProposal>;
+
+export function GetVibeExecutionMode(arg1:string):Promise<string>;
 
 export function GetWorkspace():Promise<string>;
 
@@ -382,6 +386,8 @@ export function SetSubagentModel(arg1:string):Promise<void>;
 
 export function SetSubagentWorktreeIsolation(arg1:boolean):Promise<void>;
 
+export function SetVibeExecutionMode(arg1:string,arg2:string):Promise<void>;
+
 export function SetWorkspace(arg1:string):Promise<void>;
 
 export function StartMultiAIRun(arg1:string):Promise<void>;
@@ -398,6 +404,10 @@ export function TaskObservationSnapshot():Promise<Array<capabilities.TaskContrac
 
 export function TriggerAgent(arg1:string,arg2:string,arg3:string,arg4:Array<string>):Promise<agent.Plan>;
 
+export function TriggerAgentForModel(arg1:string,arg2:string,arg3:string,arg4:Array<string>,arg5:string,arg6:string):Promise<agent.Plan>;
+
+export function TriggerAgentWithTimeZone(arg1:string,arg2:string,arg3:string,arg4:Array<string>,arg5:string):Promise<agent.Plan>;
+
 export function TriggerMultiAIAgent(arg1:string,arg2:string,arg3:string,arg4:Array<agent.MultiAIConfig>):Promise<agent.MultiAISession>;
 
 export function TriggerPlan(arg1:string):Promise<agent.Plan>;
@@ -413,3 +423,13 @@ export function UpdateHarnessMemory(arg1:string,arg2:string,arg3:string,arg4:str
 export function VerifyAndActivateSkill(arg1:string,arg2:string,arg3:Array<string>):Promise<void>;
 
 export function WaitForAssistantBackgroundReview(arg1:context.Context):Promise<void>;
+
+export function OpenUserTerminal(arg1:string,arg2:number,arg3:number):Promise<string>;
+
+export function ReadUserTerminal(arg1:string):Promise<{data:string|null;dropped:boolean;finished:boolean;exitCode:number;error?:string}>;
+
+export function WriteUserTerminal(arg1:string,arg2:string):Promise<void>;
+
+export function ResizeUserTerminal(arg1:string,arg2:number,arg3:number):Promise<void>;
+
+export function CloseUserTerminal(arg1:string):Promise<void>;

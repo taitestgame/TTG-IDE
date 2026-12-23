@@ -285,8 +285,6 @@ func TestPhase09BRecovery_RepairStreamRequestBudgetCompliance(t *testing.T) {
 		cfg.Model = "gemini-3.5-flash-lite"
 		cfg.APIKey = "test-key"
 		cfg.LocalOnly = true
-		cfg.ERTBCanaryEnabled = true
-		cfg.ERTBToolTransport = "native"
 		cfg.MaxOutputTokens = 640
 
 		ctx := WithUsageAttribution(context.Background(), "root_repair_ok", "sess_r", "", "assistant")
@@ -329,8 +327,6 @@ func TestPhase09BRecovery_RepairStreamRequestBudgetCompliance(t *testing.T) {
 		cfg.Model = "gemini-3.5-flash-lite"
 		cfg.APIKey = "test-key"
 		cfg.LocalOnly = true
-		cfg.ERTBCanaryEnabled = true
-		cfg.ERTBToolTransport = "native"
 		cfg.MaxOutputTokens = 512
 
 		_, err := callOpenAICompatible(ctx, "sess_req_cap", cfg, []map[string]any{{"role": "user", "content": "test"}}, nil, modelCallbacks{ActiveSessionID: "sess_req_cap"})
@@ -362,8 +358,6 @@ func TestPhase09BRecovery_RepairStreamRequestBudgetCompliance(t *testing.T) {
 		cfg.Model = "gemini-3.5-flash-lite"
 		cfg.APIKey = "test-key"
 		cfg.LocalOnly = true
-		cfg.ERTBCanaryEnabled = true
-		cfg.ERTBToolTransport = "native"
 		cfg.MaxOutputTokens = 256
 
 		ctx := WithUsageAttribution(context.Background(), "root_tok_cap", "sess_tok_cap", "", "assistant")
@@ -400,8 +394,6 @@ func TestPhase09BRecovery_RepairStreamRequestBudgetCompliance(t *testing.T) {
 		cfg.Model = "gemini-3.5-flash-lite"
 		cfg.APIKey = "test-key"
 		cfg.LocalOnly = true
-		cfg.ERTBCanaryEnabled = true
-		cfg.ERTBToolTransport = "native"
 		cfg.MaxOutputTokens = 256
 
 		_, err := callOpenAICompatible(ctx, "sess_cancel", cfg, []map[string]any{{"role": "user", "content": "test"}}, nil, modelCallbacks{ActiveSessionID: "sess_cancel"})

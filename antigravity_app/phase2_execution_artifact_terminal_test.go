@@ -25,19 +25,192 @@ import (
 	"ttgide/internal/assistant/artifacts"
 	"ttgide/internal/capabilities"
 	fsTools "ttgide/internal/capabilities/tools/fs"
+	gitTools "ttgide/internal/capabilities/tools/git"
+	"ttgide/internal/capabilities/tools/mcp"
 	termTools "ttgide/internal/capabilities/tools/terminal"
 	"ttgide/internal/checkpoint"
 	tfContext "ttgide/internal/context"
+	"ttgide/internal/storage/sqlite"
 )
+
+func TestGitActionRequiresExplicitAction(t *testing.T) {
+	manager := capabilities.NewManager()
+	gitTools.RegisterGitTools(manager, t.TempDir())
+	args := map[string]any{"message": "ambiguous request"}
+	if _, err := manager.Execute(t.Context(), "git_action", args); err == nil || !strings.Contains(err.Error(), "unsupported Git action") {
+		t.Fatalf("missing action reached Git: %v", err)
+	}
+	effects := capabilities.ResolveToolCallEffects(manager, "git_action", args)
+	if slices.Contains(effects, capabilities.EffectRead) {
+		t.Fatalf("missing action was classified as read: %v", effects)
+	}
+}
+
+func TestAgentDesktopInventoryHandlesLegacyJSONFlag(t *testing.T) {
+	const name = "mcp__agent-desktop__agent_desktop_command"
+	args := map[string]any{"command": "list-windows", "args": []any{"--json", "--compact", "--timeout-ms", "5000"}}
+	clean, inventory := capabilities.AgentDesktopWindowInventoryArgs(args)
+	if !inventory || !slices.Equal(clean, []string{"--timeout-ms", "5000"}) {
+		t.Fatalf("inventory arguments were not normalized: %v, %v", clean, inventory)
+	}
+	manager := capabilities.NewManager()
+	tool := capabilities.Tool{Definition: capabilities.ToolDefinition{Name: name, Category: "mcp", RequiresAuth: true}}
+	manager.Register(tool)
+	if slices.Equal(capabilities.ResolveToolCallEffects(manager, name, args), []capabilities.EffectKind{capabilities.EffectRead}) {
+		t.Fatal("server name alone classified the call as read-only")
+	}
+	tool.Definition.LocalAgentDesktop = true
+	manager.Register(tool)
+	if !slices.Equal(capabilities.ResolveToolCallEffects(manager, name, args), []capabilities.EffectKind{capabilities.EffectRead}) || !manager.RequiresAuth(name) {
+		t.Fatal("inventory classification or permission contract is wrong")
+	}
+	for _, option := range []string{"--trace", "--screenshot", "--headed"} {
+		other := map[string]any{"command": "list-windows", "args": []any{option, "fixture"}}
+		if _, readOnly := capabilities.AgentDesktopWindowInventoryArgs(other); readOnly {
+			t.Fatalf("side-effect option %q was classified as read-only", option)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if _, err := exec.LookPath("agent-desktop"); err != nil {
+		t.Log("Agent Desktop CLI unavailable for live inventory check")
+		return
+	}
+	client := mcp.NewClient(mcp.MCPServerConfig{Name: "agent-desktop"}, t.TempDir())
+	t.Cleanup(func() { client.Close() })
+	result, err := client.CallToolDetailed(t.Context(), "agent_desktop_command", args)
+	var info struct {
+		OK      bool   `json:"ok"`
+		Command string `json:"command"`
+	}
+	if err != nil || !result.TransportAck || json.Unmarshal([]byte(result.ResultText), &info) != nil || !info.OK || info.Command != "list-windows" {
+		t.Fatalf("Windows inventory did not produce a successful JSON receipt: %v", err)
+	}
+}
+
+func TestAgentDesktopCaptureSealsOnlyVerifiedScreenshotForItsSession(t *testing.T) {
+	const session = "asst_capture_fixture"
+	root := t.TempDir()
+	assistantRoot := filepath.Join(root, ".ttgide", "assistant", "workspace")
+	if err := os.MkdirAll(assistantRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var encoded bytes.Buffer
+	if err := png.Encode(&encoded, image.NewRGBA(image.Rect(0, 0, 24, 16))); err != nil {
+		t.Fatal(err)
+	}
+	path, _, hash, err := capabilities.WriteContainedAtomicFile(root, []string{".ttgide", "mcp-media"}, "desktop-capture", ".png", encoded.Bytes(), 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := agent.ExecutionReceipt{
+		CanonicalID: "mcp__agent-desktop__agent_desktop_command", SessionID: session,
+		OperationID: "capture-fixture", Success: true, Verified: true,
+		Outcome: capabilities.OutcomeNoEffect, Effects: []agent.EffectKind{agent.EffectExternal},
+		CanonicalTarget: path, PostimageSHA256: hash,
+		Metadata: map[string]string{"verified_desktop_capture": "true"},
+	}
+	plan := &agent.Plan{ToolCalls: []agent.ToolCall{{Name: receipt.CanonicalID, Receipt: &receipt}}}
+	claims := extractVerifiedTurnArtifactClaims(plan, session, nil)
+	paths, err := artifacts.CollectVerifiedTurnArtifactsForSession(assistantRoot, session, "", "", claims, nil)
+	if err != nil || len(paths) != 1 || paths[0] == path || artifacts.VerifyDeliverableIntegrity(paths[0]) != nil {
+		t.Fatalf("verified capture was not sealed as an attachment: paths=%d, error=%v", len(paths), err)
+	}
+	if _, err := artifacts.CollectVerifiedTurnArtifactsForSession(assistantRoot, "asst_other", "", "", claims, nil); err == nil {
+		t.Fatal("a different chat was allowed to attach the capture")
+	}
+}
+
+func TestAssistantRecallIsolatesOtherChatsAndHonorsDeletion(t *testing.T) {
+	workspace := t.TempDir()
+	db, err := sqlite.Open(filepath.Join(workspace, "recall.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	for _, fixture := range []struct{ id, root, sender string }{
+		{"asst_current", workspace, "user"},
+		{"asst_prior", workspace, "user"},
+		{"asst_model", workspace, "assistant"},
+		{"asst_other", t.TempDir(), "user"},
+		{"vibe_fixture", workspace, "user"},
+		{"tg_fixture", workspace, "user"},
+	} {
+		if err := db.SaveSession(fixture.id, fixture.id, fixture.root); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SaveMessage(fixture.id+"_message", fixture.id, fixture.sender, "Tôi thích cà phê arabica", "{}"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	listed, err := db.ListAssistantSessions(workspace)
+	if err != nil || len(listed) != 4 || !slices.ContainsFunc(listed, func(session sqlite.SessionRecord) bool { return session.ID == "tg_fixture" }) {
+		t.Fatalf("Assistant sidebar did not include local and Telegram chats: %#v, %v", listed, err)
+	}
+	recalled, err := db.RecallAssistantHistory(t.Context(), workspace, "asst_current", "arabica")
+	if err != nil || len(recalled) != 1 || recalled[0].MessageID != "asst_prior_message" {
+		t.Fatalf("unexpected cross-session recall: %#v, %v", recalled, err)
+	}
+	if err := db.DeleteSession("asst_prior"); err != nil {
+		t.Fatal(err)
+	}
+	recalled, err = db.RecallAssistantHistory(t.Context(), workspace, "asst_current", "arabica")
+	if err != nil || len(recalled) != 0 {
+		t.Fatalf("deleted message still returned: %#v, %v", recalled, err)
+	}
+}
+
+func TestDelegatedReportGatesCompletionAndDetectsChanges(t *testing.T) {
+	rec := sqlite.IDEDelegation{Workspace: t.TempDir(), Parent: "asst_parent", Child: "sess_assistant_child"}
+	verification := delegatedVerification{Required: true, Command: "go test ./..."}
+	plan := &agent.Plan{TaskCompleted: true}
+	if state, _ := evaluateChildCompletion("", plan, nil, "finished", verification); state != "UNVERIFIED" {
+		t.Fatalf("task without a test receipt was reported as %s", state)
+	}
+
+	exitCode := 0
+	plan.ToolCalls = []agent.ToolCall{{
+		Arguments: map[string]any{"command": verification.Command},
+		Result:    "verified test output",
+		Receipt: &agent.ExecutionReceipt{
+			CanonicalID: "run_command", Success: true, Verified: true, Outcome: capabilities.OutcomeNoEffect,
+			WorkspaceRoot: rec.Workspace,
+			Evidence:      []capabilities.EvidenceRecord{{Kind: capabilities.EvidenceProcess, ExitCode: &exitCode, WorkDir: rec.Workspace}},
+		},
+	}}
+	rec.State, rec.Result, _ = encodeDelegatedResult(rec, "", plan, nil, "finished", verification)
+	var envelope delegatedResult
+	if err := json.Unmarshal([]byte(rec.Result), &envelope); err != nil || envelope.Report == nil {
+		t.Fatalf("report missing: %v", err)
+	}
+	ack := delegationAcknowledgement(rec)
+	if !strings.Contains(ack, `"worker_completion_verified":true`) || !strings.Contains(ack, "verified test output") {
+		t.Fatalf("verified test did not reach the Assistant: %s", ack)
+	}
+	if err := os.WriteFile(envelope.Report.Path, []byte("forged markdown"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ack = delegationAcknowledgement(rec)
+	if !strings.Contains(ack, `"worker_completion_verified":false`) || strings.Contains(ack, "forged markdown") {
+		t.Fatal("changed report was accepted")
+	}
+	plan.ToolCalls = append(plan.ToolCalls, agent.ToolCall{Receipt: &agent.ExecutionReceipt{
+		CanonicalID: "write_file", Verified: true, Success: true, Effects: []agent.EffectKind{agent.EffectFileWrite},
+	}})
+	if state, _ := evaluateChildCompletion("", plan, nil, "finished", verification); state != "UNVERIFIED" {
+		t.Fatalf("test from before the last write was accepted: %s", state)
+	}
+}
 
 func buildValidTestPPTXBytes(t *testing.T, slideTitle string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	entries := map[string]string{
-		"[Content_Types].xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>`,
-		"_rels/.rels":         `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
-		"ppt/presentation.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>`,
+		"[Content_Types].xml":   `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>`,
+		"_rels/.rels":           `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>`,
+		"ppt/presentation.xml":  `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>`,
 		"ppt/slides/slide1.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>` + slideTitle + `</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`,
 	}
 	for name, body := range entries {
@@ -367,8 +540,8 @@ func TestPhase2_BUG03_CanonicalExecutionEvidence(t *testing.T) {
 		}
 		evChild := childSink.Snapshot()
 		childTC := agent.ToolCall{
-			ID:      "child_tc_1",
-			Name:    "edit_file",
+			ID:   "child_tc_1",
+			Name: "edit_file",
 			Arguments: map[string]any{
 				"path":          "frontend/config.go",
 				"_project_root": ws,
@@ -395,7 +568,7 @@ func TestPhase2_BUG03_CanonicalExecutionEvidence(t *testing.T) {
 			TaskCompleted: true,
 			ToolCalls:     []agent.ToolCall{childTC},
 		}
-		state, compEv := evaluateChildCompletion("Fix frontend/config.go", childPlan, nil, childPlan.Answer)
+		state, compEv := evaluateChildCompletion("Fix frontend/config.go", childPlan, nil, childPlan.Answer, delegatedVerification{})
 		if state != "SUCCEEDED" || !compEv.ArtifactsVerified {
 			t.Fatalf("expected child completion SUCCEEDED with verified artifacts, got state=%s ev=%+v", state, compEv)
 		}
@@ -420,7 +593,7 @@ func TestPhase2_BUG03_CanonicalExecutionEvidence(t *testing.T) {
 				Result:    "package frontend...",
 			}},
 		}
-		roState, _ := evaluateChildCompletion("Fix bug in frontend/config.go", readOnlyPlan, nil, readOnlyPlan.Answer)
+		roState, _ := evaluateChildCompletion("Fix bug in frontend/config.go", readOnlyPlan, nil, readOnlyPlan.Answer, delegatedVerification{})
 		if roState == "SUCCEEDED" {
 			t.Fatalf("read_file tool success alone must NOT mark code-edit task SUCCEEDED")
 		}

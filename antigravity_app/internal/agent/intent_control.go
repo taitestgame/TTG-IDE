@@ -85,6 +85,7 @@ type HostTaskGrant struct {
 	Capabilities             []ActionCapability
 	TargetFiles              []string
 	AllowAllWorkspaceTargets bool
+	AllowInteractiveUpgrade  bool
 	MaxMutatingOps           int
 }
 
@@ -155,6 +156,10 @@ type TaskAuthorizationRequest struct {
 	ProposedExpectation   CompletionExpectation
 	RequestedCapabilities []ActionCapability
 	RequestedTargets      []string
+	ToolName              string
+	ToolAction            string
+	DesktopLaunchApp      string
+	DesktopLaunchPath     string
 }
 
 // TaskAuthorizationHandler is an optional host callback invoked at most once per task
@@ -1165,10 +1170,11 @@ func ResolveTaskAuthorization(
 		if taskGrant, hasTaskGrant := HostTaskGrantFromContext(ctx); hasTaskGrant {
 			granted := ApplyHostTaskGrantToCeiling(hostCeiling, taskGrant)
 			return TaskAuthorization{
-				HostCeiling:          hostCeiling,
-				TrustedTaskScope:     granted,
-				Provenance:           "host_task_grant:" + taskGrant.Source,
-				HasExplicitTaskGrant: true,
+				HostCeiling:             hostCeiling,
+				TrustedTaskScope:        granted,
+				Provenance:              "host_task_grant:" + taskGrant.Source,
+				HasExplicitTaskGrant:    true,
+				AllowInteractiveUpgrade: taskGrant.AllowInteractiveUpgrade,
 			}
 		}
 		if ctxProp, hasCtxProp := TurnExecutionProposalFromContext(ctx); hasCtxProp {
@@ -1774,4 +1780,75 @@ func NarrowIDEDelegationActionScope(parentCtx context.Context, childPermissionMo
 		child.AllowReadOnlySubagent = true
 	}
 	return child, nil
+}
+
+// ApproveDelegatedCodingScope grants the Vibe child only the requested coding
+// capabilities. Assistant Auto-Approve is supplied by the host's desktop entry point.
+func (h *AgentRuntime) ApproveDelegatedCodingScope(ctx context.Context, session, root string, inherited ActionScope, requested []ActionCapability, assistantAutoApprove bool) (ActionScope, error) {
+	mode := h.GetPermissionMode()
+	ceiling := ResolveHostCeilingScope(mode, mode == "plan", nil, root)
+	generation := h.currentWorkspaceGeneration()
+	if mode == "plan" || !inherited.HasCapability(CapProjectRead) || isActionScopeExpiredAt(inherited, time.Now()) ||
+		!sameScopeWorkspaceIdentity(inherited.WorkspaceRoot, root) {
+		return inherited, fmt.Errorf("ACTION_OUT_OF_SCOPE: quyền tác vụ Vibe không khả dụng trong workspace hoặc chế độ hiện tại")
+	}
+	var eligible []ActionCapability
+	for _, capability := range requested {
+		if (capability != CapProjectWrite && capability != CapCommandExec) || !ceiling.HasCapability(capability) {
+			return inherited, fmt.Errorf("ACTION_OUT_OF_SCOPE: quyền Vibe không khả dụng: %s", capability)
+		}
+		eligible = appendUniqueCapability(eligible, capability)
+	}
+	if len(eligible) == 0 {
+		return inherited, nil
+	}
+	autoApprove := assistantAutoApprove && mode == "full"
+	source := "/vibe_dual_auto_approve"
+	if !autoApprove {
+		source = "/vibe_operator_approval"
+		detail := fmt.Sprintf("Cấp quyền %v cho phiên Vibe này trong %s. Lệnh chạy qua sandbox.", eligible, root)
+		approved, err := h.RequestToolApproval(ctx, session, "vibe_scope_"+session, "Quyền tác vụ Vibe", detail, map[string]any{
+			"workspace": root, "capabilities": eligible, "targets": inherited.AllowedTargets,
+		})
+		if err != nil {
+			return inherited, err
+		}
+		if !approved {
+			return inherited, fmt.Errorf("PERMISSION_DENIED: quyền ghi tệp hoặc chạy lệnh cho Vibe chưa được cấp")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return inherited, err
+	}
+	if h.currentWorkspaceGeneration() != generation || h.GetPermissionMode() != mode || isActionScopeExpiredAt(inherited, time.Now()) {
+		return inherited, fmt.Errorf("ACTION_OUT_OF_SCOPE: workspace, chế độ hoặc thời hạn cấp quyền Vibe đã thay đổi")
+	}
+	out := cloneActionScope(inherited)
+	if out.ApprovedCapabilities == nil {
+		out.ApprovedCapabilities = make(map[ActionCapability]bool)
+	}
+	for _, capability := range eligible {
+		out.Capabilities[capability] = true
+		out.ApprovedCapabilities[capability] = true
+		if capability == CapCommandExec {
+			out.DisallowCommandExec = false
+			if mode == "full" {
+				delete(out.RequireApprovalFor, EffectSystem)
+			}
+		}
+		if capability == CapProjectWrite && mode == "full" {
+			delete(out.RequireApprovalFor, EffectFileWrite)
+		}
+	}
+	out.TaskGrantApproved = true
+	out.Source += source
+	out.SyncEffectsFromCapabilities()
+	for effect := range out.AllowedEffects {
+		if inherited.AllowedEffects[effect] || effect == EffectFileWrite && out.ApprovedCapabilities[CapProjectWrite] ||
+			effect == EffectSystem && out.ApprovedCapabilities[CapCommandExec] {
+			continue
+		}
+		delete(out.AllowedEffects, effect)
+	}
+	return out, nil
 }

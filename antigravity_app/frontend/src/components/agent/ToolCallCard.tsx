@@ -290,22 +290,19 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
       (toolCall.arguments?.cmd as string) ||
       '';
     const output = toolCall.result || '';
-    const taskIdMatch = output.match(/TaskId:\s*["']?([^"'\s]+)["']?/);
-    const taskId = taskIdMatch ? taskIdMatch[1] : null;
+    const taskId = toolCall.receipt?.metadata?.running_process_task_id;
     const isExplicitlyKilled = Boolean(killed || (taskId && localStorage.getItem(`killed_task_${taskId}`) === 'true'));
-    const isBackground = !isExplicitlyKilled && (output.includes('[TIEN TRINH CHAY NGAM]') || output.includes('TaskId:'));
+    const isBackground = !isExplicitlyKilled && Boolean(taskId);
+    const needsReconciliation = toolCall.receipt?.outcome === 'unknown_outcome';
     const hasError = Boolean(toolCall.isError) || output.includes('ParserError') || output.includes("The token '&&'") || output.includes('SyntaxError');
 
     const handleCloseOrKill = async (e: React.MouseEvent) => {
       e.stopPropagation();
       try {
         if (taskId) {
+          await WailsService.killTask(taskId);
           localStorage.setItem(`killed_task_${taskId}`, 'true');
           window.dispatchEvent(new CustomEvent('ttgide:task_killed', { detail: { taskId } }));
-          await WailsService.killTask(taskId);
-        } else if (isBackground || isExecuting) {
-          window.dispatchEvent(new CustomEvent('ttgide:kill_all_tasks'));
-          await WailsService.killAllBackgroundTasks();
         }
         setKilled(true);
       } catch (err) {
@@ -325,7 +322,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
             ? '1px solid rgba(239, 68, 68, 0.45)'
             : hasError
               ? '1px solid rgba(239, 68, 68, 0.4)'
-              : isBackground
+              : isBackground || needsReconciliation
                 ? '1px solid rgba(245, 158, 11, 0.35)'
                 : isExecuting
                   ? '1px solid rgba(56, 189, 248, 0.45)'
@@ -404,6 +401,10 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
                 <Loader2 size={12} className="animate-spin" />
                 Đang chạy...
               </span>
+            ) : needsReconciliation ? (
+              <span style={{ display: 'flex', alignItems: 'center', gap: '4px', color: '#fbbf24', fontSize: '11px' }}>
+                <AlertTriangle size={12} /> Cần đối soát
+              </span>
             ) : hasError ? (
               <span style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: '#ef4444' }}>
                 <AlertTriangle size={12} />
@@ -414,9 +415,10 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
                 <span>⏳ Chạy ngầm (Background)</span>
               </span>
             ) : (
-              <span style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: '#22c55e' }}>
-                <CheckCircle2 size={12} />
-                Hoàn thành (Exit 0)
+              <span style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '11px', color: toolCall.receipt?.verified ? '#22c55e' : '#a1a1aa' }}>
+                {toolCall.receipt?.verified && <CheckCircle2 size={12} />}
+                {toolCall.receipt?.verified ? 'Kết quả đã xác minh' :
+                  toolCall.receipt?.outcome === 'process_observed' ? 'Đã kết thúc · Tác dụng chưa xác minh' : 'Đã kết thúc'}
               </span>
             )}
 
@@ -439,7 +441,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
                 transition: 'all 0.15s ease',
               }}
               className="hover:bg-red-500/20 hover:text-red-400 hover:border-red-500/30"
-              title="Tắt tiến trình & Đóng khung lệnh này (X)"
+              title={taskId ? 'Dừng tiến trình này' : 'Ẩn thẻ lệnh'}
             >
               <X size={12} />
             </button>

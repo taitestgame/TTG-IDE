@@ -323,13 +323,17 @@ func TestFetchWebRequest_SecuritySSRFAndHTTPStatusPreserved(t *testing.T) {
 		t.Fatalf("expected SSRF private metadata IP to be blocked")
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusTooManyRequests)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "30")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer srv.Close()
 	if _, err := mgr.Execute(context.Background(), "fetch_web_request", map[string]any{
 		"url": srv.URL,
-	}); err == nil || !strings.Contains(err.Error(), "REQUEST_BLOCKED") {
-		t.Fatalf("expected HTTP 429 to return REQUEST_BLOCKED error, got %v", err)
+	}); err == nil || !strings.Contains(err.Error(), "RATE_LIMITED") ||
+		!strings.Contains(err.Error(), "Retry-After") || strings.Contains(err.Error(), "fetch_web_browser") {
+		t.Fatalf("expected an API rate-limit result with Retry-After, got %v", err)
 	}
 }
 

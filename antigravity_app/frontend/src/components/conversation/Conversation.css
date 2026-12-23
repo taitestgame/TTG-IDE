@@ -469,3 +469,18 @@
   background: var(--ttg-bg-surface);
   border-color: var(--ttg-border-strong);
 }
+.ttg-activity-panel .ttg-ctx{padding:0 6px;color:var(--ttg-text-secondary)}
+.ttg-activity-panel .ttg-ctx button{width:100%;padding:4px 0;gap:10px}
+.ttg-activity-panel .ttg-ctx-track{flex:1;min-width:32px}
+.ttg-activity-panel .ttg-ctx>div{padding:5px 0;line-height:1.65}
+.ttg-activity-panel .ttg-timeline-list{gap:0}
+.ttg-activity-panel .ttg-timeline-item{gap:0;border-radius:6px}
+.ttg-activity-panel .ttg-timeline-item:hover{background:var(--ttg-bg-hover)}
+.ttg-activity-panel .ttg-timeline-row{border:0;background:transparent;padding:5px 4px;gap:6px;min-height:32px}
+.ttg-activity-panel .ttg-timeline-copy{flex-direction:row;align-items:baseline;gap:6px}
+.ttg-activity-panel .ttg-timeline-copy strong{flex-shrink:0;max-width:65%}
+.ttg-activity-panel .ttg-timeline-copy small{flex:1}
+.ttg-activity-panel .ttg-timeline-inspect-btn{border:0;display:grid;place-items:center;padding:0;width:25px}
+.ttg-activity-panel .ttg-timeline-chip{padding:3px 6px;font-size:11px}
+.ttg-history-more{border:none;background:transparent;color:var(--ttg-accent);cursor:pointer;font:inherit;font-size:11.5px;padding:6px;text-align:center;width:100%}
+.ttg-history-more:hover{text-decoration:underline}

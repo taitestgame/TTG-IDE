@@ -50,10 +50,16 @@ func TestPhase09C_KernelSecurity_BoundaryEvidenceTruthfulnessAndModeIsolation(t 
 
 		// 2. Subsequent pure-computation cell on the SAME session MUST run in an isolated pure child
 		//    process: `leakedSecret` from the privileged RPC interpreter MUST NOT exist, and `Tool` MUST NOT exist.
-		pureCtx, _ := capabilities.WithToolEvidenceSink(context.Background())
+		pureCtx, pureFailureSink := capabilities.WithToolEvidenceSink(context.Background())
 		_, errLeak := rt.ExecuteGoCode(pureCtx, sess, `import "fmt"; fmt.Println(leakedSecret)`, 30, 0)
 		if errLeak == nil {
 			t.Fatalf("SECURITY VIOLATION: pure-computation cell saw privileged RPC interpreter variable leakedSecret!")
+		}
+		if runtime.GOOS == "windows" {
+			outcome := reconcileExecutedCommandSideEffects(ActionScope{}, nil, commandSnapshotPair{}, pureFailureSink.Snapshot(), errLeak, nil)
+			if outcome.Outcome != capabilities.OutcomeNoEffect {
+				t.Fatalf("failed isolated calculation must not halt the task for reconciliation: %+v", outcome)
+			}
 		}
 
 		// 3. Valid pure-computation cell succeeds with truthful verified boundary evidence.

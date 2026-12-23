@@ -134,6 +134,16 @@ export const WailsService = {
     return saved;
   },
 
+  getVibeExecutionMode: async (workspace: string): Promise<'sandbox' | 'trusted_developer'> => {
+    return (await (getApp() as any)?.GetVibeExecutionMode?.(workspace)) === 'trusted_developer' ? 'trusted_developer' : 'sandbox';
+  },
+
+  setVibeExecutionMode: async (workspace: string, mode: 'sandbox' | 'trusted_developer'): Promise<void> => {
+    const app = getApp() as any;
+    if (!app?.SetVibeExecutionMode) throw new Error('Chế độ này cần ứng dụng TTG IDE trên Windows.');
+    await app.SetVibeExecutionMode(workspace, mode);
+  },
+
   setPermissionMode: async (mode: string): Promise<void> => {
     localStorage.setItem('ttgide_permission_mode', mode);
     if (isWails && (getApp() as any)?.SetPermissionMode) {
@@ -231,7 +241,7 @@ export const WailsService = {
     if (isWails && getApp()?.GetWorkspace) {
       return getApp().GetWorkspace();
     }
-    return 'c:/code/python/Anchuyennganh';
+    return '';
   },
 
   setWorkspace: async (path: string): Promise<void> => {
@@ -349,10 +359,20 @@ export const WailsService = {
     sessionId: string,
     prompt: string,
     verifyCmd: string,
-    files: string[]
+    files: string[],
+    modelId?: string
   ): Promise<Plan> => {
-    if (isWails && getApp()?.TriggerAgent) {
-      return getApp().TriggerAgent(sessionId, prompt, verifyCmd, files);
+    const app = isWails ? getApp() : undefined;
+    if (app?.TriggerAgentForModel || app?.TriggerAgentWithTimeZone || app?.TriggerAgent) {
+      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? '';
+      if (app.TriggerAgentForModel) {
+        return app.TriggerAgentForModel(sessionId, prompt, verifyCmd, files, timeZone, modelId ?? '');
+      }
+      if (modelId) await app.SetAgentModel(modelId);
+      if (app.TriggerAgentWithTimeZone) {
+        return app.TriggerAgentWithTimeZone(sessionId, prompt, verifyCmd, files, timeZone);
+      }
+      return app.TriggerAgent(sessionId, prompt, verifyCmd, files);
     }
 
     return {
@@ -439,6 +459,11 @@ export const WailsService = {
     ];
   },
 
+  answerSessionQuestion: async (sessionId: string, questionId: string, answer: string): Promise<boolean> => {
+    const app = isWails ? getApp() : undefined;
+    return app?.AnswerAgentSessionQuestion ? app.AnswerAgentSessionQuestion(sessionId, questionId, answer) : false;
+  },
+
   answerQuestion: (answer: string): void => {
     if (isWails && getApp()?.AnswerAgentQuestion) {
       getApp().AnswerAgentQuestion(answer);
@@ -480,7 +505,7 @@ export const WailsService = {
       return getApp().OpenProjectDialog();
     }
     // Browser dev mode default workspace
-    return 'c:/code/python/Anchuyennganh';
+    return '';
   },
 
   getAIModels: async (): Promise<MultiAIConfig[]> => {
@@ -774,7 +799,9 @@ export const WailsService = {
     }
     const target = baseURL || 'http://127.0.0.1:5050/v1';
     try {
-      const resp = await fetch(`${target.replace(/\/+$/, '')}/models`, {
+      const modelsURL = new URL(target);
+      modelsURL.pathname = modelsURL.pathname.replace(/\/+$/, '').replace(/\/(responses|chat\/completions|models)$/, '') + '/models';
+      const resp = await fetch(modelsURL.toString(), {
         headers: apiKey && apiKey !== 'free' ? { Authorization: `Bearer ${apiKey}` } : {},
       });
       if ((resp.status === 401 || resp.status === 403) && new URL(target).port === '5050') {
@@ -1021,7 +1048,7 @@ export const WailsService = {
     localStorage.setItem('antigravity_mcp_servers', JSON.stringify(current.filter((s: any) => s.name !== name)));
   },
 
-  onWorkspaceChanged: (callback: (newWorkspace: string) => void): (() => void) => {
+  onWorkspaceChanged: (callback: (newWorkspace: string, modelId?: string) => void): (() => void) => {
     const runtime = (window as any).runtime;
     if (isWails && runtime?.EventsOn) {
       return runtime.EventsOn('workspace:changed', callback);

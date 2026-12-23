@@ -17,6 +17,17 @@ func receiptOperationIdentity(call ToolCall) *capabilities.OperationExecutionMet
 	return &id
 }
 
+func terminalAction(args map[string]any) string {
+	action, _ := args["action"].(string)
+	return strings.ToLower(strings.TrimSpace(action))
+}
+
+func trustedJobStopped(ev *capabilities.ToolEvidence) bool {
+	return ev != nil && ev.Boundary != nil && ev.Boundary.Kind == capabilities.DeveloperProcessBoundary &&
+		ev.Boundary.JobObjectIsolated && ev.Process != nil && ev.Process.TaskID != "" &&
+		ev.Process.Done && ev.Process.ExitCode != nil && *ev.Process.ExitCode >= 0
+}
+
 func receiptEffectOutcome(call ToolCall, effects []EffectKind, evidence []capabilities.EvidenceRecord) capabilities.EffectOutcome {
 	if call.hostExecution == nil {
 		return ""
@@ -335,30 +346,43 @@ func reconcileExecutedCommandSideEffects(
 		res.BoundaryKind = strings.TrimSpace(hostEv.Boundary.Kind)
 	}
 
-	procVerified := proc != nil && proc.Done && !proc.Canceled && proc.ExitCode != nil && strings.TrimSpace(proc.WorkDir) != ""
+	procVerified := proc != nil && proc.Done && !proc.Canceled && proc.ExitCode != nil && *proc.ExitCode >= 0 && strings.TrimSpace(proc.WorkDir) != ""
 	res.ProcessExecutionVerified = procVerified
+	if b := hostEv.Boundary; b != nil && b.Kind == capabilities.DeveloperProcessBoundary && b.JobObjectIsolated && proc != nil && proc.PID > 0 &&
+		(proc.Done && proc.ExitCode != nil && *proc.ExitCode >= 0 ||
+			!proc.Done && !proc.Canceled && proc.TaskID != "" && proc.LifecycleState == capabilities.ProcessLifecycleRunning) {
+		res.Outcome = capabilities.OutcomeObserved
+		res.ExternalSideEffects = "unverified_trusted_developer"
+		res.VerifiedFiles = hostEv.Files
+		res.HasFileList = len(hostEv.Files) > 0
+		return res
+	}
 
-	// Version probes run from a private, read-only AppContainer staging area
-	// with no workspace inputs. A workspace snapshot cannot observe that
-	// boundary and may omit virtualenvs or include concurrent IDE writes.
-	if b := hostEv.Boundary; b != nil && b.Kind == capabilities.ToolchainVersionBoundary &&
-		b.Enforced && b.ExternalEffectsBlocked && len(hostEv.Files) == 0 {
-		if proc == nil && b.PreLaunchBlocked && execErr != nil {
+	// Host-confirmed launch refusal and isolated execution can prove no effects
+	// without a snapshot. A low-integrity token or a clean exit alone cannot.
+	if b := hostEv.Boundary; b != nil && b.Enforced && len(hostEv.Files) == 0 {
+		switch {
+		case proc == nil && b.PreLaunchBlocked && execErr != nil:
 			res.PreLaunchBlocked = true
 			res.ExternalSideEffects = "none_process_not_started"
-		} else if procVerified && ctxErr == nil && b.DirectArgv && b.LowIntegrityToken && b.JobObjectIsolated && b.SanitizedEnv {
+		case b.WorkspaceWritesBlocked && b.ExternalEffectsBlocked && b.JobObjectIsolated && b.SanitizedEnv:
+			observedRunning := proc != nil && proc.PID > 0 && proc.TaskID != "" &&
+				proc.LifecycleState == capabilities.ProcessLifecycleRunning && !proc.Done && !proc.Canceled
+			if (!procVerified && !observedRunning) || ctxErr != nil {
+				res.Outcome = capabilities.OutcomeUnknown
+				res.UnverifiedReason = "ISOLATED_PROCESS_EXIT_UNVERIFIED"
+				return res
+			}
 			res.ExternalSideEffects = "blocked_by_host_boundary"
-		} else {
-			res.Outcome = capabilities.OutcomeUnknown
-			res.UnverifiedReason = "TOOLCHAIN_PROBE_EXIT_OR_ISOLATION_UNVERIFIED"
+		}
+		if res.ExternalSideEffects != "unknown" {
+			res.ExecutionBoundaryVerified = true
+			res.WorkspaceChangesReconciled = true
+			res.Outcome = capabilities.OutcomeNoEffect
+			res.VerifiedFiles = map[string]string{}
+			res.HasFileList = true
 			return res
 		}
-		res.ExecutionBoundaryVerified = true
-		res.WorkspaceChangesReconciled = true
-		res.Outcome = capabilities.OutcomeNoEffect
-		res.VerifiedFiles = map[string]string{}
-		res.HasFileList = true
-		return res
 	}
 
 	workDirInWorkspace := false
@@ -531,7 +555,7 @@ func reconcileExecutedCommandSideEffects(
 	}
 
 	// 4. Backgrounded or unobserved child process: side effects remain unresolved while process runs.
-	if execErr == nil && (proc == nil || !proc.Done || proc.ExitCode == nil) {
+	if ctxErr == nil && (proc == nil || !proc.Canceled) && !procVerified {
 		res.Outcome = capabilities.OutcomeUnknown
 		res.UnverifiedReason = "PROCESS_BACKGROUNDED_OR_INCOMPLETE"
 		return res

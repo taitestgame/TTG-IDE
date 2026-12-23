@@ -467,7 +467,7 @@ func (m *MemoryManager) RemovePreference(preference string) error {
 // [MemoryManager.UpdateMemory] Tác dụng: Cập nhật bộ nhớ dài hạn | Gọi tới: m.Save.
 func (m *MemoryManager) UpdateMemory(mem ProjectMemory) {
 	m.mu.Lock()
-	m.memory = mem
+	m.memory = sanitizedMemory(mem)
 	m.mu.Unlock()
 	_ = m.Save()
 }
@@ -646,7 +646,7 @@ func (m *MemoryManager) persistProvider() {
 	m.mu.RUnlock()
 	if provider != nil && workspace != "" {
 		// Local persistence is authoritative when an external provider is down.
-		_ = provider.Save(workspace, memory, preferences)
+		_ = provider.Save(workspace, sanitizedMemory(memory), sanitizedStrings(preferences))
 	}
 }
 

@@ -601,6 +601,51 @@ func startReadOnlyProjectProcess(
 	})
 }
 
+func startTrustedDeveloperProcess(taskCtx context.Context, cmd *exec.Cmd, output io.Writer) (io.WriteCloser, func() (int, error), func(), error) {
+	if err := taskCtx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	if windows.GetCurrentProcessToken().IsElevated() {
+		return nil, nil, nil, fmt.Errorf("Trusted Developer requires a non-elevated IDE")
+	}
+	app, err := windows.UTF16PtrFromString(cmd.Path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	line := windows.ComposeCommandLine(cmd.Args)
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.CmdLine != "" {
+		line = cmd.SysProcAttr.CmdLine
+	}
+	command, err := windows.UTF16PtrFromString(line)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dir, err := windows.UTF16PtrFromString(cmd.Dir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	env, err := buildUTF16EnvironmentBlock(cmd.Env)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return startWindowsTerminalChild(taskCtx, cmd, output, func() {}, func(si *syscall.StartupInfo, pi *syscall.ProcessInformation) error {
+		attrs, err := windows.NewProcThreadAttributeList(1)
+		if err != nil {
+			return err
+		}
+		defer attrs.Delete()
+		handles := [...]syscall.Handle{si.StdInput, si.StdOutput}
+		if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles), unsafe.Sizeof(handles)); err != nil {
+			return err
+		}
+		start := windows.StartupInfoEx{StartupInfo: *(*windows.StartupInfo)(unsafe.Pointer(si)), ProcThreadAttributeList: attrs.List()}
+		start.Cb = uint32(unsafe.Sizeof(start))
+		return windows.CreateProcess(app, command, nil, nil, true,
+			windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT,
+			&env[0], dir, &start.StartupInfo, (*windows.ProcessInformation)(unsafe.Pointer(pi)))
+	})
+}
+
 // The launcher creates a suspended process. Every terminal sandbox shares the
 // same job ownership, stream capture, cancellation and exit handling.
 func startWindowsTerminalChild(
@@ -667,20 +712,35 @@ func startWindowsTerminalChild(
 		cleanup()
 		return nil, nil, nil, fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: AssignProcessToJobObject: %v", aErr)
 	}
-	if _, err := windows.ResumeThread(windows.Handle(pi.Thread)); err != nil {
+	if taskCtx != nil && taskCtx.Err() != nil {
 		_ = syscall.CloseHandle(jobHandle)
 		_ = syscall.CloseHandle(pi.Process)
 		_ = syscall.CloseHandle(pi.Thread)
 		_ = inWrite.Close()
 		_ = outRead.Close()
 		cleanup()
-		return nil, nil, nil, fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: ResumeThread: %w", err)
+		return nil, nil, nil, taskCtx.Err()
+	}
+	// Record the process while its thread is still suspended. Quick commands
+	// can exit before FindProcess runs if we resume them first.
+	proc, findErr := os.FindProcess(int(pi.ProcessId))
+	if findErr == nil {
+		_, findErr = windows.ResumeThread(windows.Handle(pi.Thread))
+	}
+	if findErr != nil {
+		if proc != nil {
+			_ = proc.Release()
+		}
+		_ = syscall.CloseHandle(jobHandle)
+		_ = syscall.CloseHandle(pi.Process)
+		_ = syscall.CloseHandle(pi.Thread)
+		_ = inWrite.Close()
+		_ = outRead.Close()
+		cleanup()
+		return nil, nil, nil, fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: attach process observation or resume thread: %w", findErr)
 	}
 	_ = syscall.CloseHandle(pi.Thread)
-
-	if proc, fErr := os.FindProcess(int(pi.ProcessId)); fErr == nil {
-		cmd.Process = proc
-	}
+	cmd.Process = proc
 
 	copyDone := make(chan struct{})
 	go func() {

@@ -90,6 +90,7 @@ export interface Plan {
   checkpointId?: string;
   taskCompleted?: boolean;
   taskStatus?: string;
+  stopReason?: string;
   providerFailure?: ProviderFailureDetails;
   answer?: string;
   thinking?: string;
@@ -107,6 +108,7 @@ export interface ToolCall {
   result?: string;
   isError?: boolean;
   durationMs?: number;
+  receipt?: { outcome?: string; verified?: boolean; metadata?: Record<string, string> };
 }
 
 // [ToolDefinition] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho công cụ (Tool Call) definition | Liên kết: frontend/src/types/index.ts.
@@ -210,6 +212,7 @@ export interface AgentEvent {
     | 'repair'
     | 'question'
     | 'approval_required'
+    | 'approval_resolved'
     | 'subagent_background_end'
     | 'timer_fired'
     | 'model_rotated';

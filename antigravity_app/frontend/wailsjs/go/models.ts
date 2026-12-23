@@ -711,6 +711,7 @@ export namespace agent {
 	    thinking?: string;
 	    toolCalls?: ToolCall[];
 	    taskStatus?: string;
+	    stopReason?: string;
 	    taskCompleted: boolean;
 	    executionEvidenceVerified?: boolean;
 	    semanticQuality?: string;
@@ -744,6 +745,7 @@ export namespace agent {
 	        this.thinking = source["thinking"];
 	        this.toolCalls = this.convertValues(source["toolCalls"], ToolCall);
 	        this.taskStatus = source["taskStatus"];
+	        this.stopReason = source["stopReason"];
 	        this.taskCompleted = source["taskCompleted"];
 	        this.executionEvidenceVerified = source["executionEvidenceVerified"];
 	        this.semanticQuality = source["semanticQuality"];

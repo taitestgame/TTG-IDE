@@ -311,6 +311,9 @@ func (h *AgentRuntime) executeGoCode(parent context.Context, sessionID, code str
 			SanitizedEnv:           sanitizedEnv,
 			PureGoImportClosure:    pureClosure,
 			ExternalEffectsBlocked: externalBlocked,
+			// Pure cells have no filesystem imports or tool bridge, and their
+			// output is capped in memory. The host never spills it to disk.
+			WorkspaceWritesBlocked: enforced,
 		}
 		capabilities.RecordToolEvidence(parent, capabilities.ToolEvidence{
 			WorkspaceRoot: workspace,

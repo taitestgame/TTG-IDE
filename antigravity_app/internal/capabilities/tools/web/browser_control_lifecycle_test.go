@@ -44,7 +44,7 @@ func TestChromeControllerCloseDetachesExternalCDP(t *testing.T) {
 	defer controller.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	client, err := controller.devTools(ctx)
+	client, err := controller.devTools(ctx, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -160,7 +160,16 @@ func (d *DB) FinishIDEDelegationObserved(child, state, result string) (bool, err
 		return false, err
 	}
 	label := map[string]string{"SUCCEEDED": "Đã hoàn tất theo kết quả runtime", "FAILED": "Gặp lỗi", "CANCELLED": "Đã hủy", "UNVERIFIED": "Chưa xác minh hoàn tất"}[state]
-	text := "Kết quả từ Coding Agent · " + label + "\n\n" + result
+	text := "Kết quả từ Vibe · " + label
+	var report struct {
+		Summary string `json:"summary"`
+	}
+	if json.Unmarshal([]byte(result), &report) != nil {
+		report.Summary = result
+	}
+	if summary := strings.TrimSpace(report.Summary); summary != "" {
+		text += "\n\n" + summary
+	}
 	meta, _ := json.Marshal(map[string]any{"delegation": true, "task_id": child, "state": state})
 	if _, err = tx.Exec(`INSERT INTO messages(id,session_id,sender,content,tool_calls_json) VALUES(?,?,'assistant',?,?)`, "delegation_result_"+child, parent, text, string(meta)); err != nil {
 		return false, err

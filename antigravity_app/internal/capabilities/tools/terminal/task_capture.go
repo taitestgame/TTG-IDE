@@ -33,33 +33,62 @@ func (c *TaskCapture) Task() *BackgroundTask    { c.mu.Lock(); defer c.mu.Unlock
 func (c *TaskCapture) Started() <-chan struct{} { return c.started }
 
 func recordManagedEvidence(ctx context.Context, t *BackgroundTask) {
-	recordManagedEvidenceWithSideEffects(ctx, t, "", nil)
+	recordManagedEvidenceWithBoundary(ctx, t, nil)
 }
 
-func recordManagedEvidenceWithSideEffects(ctx context.Context, t *BackgroundTask, workDir string, changedFiles map[string]string) {
-	recordManagedEvidenceWithBoundary(ctx, t, workDir, changedFiles, nil)
+func recordManagedEvidenceWithBoundary(ctx context.Context, t *BackgroundTask, changedFiles map[string]string) {
+	recordManagedProcessEvidence(ctx, t, changedFiles, false)
 }
 
-func recordManagedEvidenceWithBoundary(ctx context.Context, t *BackgroundTask, workDir string, changedFiles map[string]string, boundary *capabilities.ExecutionBoundaryEvidence) {
-	id, _, exit, done, _, _ := t.GetSummary(0)
+// MatchesRunningJob binds a launch receipt to a live job owned by this workspace and session.
+func MatchesRunningJob(root, session string, p *capabilities.ProcessEvidence) bool {
+	if p == nil || p.TaskID == "" || p.PID <= 0 || p.Done || p.Canceled || p.ExitCode != nil || p.LifecycleState != capabilities.ProcessLifecycleRunning || root == "" || session == "" {
+		return false
+	}
+	globalTaskManager.mu.RLock()
+	t := globalTaskManager.tasks[p.TaskID]
+	globalTaskManager.mu.RUnlock()
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.SessionID == session && capabilities.CanonicalFileTarget(t.workspace) == capabilities.CanonicalFileTarget(root) &&
+		t.IsBackgrounded && !t.Done && !t.Canceled && t.Cmd != nil && t.Cmd.Process != nil && t.Cmd.Process.Pid == p.PID &&
+		t.Command == p.Command && capabilities.CanonicalFileTarget(t.workDir) == p.WorkDir && (t.grantLife == nil || t.grantLife.Err() == nil)
+}
+
+func recordManagedProcessEvidence(ctx context.Context, t *BackgroundTask, changedFiles map[string]string, inputQueued bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	canonWorkDir := ""
-	if workDir != "" {
-		canonWorkDir = capabilities.CanonicalFileTarget(workDir)
+	if t.workDir != "" {
+		canonWorkDir = capabilities.CanonicalFileTarget(t.workDir)
 	}
 	p := &capabilities.ProcessEvidence{
-		TaskID:   id,
-		Done:     done,
-		Canceled: t.WasCanceled(),
-		WorkDir:  canonWorkDir,
-		Command:  t.Command,
+		TaskID:         t.ID,
+		Done:           t.Done,
+		Canceled:       t.Canceled,
+		WorkDir:        canonWorkDir,
+		Command:        t.Command,
+		PTYInputQueued: inputQueued,
 	}
-	if done {
+	if t.Cmd != nil && t.Cmd.Process != nil {
+		p.PID = t.Cmd.Process.Pid
+	} else if t.pty != nil {
+		p.PID = t.pty.pid
+	}
+	if t.Done && t.ExitCode >= 0 {
+		exit := t.ExitCode
 		p.ExitCode = &exit
+		p.LifecycleState = capabilities.ProcessLifecycleExited
+	} else if !t.Done && !t.Canceled && p.PID > 0 {
+		p.LifecycleState = capabilities.ProcessLifecycleRunning
 	}
 	ev := capabilities.ToolEvidence{
-		WorkspaceRoot: workDir,
+		WorkspaceRoot: t.workDir,
 		Process:       p,
-		Boundary:      boundary,
+		Boundary:      t.boundary,
 	}
 	if len(changedFiles) > 0 {
 		ev.Files = changedFiles

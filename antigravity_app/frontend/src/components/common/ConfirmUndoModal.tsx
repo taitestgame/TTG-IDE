@@ -27,7 +27,7 @@ export const ConfirmUndoModal: React.FC<ConfirmUndoModalProps> = ({
 }) => {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isOpen) return;
+      if (!isOpen || isLoading) return;
       if (e.key === 'Escape') {
         onClose();
       } else if (e.key === 'Enter') {
@@ -37,7 +37,7 @@ export const ConfirmUndoModal: React.FC<ConfirmUndoModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose, onConfirm]);
+  }, [isOpen, isLoading, onClose, onConfirm]);
 
   if (!isOpen) return null;
 
@@ -108,12 +108,12 @@ export const ConfirmUndoModal: React.FC<ConfirmUndoModalProps> = ({
               padding: '6px 0',
             }}
           >
-            This undo action will not make any code changes.
+            Hoàn tác tin nhắn từ vị trí đã chọn và đưa yêu cầu trở lại ô nhập.
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             <div style={{ color: '#d4d4d8', fontSize: '13px' }}>
-              Thao tác này sẽ hoàn tác đoạn chat và khôi phục các tệp sau:
+              Khôi phục các tệp sau từ checkpoint đã chọn:
             </div>
             <div
               style={{

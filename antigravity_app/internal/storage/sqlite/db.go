@@ -150,7 +150,12 @@ func Open(dbPath string) (*DB, error) {
 		}
 	}
 
-	return &DB{conn: conn}, nil
+	db := &DB{conn: conn}
+	if err := db.ensureIDEDelegations(); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("initialize IDE delegation history: %w", err)
+	}
+	return db, nil
 }
 
 // [ensureColumn] Tác dụng: Đảm bảo khởi tạo sẵn sàng cho column | Gọi tới: conn.Query, rows.Next, rows.Scan, rows.Close, rows.Err, conn.Exec.

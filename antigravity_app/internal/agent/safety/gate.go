@@ -47,11 +47,7 @@ func (sg *SafetyGate) Check(toolName string, args map[string]any, requiresAuth b
 	if idx := strings.LastIndex(toolName, ":"); idx >= 0 {
 		toolName = toolName[idx+1:]
 	}
-	action, _ := args["action"].(string)
-	if action == "" {
-		action, _ = args["Action"].(string)
-	}
-	if toolName == "run_command" || (toolName == "desktop_control" && strings.EqualFold(action, "run_desktop_command")) {
+	if toolName == "run_command" {
 		cmd, _ := args["command"].(string)
 		cmdLower := strings.ToLower(cmd)
 		for _, pattern := range blockedPatterns {
@@ -62,4 +58,3 @@ func (sg *SafetyGate) Check(toolName string, args map[string]any, requiresAuth b
 	}
 	return true, "Allowed by hard safety checks"
 }
-

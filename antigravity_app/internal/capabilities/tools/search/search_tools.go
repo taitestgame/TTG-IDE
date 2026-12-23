@@ -429,12 +429,15 @@ func RegisterExtractSymbolsTool(m *capabilities.Manager, workspaceRoot string) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:        "extract_symbols",
-			Description: "Extract struct, interface, class, type, function, and method declarations with line numbers from a source file (Go AST or TS/JS/Python declarations) without reading the entire file.",
+			Description: "List declarations in a Go, TypeScript, JavaScript or Python file. For Go, use definition or references with a line and byte column to resolve a symbol within that file.",
 			Category:    "search",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path": map[string]any{"type": "string", "minLength": 1, "description": "Workspace-relative or absolute file path to inspect for symbol declarations"},
+					"path":   map[string]any{"type": "string", "minLength": 1, "description": "Workspace-relative or absolute file path to inspect for symbol declarations"},
+					"action": map[string]any{"type": "string", "enum": []string{"list", "definition", "references"}, "description": "Default list. Navigation is supported within one Go file."},
+					"line":   map[string]any{"type": "integer", "minimum": 1, "description": "One-based line of the Go identifier for navigation."},
+					"column": map[string]any{"type": "integer", "minimum": 1, "description": "One-based UTF-8 byte column of the Go identifier for navigation."},
 				},
 				"required": []string{"path"},
 			},
@@ -456,6 +459,10 @@ func RegisterExtractSymbolsTool(m *capabilities.Manager, workspaceRoot string) {
 			scratchDir, _ := args["_scratch_dir"].(string)
 			if isoErr := capabilities.CheckSessionWorkspaceIsolation(validatedPath, sessionID, scratchDir); isoErr != nil {
 				return "", isoErr
+			}
+			action, _ := args["action"].(string)
+			if action != "" && action != "list" {
+				return navigateGoFile(ctx, workspaceRoot, validatedPath, relPath, action, args)
 			}
 			data, err := os.ReadFile(validatedPath)
 			if err != nil {
@@ -485,13 +492,13 @@ func extractGoSymbols(filePath string, src []byte) (string, error) {
 					if ts, ok := spec.(*ast.TypeSpec); ok {
 						line := fset.Position(ts.Pos()).Line
 						switch ts.Type.(type) {
-		case *ast.StructType:
-			structs = append(structs, fmt.Sprintf("  - struct %s (line %d)", ts.Name.Name, line))
-		case *ast.InterfaceType:
-			interfaces = append(interfaces, fmt.Sprintf("  - interface %s (line %d)", ts.Name.Name, line))
-		default:
-			structs = append(structs, fmt.Sprintf("  - type %s (line %d)", ts.Name.Name, line))
-		}
+						case *ast.StructType:
+							structs = append(structs, fmt.Sprintf("  - struct %s (line %d)", ts.Name.Name, line))
+						case *ast.InterfaceType:
+							interfaces = append(interfaces, fmt.Sprintf("  - interface %s (line %d)", ts.Name.Name, line))
+						default:
+							structs = append(structs, fmt.Sprintf("  - type %s (line %d)", ts.Name.Name, line))
+						}
 					}
 				}
 			}

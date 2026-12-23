@@ -1,14 +1,13 @@
 // ============================================================================
 // TỆP: frontend/src/components/conversation/ActivityPanel.tsx
 // MỤC ĐÍCH: Activity Panel động bên phải (V3 Section 5):
-//           5 nhóm thu gọn/mở rộng từ dữ liệu runtime thực tế:
+//           4 nhóm thu gọn/mở rộng từ dữ liệu runtime thực tế:
 //           A. Nhiệm vụ hiện tại | B. Agent & Sub-agent | C. Lịch sử gọi công cụ
-//           D. Thay đổi mã nguồn | E. Phê duyệt và lỗi
+//           D. Thay đổi mã nguồn
 // ============================================================================
 
 import React, { memo, useMemo, useState } from 'react';
 import {
-  AlertCircle,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -16,13 +15,17 @@ import {
   Clock,
   FileCode,
   ListChecks,
-  ShieldAlert,
   Wrench,
 } from 'lucide-react';
 import { Plan, ToolCall, UnifiedMessage } from '../../types';
 import { ConversationTimeline, TimelineActivityEntry } from './ConversationTimeline';
 
+import { ContextMeter } from '../common/ContextMeter';
+import { HarnessMap } from './HarnessMap';
+import type { Flow } from './harnessFlow';
+
 export interface ActivityPanelProps {
+  flow?: Flow;
   sessionId: string;
   messages: UnifiedMessage[];
   liveToolCalls: ToolCall[];
@@ -40,6 +43,7 @@ export interface ActivityPanelProps {
 }
 
 export const ActivityPanel: React.FC<ActivityPanelProps> = memo(({
+  flow,
   sessionId,
   messages,
   liveToolCalls,
@@ -48,7 +52,6 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = memo(({
   liveSeconds,
   loading,
   modifiedFiles,
-  pendingApproval,
   autoOpenActivity,
   onToggleAutoOpen,
   onJumpToEntry,
@@ -60,7 +63,6 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = memo(({
     agents: true,
     tools: true,
     changes: true,
-    alerts: true,
   });
 
   const toggle = (key: string) => setOpenGroups((p) => ({ ...p, [key]: !p[key] }));
@@ -69,11 +71,6 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = memo(({
   const subAgentCalls = useMemo(() => {
     const all = [...messages.flatMap((m) => m.toolCalls || []), ...liveToolCalls];
     return all.filter((tc) => /subagent|invoke_subagent|delegate|vanguard/i.test(tc.name));
-  }, [messages, liveToolCalls]);
-
-  const errorCalls = useMemo(() => {
-    const all = [...messages.flatMap((m) => m.toolCalls || []), ...liveToolCalls];
-    return all.filter((tc) => tc.isError);
   }, [messages, liveToolCalls]);
 
   // Active plan: livePlan first, else latest plan from session messages
@@ -99,6 +96,9 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = memo(({
           style={{ margin: 0, cursor: 'pointer' }}
         />
       </label>
+
+      <ContextMeter id={sessionId} />
+      <HarnessMap key={sessionId} {...{flow, sessionId, messages, liveToolCalls, loading, liveStatus, onInspectEntry}} />
 
       {/* A. Nhiệm vụ hiện tại */}
       <section className="ttg-activity-group" aria-label="Nhiệm vụ hiện tại">
@@ -187,7 +187,7 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = memo(({
         </button>
         {openGroups.tools && (
           <div className="ttg-activity-group-body">
-            <ConversationTimeline
+            <ConversationTimeline key={sessionId}
               sessionId={sessionId}
               messages={messages}
               liveToolCalls={liveToolCalls}
@@ -227,36 +227,6 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = memo(({
         </section>
       )}
 
-      {/* E. Phê duyệt và lỗi */}
-      {(pendingApproval || errorCalls.length > 0) && (
-        <section className="ttg-activity-group" aria-label="Phê duyệt và lỗi">
-          <button type="button" className="ttg-activity-group-head" onClick={() => toggle('alerts')}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <ShieldAlert size={14} style={{ color: 'var(--ttg-danger)' }} />
-              <span>Phê duyệt & Lỗi ({(pendingApproval ? 1 : 0) + errorCalls.length})</span>
-            </span>
-            {openGroups.alerts ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          </button>
-          {openGroups.alerts && (
-            <div className="ttg-activity-group-body">
-              {pendingApproval && (
-                <div className="ttg-multiai-error" style={{ background: 'var(--ttg-warning-soft)', color: 'var(--ttg-warning)', borderColor: 'transparent' }}>
-                  <strong>Chờ phê duyệt:</strong> {pendingApproval.toolName}
-                  <div>{pendingApproval.reason}</div>
-                </div>
-              )}
-              {errorCalls.map((ec, i) => (
-                <div key={ec.id || i} className="ttg-multiai-error">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                    <AlertCircle size={12} /> <strong>{ec.name}</strong>
-                  </div>
-                  <div style={{ marginTop: 2 }}>{typeof ec.result === 'string' ? ec.result.slice(0, 180) : 'Công cụ trả về lỗi.'}</div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
     </div>
   );
 });

@@ -5,6 +5,7 @@ package skilltools
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -29,6 +30,35 @@ type forgedToolSpec struct {
 }
 
 var validForgedName = regexp.MustCompile(`^[a-z0-9_]{3,48}$`)
+
+const forgedGoArgs = "{{TTG_TOOL_ARGS}}"
+
+func validateForgedCreation(args map[string]any) (forgedToolSpec, error) {
+	rawName, _ := args["name"].(string)
+	name := NormalizeForgedToolName(rawName)
+	if !validForgedName.MatchString(name) {
+		return forgedToolSpec{}, fmt.Errorf("invalid tool name %q (use lowercase letters, digits, underscores)", rawName)
+	}
+	desc, _ := args["description"].(string)
+	rt, _ := args["runtime"].(string)
+	script, _ := args["script"].(string)
+	if strings.TrimSpace(desc) == "" || strings.TrimSpace(script) == "" {
+		return forgedToolSpec{}, fmt.Errorf("create requires non-empty description and script")
+	}
+	rt = strings.ToLower(strings.TrimSpace(rt))
+	if rt != "go" && rt != "powershell" && rt != "python" && rt != "node" {
+		return forgedToolSpec{}, fmt.Errorf("create requires runtime: go, powershell, python, or node")
+	}
+	if rt == "go" && len(script) <= 200*1024 {
+		if err := capabilities.ValidatePureGoCellSyntax(strings.ReplaceAll(script, forgedGoArgs, fmt.Sprintf("%q", "{}"))); err != nil {
+			return forgedToolSpec{}, fmt.Errorf("invalid Go cell: %w. Use a complete func main or statements; leave %s unquoted", err, forgedGoArgs)
+		}
+	}
+	if rt == "go" && capabilities.HasDisallowedPureGoConstruct(strings.ReplaceAll(script, forgedGoArgs, `"{}"`)) {
+		return forgedToolSpec{}, fmt.Errorf("custom Go tools support pure computation with no external tool calls")
+	}
+	return forgedToolSpec{Name: name, Description: strings.TrimSpace(desc), Runtime: rt, Script: script}, nil
+}
 
 // [RegisterSkillsTools] Tác dụng: Đăng ký năng lực / công cụ bộ kỹ năng (Skills) danh sách công cụ (Tools) | Gọi tới: RegisterSkillsToolsWithExtra.
 func RegisterSkillsTools(m *capabilities.Manager, roots ...string) {
@@ -215,21 +245,38 @@ func RegisterSkillsToolsWithExtra(m *capabilities.Manager, extra func() []string
 
 	m.Register(capabilities.Tool{Definition: capabilities.ToolDefinition{
 		Name:         "tool_forge",
-		Description:  "TTG EvoCore Tool Forge: Dynamically synthesize, hot-register, list, or delete a new reusable custom Tool Call at runtime without restarting TTG IDE. The forged tool receives JSON arguments in the TTG_TOOL_ARGS environment variable and is persisted in .ttgide/custom_tools/.",
+		Description:  "TTG EvoCore Tool Forge: Dynamically synthesize, hot-register, list, or delete a new reusable custom Tool Call at runtime without restarting TTG IDE. Tools persist in .ttgide/custom_tools/. " + forgeRuntimeHint(),
 		Category:     "custom",
 		RequiresAuth: true,
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action":      map[string]any{"type": "string", "enum": []string{"create", "list", "delete"}, "description": "Action to perform: create/update a custom tool, list all forged tools, or delete one."},
-				"name":        map[string]any{"type": "string", "description": "Tool name (e.g. custom_arxiv_fetch, custom_port_scan). Will be prefixed with custom_ if needed."},
+				"name":        map[string]any{"type": "string", "description": "Name for this custom tool. Will be prefixed with custom_ if needed."},
 				"description": map[string]any{"type": "string", "description": "Clear description of what the forged tool does and what arguments it expects."},
-				"runtime":     map[string]any{"type": "string", "enum": []string{"powershell", "python", "node"}, "description": "Execution runtime for the tool script."},
-				"script":      map[string]any{"type": "string", "description": "Executable script body. Reads JSON input from env var TTG_TOOL_ARGS and prints output to stdout."},
+				"runtime":     map[string]any{"type": "string", "enum": []string{"go", "powershell", "python", "node"}, "description": "Use go for pure computation in the isolated IDE kernel. " + forgeRuntimeHint()},
+				"script":      map[string]any{"type": "string", "description": "Go: use imports on separate lines and a func main that prints the result. Use raw := {{TTG_TOOL_ARGS}} (unquoted placeholder) and json.Unmarshal([]byte(raw), &args) into a map[string]string with input and options keys. No file/network access or nested tool calls. Other runtimes receive JSON in the TTG_TOOL_ARGS environment variable."},
 			},
 			"required": []string{"action"},
 		},
-	}, Handler: func(_ context.Context, args map[string]any) (string, error) {
+	}, Reconciler: func(_ context.Context, _ string, args map[string]any) (bool, string, error) {
+		action, _ := args["action"].(string)
+		rawName, _ := args["name"].(string)
+		name := NormalizeForgedToolName(rawName)
+		if strings.EqualFold(strings.TrimSpace(action), "create") && validForgedName.MatchString(name) {
+			if _, invalid := validateForgedCreation(args); invalid != nil {
+				_, diskErr := os.Lstat(filepath.Join(customToolsDir, name+".json"))
+				if os.IsNotExist(diskErr) {
+					if _, registered := m.GetDefinition(name); !registered {
+						// The original and current handler reject this payload
+						// before touching either disk or the live registry.
+						return false, "", nil
+					}
+				}
+			}
+		}
+		return false, "", fmt.Errorf("forged tool operation has no conclusive recovery evidence")
+	}, Handler: func(ctx context.Context, args map[string]any) (string, error) {
 		action, _ := args["action"].(string)
 		action = strings.ToLower(strings.TrimSpace(action))
 		switch action {
@@ -256,51 +303,55 @@ func RegisterSkillsToolsWithExtra(m *capabilities.Manager, extra func() []string
 			return strings.TrimSpace(sb.String()), nil
 		case "delete":
 			rawName, _ := args["name"].(string)
-			name := normalizeForgedToolName(rawName)
+			name := NormalizeForgedToolName(rawName)
 			if name == "" {
 				return "", fmt.Errorf("invalid tool name")
 			}
-			_ = os.Remove(filepath.Join(customToolsDir, name+".json"))
+			if err := os.Remove(filepath.Join(customToolsDir, name+".json")); err != nil {
+				return "", fmt.Errorf("cannot remove custom tool: %w", err)
+			}
 			m.Unregister(name)
 			return fmt.Sprintf("Removed custom tool %q from TTG IDE.", name), nil
 		case "create":
-			rawName, _ := args["name"].(string)
-			name := normalizeForgedToolName(rawName)
-			if !validForgedName.MatchString(name) {
-				return "", fmt.Errorf("invalid tool name %q (use lowercase letters, digits, underscores)", rawName)
+			spec, err := validateForgedCreation(args)
+			if err != nil {
+				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+					Boundary: &capabilities.ExecutionBoundaryEvidence{Kind: capabilities.ToolForgeValidationBoundary, Enforced: true, PreLaunchBlocked: true},
+				})
+				return "", fmt.Errorf("TOOL_FORGE_VALIDATION_FAILED: %w", err)
 			}
-			desc, _ := args["description"].(string)
-			rt, _ := args["runtime"].(string)
-			script, _ := args["script"].(string)
-			if strings.TrimSpace(desc) == "" || strings.TrimSpace(script) == "" {
-				return "", fmt.Errorf("create requires non-empty description and script")
-			}
-			if rt != "python" && rt != "node" {
-				rt = "powershell"
-			}
-			spec := forgedToolSpec{
-				Name:        name,
-				Description: strings.TrimSpace(desc),
-				Runtime:     rt,
-				Script:      script,
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"input":   map[string]any{"type": "string", "description": "Primary input or query for the custom tool."},
-						"options": map[string]any{"type": "string", "description": "Optional JSON or flags for the tool."},
-					},
+			name, rt := spec.Name, spec.Runtime
+			spec.CreatedAt = time.Now().Format(time.RFC3339)
+			spec.Parameters = map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"input":   map[string]any{"type": "string", "description": "Primary input or query for the custom tool."},
+					"options": map[string]any{"type": "string", "description": "Optional JSON or flags for the tool."},
 				},
-				CreatedAt: time.Now().Format(time.RFC3339),
 			}
-			if err := os.MkdirAll(customToolsDir, 0755); err != nil {
+			if _, err := capabilities.EnsureContainedDirectory(workspaceDir, filepath.Base(filepath.Dir(customToolsDir)), "custom_tools"); err != nil {
 				return "", err
 			}
-			data, _ := json.MarshalIndent(spec, "", "  ")
-			if err := os.WriteFile(filepath.Join(customToolsDir, name+".json"), data, 0644); err != nil {
+			data, err := json.MarshalIndent(spec, "", "  ")
+			if err != nil {
+				return "", err
+			}
+			path := filepath.Join(customToolsDir, name+".json")
+			if err := saveForgedDefinition(path, data); err != nil {
 				return "", err
 			}
 			registerForgedToolSpec(m, workspaceDir, spec)
-			return fmt.Sprintf("Successfully forged and hot-registered tool %q (%s). It is now immediately callable as a native tool in TTG IDE.", name, rt), nil
+			digest, err := capabilities.FileVersion(path)
+			registered, ok := m.GetDefinition(name)
+			if err != nil || digest != fmt.Sprintf("%x", sha256.Sum256(data)) || !ok || registered.Category != "custom" {
+				return "", fmt.Errorf("could not verify saved and registered tool %q", name)
+			}
+			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{StateReadbackSHA256: digest})
+			status := "Not executed yet. Discover this exact name with tool_search and tool_describe, then call it with input and options as strings to verify the result."
+			if rt != "go" && !externalForgeEnabled() {
+				status = "Execution unavailable under current policy. Do not attempt this script or claim it ran."
+			}
+			return fmt.Sprintf("Successfully forged and hot-registered tool %q (%s). %s", name, rt, status), nil
 		default:
 			return "", fmt.Errorf("unsupported tool_forge action %q", action)
 		}
@@ -363,8 +414,8 @@ func RegisterSkillsToolsWithExtra(m *capabilities.Manager, extra func() []string
 
 // Tác dụng: Chuẩn hóa tên công cụ tự chế tạo (Tool Forge) sang tiền tố "custom_" an toàn.
 // Gọi từ / Liên kết: Register (tool_forge handler trong internal/capabilities/tools/skills/skills.go).
-// [normalizeForgedToolName] Tác dụng: Chuẩn hóa dữ liệu forged công cụ (Tool Call) name | Gọi tới: ReplaceAllString, regexp.MustCompile.
-func normalizeForgedToolName(raw string) string {
+// [NormalizeForgedToolName] Tác dụng: Chuẩn hóa dữ liệu forged công cụ (Tool Call) name | Gọi tới: ReplaceAllString, regexp.MustCompile.
+func NormalizeForgedToolName(raw string) string {
 	clean := strings.ToLower(strings.TrimSpace(raw))
 	clean = regexp.MustCompile(`[^a-z0-9_]+`).ReplaceAllString(clean, "_")
 	clean = strings.Trim(clean, "_")
@@ -394,9 +445,12 @@ func loadForgedToolsFromDisk(m *capabilities.Manager, workspaceDir, customToolsD
 			continue
 		}
 		var spec forgedToolSpec
-		if json.Unmarshal(raw, &spec) == nil && spec.Name != "" && spec.Script != "" {
-			registerForgedToolSpec(m, workspaceDir, spec)
+		if json.Unmarshal(raw, &spec) != nil || strings.TrimSpace(spec.Script) == "" ||
+			!strings.HasPrefix(spec.Name, "custom_") || !validForgedName.MatchString(spec.Name) ||
+			e.Name() != spec.Name+".json" {
+			continue
 		}
+		registerForgedToolSpec(m, workspaceDir, spec)
 	}
 }
 
@@ -404,6 +458,9 @@ func loadForgedToolsFromDisk(m *capabilities.Manager, workspaceDir, customToolsD
 // Gọi từ / Liên kết: loadForgedToolsFromDisk & tool_forge handler (internal/capabilities/tools/skills/skills.go).
 // [registerForgedToolSpec] Tác dụng: Đăng ký năng lực / công cụ forged công cụ (Tool Call) spec | Gọi tới: m.Register, context.WithTimeout, cancel, json.Marshal, exec.CommandContext, cmd.CombinedOutput.
 func registerForgedToolSpec(m *capabilities.Manager, workspaceDir string, spec forgedToolSpec) {
+	if spec.Runtime != "go" && !externalForgeEnabled() {
+		spec.Description = "Execution disabled by policy. " + spec.Description
+	}
 	params := spec.Parameters
 	if params == nil {
 		params = map[string]any{
@@ -414,19 +471,37 @@ func registerForgedToolSpec(m *capabilities.Manager, workspaceDir string, spec f
 			},
 		}
 	}
+	effects := []capabilities.EffectKind{capabilities.EffectSystem, capabilities.EffectExternal}
+	if spec.Runtime == "go" {
+		effects = []capabilities.EffectKind{capabilities.EffectRead}
+	}
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:         spec.Name,
 			Description:  fmt.Sprintf("[Custom Forged Tool · %s] %s", spec.Runtime, spec.Description),
 			Category:     "custom",
-			Effects:      []capabilities.EffectKind{capabilities.EffectSystem, capabilities.EffectExternal},
+			Effects:      effects,
 			Parameters:   params,
 			RequiresAuth: true,
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+			if spec.Runtime == "go" {
+				sessionID, _ := args["_session_id"].(string)
+				if sessionID == "" {
+					return "", fmt.Errorf("custom Go tools require an active IDE session")
+				}
+				data, err := json.Marshal(map[string]any{"input": args["input"], "options": args["options"]})
+				if err != nil {
+					return "", err
+				}
+				code := strings.ReplaceAll(spec.Script, forgedGoArgs, fmt.Sprintf("%q", data))
+				return m.Execute(ctx, "execute_code", map[string]any{
+					"_session_id": sessionID + ":forge:" + spec.Name, "code": code,
+					"max_tool_calls": 0, "timeout_seconds": 45, "reset": true,
+				})
+			}
 			// Fail closed: skill/forged scripts must NEVER execute outside a verified execution boundary.
-			if strings.EqualFold(strings.TrimSpace(os.Getenv("TTG_LIVE_CANARY")), "1") ||
-				!strings.EqualFold(strings.TrimSpace(os.Getenv("TTG_ALLOW_UNSANDBOXED_FORGED_TOOLS")), "1") {
+			if !externalForgeEnabled() {
 				return "", fmt.Errorf("FORGED_TOOL_EXECUTION_BOUNDARY_REQUIRED: custom forged tool %q (%s) cannot execute arbitrary scripts outside a verified OS execution boundary", spec.Name, spec.Runtime)
 			}
 			runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -438,8 +513,10 @@ func registerForgedToolSpec(m *capabilities.Manager, workspaceDir string, spec f
 				cmd = exec.CommandContext(runCtx, "python", "-c", spec.Script)
 			case "node":
 				cmd = exec.CommandContext(runCtx, "node", "-e", spec.Script)
-			default:
+			case "powershell":
 				cmd = exec.CommandContext(runCtx, "powershell", "-NoProfile", "-NonInteractive", "-Command", spec.Script)
+			default:
+				return "", fmt.Errorf("unsupported custom tool runtime %q; set an explicit runtime", spec.Runtime)
 			}
 			cmd.Dir = workspaceDir
 			cmd.Env = []string{"TTG_TOOL_ARGS=" + string(argsJSON)}
@@ -473,4 +550,35 @@ func registeredSkillCapabilities(m *capabilities.Manager) (tools, toolsets []str
 		}
 	}
 	return tools, toolsets
+}
+
+func externalForgeEnabled() bool {
+	return strings.TrimSpace(os.Getenv("TTG_LIVE_CANARY")) != "1" && strings.TrimSpace(os.Getenv("TTG_ALLOW_UNSANDBOXED_FORGED_TOOLS")) == "1"
+}
+
+func forgeRuntimeHint() string {
+	if !externalForgeEnabled() {
+		return "Only pure Go computation can run here. Other runtimes can be stored but are disabled for execution."
+	}
+	return "Prefer Go for isolated computation. Other runtimes depend on locally available interpreters and execution permissions."
+}
+
+// Preserve the old definition until the replacement has been flushed and closed.
+func saveForgedDefinition(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".forge-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
 }

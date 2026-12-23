@@ -8,6 +8,14 @@ import React, { useState } from 'react';
 import { Copy, Check, ExternalLink } from 'lucide-react';
 import { StandardFileIcon } from '../common/StandardFileIcon';
 
+function stripAgentProtocol(text: string): string {
+  return text
+    .replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '')
+    .replace(/<[｜|]DSML[｜|][\s\S]*?(?:<\/[｜|]DSML[｜|][^>]*>|$)/gi, '')
+    .replace(/<function=[\s\S]*?(?:<\/function>|$)/gi, '')
+    .replace(/<\/?(?:[｜|]DSML[｜|]|tool_call\b|tool\b|function\b|invoke\b)[^>]*>/gi, '');
+}
+
 // [MarkdownMessageProps] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho markdown tin nhắn hội thoại props | Liên kết: frontend/src/components/agent/MarkdownMessage.tsx.
 interface MarkdownMessageProps {
   content: string;
@@ -18,6 +26,7 @@ interface MarkdownMessageProps {
   plain?: boolean;
   emphasizeLead?: boolean;
   allowRemoteImages?: boolean;
+  linkBareFiles?: boolean;
 }
 
 function MarkdownPhoto({src,alt,onOpen}:{src:string;alt:string;onOpen?: (url:string)=>void}) {
@@ -114,17 +123,10 @@ const CodeBlock: React.FC<{ code: string; language: string }> = ({ code, languag
 };
 
 // [MarkdownMessage] Tác dụng: Component/Hàm giao diện xử lý markdown tin nhắn hội thoại | Liên kết: frontend/src/components/agent/MarkdownMessage.tsx.
-export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpenFile, onOpenUrl, sender = 'agent', preserveContent = false, plain = false, emphasizeLead = false, allowRemoteImages = false }) => {
+export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpenFile, onOpenUrl, sender = 'agent', preserveContent = false, plain = false, emphasizeLead = false, allowRemoteImages = false, linkBareFiles = true }) => {
   if (!content) return null;
 
-  // Loại bỏ các thẻ <tool_call>...</tool_call> thô kể cả khi dở dang không có thẻ đóng
-  let raw = content.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, '');
-  raw = raw.replace(/<[｜|]DSML[｜|][\s\S]*?(?:<\/[｜|]DSML[｜|][^>]*>|$)/gi, '');
-  raw = raw.replace(/<function=[\s\S]*?(?:<\/function>|$)/gi, '');
-  raw = raw.replace(/<\/?(?:[｜|]DSML[｜|]|tool_call|tool|function|invoke)[^>]*>/gi, '').trim();
-  if (!raw && (content.includes('tool') || content.includes('DSML') || content.includes('function'))) {
-    return null;
-  }
+  let raw = content;
 
   // Clean scratchpad headers if any, without replacing with hardcoded text
   if (!preserveContent && sender === 'agent' && (raw.includes('Objective') || raw.includes('Work State') || raw.includes('Important Details') || raw.includes('Relevant Files'))) {
@@ -162,16 +164,18 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
   // Parse inline elements (bold, inline code, @filename, URLs, file badges)
   const renderInline = (text: string): React.ReactNode => {
     // Regex matches: @file.ext, `code`, **bold**, [text](url), raw URLs, standalone file.ext
-    const tokenRegex = /(!\[[^\]]*\]\(https?:\/\/[^\s)]+\)|@[a-zA-Z0-9_\-\.\/\\]+\.[a-zA-Z0-9]+|`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^\)]+\)|https?:\/\/[^\s<>"]+|\b[a-zA-Z0-9_\-/\\]+\.(?:py|go|ts|tsx|js|jsx|html|css|json|md|txt|sql|yaml|yml|toml|sh|bat|rs|c|cpp|h|docx|doc|pdf|xlsx|xls|pptx|ppt|csv|zip|rar|7z|png|jpg|jpeg|svg|webp|gif|mp3|mp4|wav)\b)/g;
+    const tokenRegex = /(!?\[[^\]\r\n]*\]\((?:<[^<>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)|@[a-zA-Z0-9_\-\.\/\\]+\.[a-zA-Z0-9]+|`[^`]+`|\*\*[^*]+\*\*|https?:\/\/[^\s<>"]+|\b[a-zA-Z0-9_\-/\\]+\.(?:py|go|ts|tsx|js|jsx|html|css|json|md|txt|sql|yaml|yml|toml|sh|bat|rs|c|cpp|h|docx|doc|pdf|xlsx|xls|pptx|ppt|csv|zip|rar|7z|png|jpg|jpeg|svg|webp|gif|mp3|mp4|wav)\b)/g;
     const parts = text.split(tokenRegex);
 
     return parts.map((part, idx) => {
       if (!part) return null;
 
-      const image = part.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)$/);
+      const image = part.match(/^!\[([^\]]*)\]\((.*)\)$/);
       if (image) {
-        if (allowRemoteImages && image[2].startsWith('https://')) return <MarkdownPhoto key={idx} src={image[2]} alt={image[1]} onOpen={onOpenUrl}/>;
-        return <a key={idx} href={image[2]} style={{overflowWrap:'anywhere'}} onClick={e=>{if(onOpenUrl){e.preventDefault();onOpenUrl(image[2])}}}>{image[1]||'Mở nguồn ảnh'}</a>;
+        const url = image[2].trim().replace(/^<([^<>]+)>$/, '$1');
+        if (!/^https?:\/\/[^\s]+$/i.test(url)) return <React.Fragment key={idx}>{image[1]}</React.Fragment>;
+        if (allowRemoteImages && /^https:\/\//i.test(url)) return <MarkdownPhoto key={idx} src={url} alt={image[1]} onOpen={onOpenUrl}/>;
+        return <a key={idx} href={url} style={{overflowWrap:'anywhere'}} onClick={e=>{if(onOpenUrl){e.preventDefault();onOpenUrl(url)}}}>{image[1]||'Mở nguồn ảnh'}</a>;
       }
 
       // Clickable raw HTTP / HTTPS URLs (e.g. http://localhost:5173/ or https://...)
@@ -245,7 +249,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
       // Inline code `code` (clean and subtle, clickable when referencing a file)
       if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
         const rawCode = part.slice(1, -1).trim();
-        const clickableFile = Boolean(onOpenFile && isFilePath(rawCode));
+        const clickableFile = Boolean(onOpenFile && linkBareFiles && isFilePath(rawCode));
         return (
           <code
             key={idx}
@@ -275,7 +279,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
       }
 
       // Standalone filename match without backticks (only in agent responses, clean plain link with no pill border)
-      if (sender === 'agent' && !plain && isFilePath(part.trim())) {
+      if (sender === 'agent' && !plain && linkBareFiles && isFilePath(part.trim())) {
         const cleanFile = part.trim();
         return (
           <span
@@ -313,11 +317,13 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
       const linkMatch = part.match(/^\[(.*?)\]\((.*?)\)$/);
       if (linkMatch) {
         const label = linkMatch[1];
-        const target = linkMatch[2];
-        const isFile =
+        const target = linkMatch[2].trim().replace(/^<([^<>]+)>$/, '$1');
+        const isWeb = /^https?:\/\//i.test(target);
+        const isFile = !isWeb && (
           target.startsWith('file://') ||
           isFilePath(target.replace(/^file:\/\/\/?/, '').split('#')[0]) ||
-          isFilePath(label);
+          (linkBareFiles && !target && isFilePath(label))
+        );
 
         if (isFile) {
           const cleanPath = target.replace(/^file:\/\/\/?/, '').split('#')[0] || label;
@@ -346,7 +352,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
           );
         }
 
-        if (!/^https?:\/\//i.test(target)) return <React.Fragment key={idx}>{label}</React.Fragment>;
+        if (!isWeb) return <React.Fragment key={idx}>{label}</React.Fragment>;
 
         return (
           <a
@@ -393,14 +399,15 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
   };
 
   // Split content by code blocks ```lang ... ```
-  const codeBlockRegex = /```([a-zA-Z0-9_\-\+]*)\r?\n([\s\S]*?)```/g;
+  const codeBlockRegex = /^```([a-zA-Z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)(?:^```[ \t]*(?=\r?$)|(?![\s\S]))/gm;
   const elements: React.ReactNode[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let leadEmphasized = false;
 
   const processTextBlocks = (text: string, keyPrefix: string) => {
-    const lines = text.split('\n');
+    const prose = sender === 'agent' ? stripAgentProtocol(text) : text;
+    const lines = prose.split(/\r?\n/);
     const nodes: React.ReactNode[] = [];
     let currentParagraph: string[] = [];
 
@@ -533,7 +540,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
           let s = rowStr.trim();
           if (s.startsWith('|')) s = s.slice(1);
           if (s.endsWith('|')) s = s.slice(0, -1);
-          return s.split('|').map((c) => c.trim());
+          return s.split(/(?<!\\)\|/).map(c => c.replace(/\\\|/g, '|').trim());
         };
 
         const headers = parseCells(headerRow);
@@ -634,7 +641,7 @@ export const MarkdownMessage: React.FC<MarkdownMessageProps> = ({ content, onOpe
             <span style={{ color: '#71717a', flexShrink: 0, userSelect: 'none' }}>
               {listMatch[1].endsWith('.') ? listMatch[1] : '•'}
             </span>
-            <div style={{ flex: 1 }}>{renderInline(listMatch[2])}</div>
+            <div style={{ flex: 1, minWidth: 0 }}>{renderInline(listMatch[2])}</div>
           </div>
         );
         continue;

@@ -142,6 +142,21 @@ func (q *Window) SelectTargetLocked(target string) {
 		q.Text = ""
 	}
 	q.Suppressed = false
+	q.focusPromptLocked()
+}
+
+// Keep the renderer and the response handler bound to the same request.
+func (q *Window) focusPromptLocked() {
+	if q.Pending != nil && q.Pending.Session == q.Session {
+		return
+	}
+	for k, p := range q.Prompts {
+		if p.Session == q.Session {
+			q.Pending = p
+			q.PromptKey = k
+			return
+		}
+	}
 }
 
 // [Window.KeepOpen] Tác dụng: Xử lý nghiệp vụ keep open | Tệp: internal/assistant/quickbar/window.go.
@@ -304,12 +319,13 @@ func (q *Window) Observe(e agent.AgentEvent) {
 	case "ask_question", "approval_required":
 		raw, _ := json.Marshal(e.Payload)
 		var in struct {
-			RequestID string   `json:"requestId"`
-			Question  string   `json:"question"`
-			Options   []string `json:"options"`
-			Reason    string   `json:"reason"`
-			Tool      string   `json:"toolName"`
-			Args      any      `json:"arguments"`
+			RequestID  string   `json:"requestId"`
+			QuestionID string   `json:"questionId"`
+			Question   string   `json:"question"`
+			Options    []string `json:"options"`
+			Reason     string   `json:"reason"`
+			Tool       string   `json:"toolName"`
+			Args       any      `json:"arguments"`
 		}
 		_ = json.Unmarshal(raw, &in)
 		text := in.Question
@@ -322,6 +338,8 @@ func (q *Window) Observe(e agent.AgentEvent) {
 		kind := "question"
 		if e.Type == "approval_required" {
 			kind = "approval"
+		} else {
+			in.RequestID = in.QuestionID
 		}
 		args := ""
 		if in.Args != nil {
@@ -341,11 +359,12 @@ func (q *Window) Observe(e agent.AgentEvent) {
 	case "question_resolved", "approval_resolved":
 		raw, _ := json.Marshal(e.Payload)
 		var resolved struct {
-			ID string `json:"requestId"`
+			ID         string `json:"requestId"`
+			QuestionID string `json:"questionId"`
 		}
 		_ = json.Unmarshal(raw, &resolved)
 		for key, p := range q.Prompts {
-			if p.Session == e.SessionID && ((e.Type == "question_resolved" && p.Kind == "question") || (e.Type == "approval_resolved" && p.Kind == "approval" && (resolved.ID == "" || resolved.ID == p.ID))) {
+			if p.Session == e.SessionID && ((e.Type == "question_resolved" && p.Kind == "question" && (resolved.QuestionID == "" || p.ID == resolved.QuestionID)) || (e.Type == "approval_resolved" && p.Kind == "approval" && (resolved.ID == "" || resolved.ID == p.ID))) {
 				delete(q.Prompts, key)
 				delete(q.Dismissed, key)
 			}
@@ -370,6 +389,7 @@ func (q *Window) Observe(e agent.AgentEvent) {
 			}
 		}
 	}
+	q.focusPromptLocked()
 	q.TrimViewsLocked()
 	q.Mu.Unlock()
 	if changed {

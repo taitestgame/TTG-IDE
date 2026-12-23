@@ -68,6 +68,7 @@ type modelCallbacks struct {
 	ActiveSessionID  string
 	FallbackFilePath []string
 	Logical          *modelLogicalCallState
+	ProbeHeaders     func() // A readiness probe measures headers and makes one HTTP attempt.
 }
 
 func resolveCallerRoleForUsage(usageAttr UsageAttribution, sessionID string) string {
@@ -1088,12 +1089,16 @@ func (a *modelHTTPAttempt) ensureFinalizedOnAbandonedBody() {
 func (a *modelHTTPAttempt) FinishHTTPError(statusCode int, rawErrBody []byte, retryAfter time.Duration, rateLimited bool, quotaExhausted bool) {
 	_ = a.closeRawBody()
 	a.finalizeOnce.Do(func() {
+		if a.resp != nil {
+			headerDelay, _ := parseRateLimitDetails(nil, a.resp.Header.Get("Retry-After"))
+			retryAfter = max(retryAfter, headerDelay)
+		}
 		if quotaExhausted {
 			globalProviderLimiter.ObserveDailyQuotaExhaustedScope(a.scope, retryAfter, strings.TrimSpace(string(rawErrBody)))
 		} else if rateLimited || statusCode == http.StatusTooManyRequests {
 			globalProviderLimiter.ObserveRateLimitScope(a.scope, retryAfter)
 		} else if statusCode == http.StatusServiceUnavailable || statusCode == http.StatusBadGateway || statusCode == http.StatusGatewayTimeout {
-			globalProviderLimiter.ObserveRateLimitScope(a.scope, 3*time.Second)
+			globalProviderLimiter.ObserveRateLimitScope(a.scope, max(retryAfter, 3*time.Second))
 		}
 		provID := ""
 		if a.resp != nil {
@@ -1259,6 +1264,10 @@ func doTrackedModelAttempt(
 	if _, ok := NormalizeQuotaScopeMode(cfg.QuotaScopeMode); !ok {
 		return nil, nil, fmt.Errorf("INVALID_QUOTA_SCOPE_MODE: unsupported quota scope mode %q", cfg.QuotaScopeMode)
 	}
+	attempts, _ := ctx.Value(providerStepKey{}).(*providerStep)
+	if attempts.full() {
+		return nil, nil, errProviderStepFull
+	}
 	logical := ensureModelLogicalCallState(ctx, sessionID, cfg, callbacks)
 	estInput, estOutput, estReasoning, reserveTokens := estimateWireAttemptBudget(cfg, payload, imageCount, outputLimit)
 
@@ -1312,6 +1321,16 @@ func doTrackedModelAttempt(
 	}
 
 	req, reqErr := buildRequest(attemptCtx)
+	if reqErr == nil && attempts != nil {
+		n := attempts.count.Add(1)
+		if n > maxStepAttempts {
+			reqErr = errProviderStepFull
+		} else {
+			if callbacks != nil {
+				callbacks.emit("provider_attempt", sessionID, map[string]any{"model": cfg.Model, "attempt": n, "limit": maxStepAttempts})
+			}
+		}
+	}
 	if reqErr != nil {
 		if resID != "" && logical.acc != nil {
 			logical.acc.ReleaseReservation(resID)
@@ -1770,7 +1789,10 @@ func callAnthropicMessages(ctx context.Context, sessionID string, cfg AgentRunti
 			if len(cfg.FallbackModels) > 0 || attempt == 2 || ctx.Err() != nil {
 				break
 			}
-			delay := 750 * time.Millisecond * time.Duration(1<<attempt)
+			delay := providerBackoff(attempt, 750*time.Millisecond)
+			if !roomForProviderRetry(ctx, delay) {
+				return nil, err
+			}
 			callbacks.emit("status", sessionID, fmt.Sprintf("Anthropic is temporarily unavailable; retrying in %s (%d/2).", delay, attempt+1))
 			select {
 			case <-ctx.Done():
@@ -1786,7 +1808,7 @@ func callAnthropicMessages(ctx context.Context, sessionID string, cfg AgentRunti
 			curAttempt.FinishHTTPError(resp.StatusCode, responseBody, delay, true, daily)
 			resp = nil
 			curAttempt = nil
-			if daily || len(cfg.FallbackModels) > 0 || attempt == 2 || delay <= 0 || delay > time.Minute {
+			if !roomForProviderRetry(ctx, delay) || daily || len(cfg.FallbackModels) > 0 || attempt == 2 || delay <= 0 || delay > time.Minute {
 				return nil, &providerRateLimitError{
 					message:    fmt.Sprintf("Anthropic rate-limited the request (HTTP 429): %s", strings.TrimSpace(providerMessage)),
 					retryAfter: delay,
@@ -1802,14 +1824,17 @@ func callAnthropicMessages(ctx context.Context, sessionID string, cfg AgentRunti
 		}
 		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
 			responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			delay, serverDelay := responseBackoff(resp, attempt)
 			curAttempt.FinishHTTPError(resp.StatusCode, responseBody, 0, false, false)
 			status := resp.StatusCode
 			resp = nil
 			curAttempt = nil
-			if len(cfg.FallbackModels) > 0 || attempt == 2 || ctx.Err() != nil {
-				return nil, parseProviderErrorFromBody("Anthropic Messages API", status, responseBody)
+			if !roomForProviderRetry(ctx, delay) || len(cfg.FallbackModels) > 0 || attempt >= 2 {
+				upstream := parseProviderErrorFromBody("Anthropic Messages API", status, responseBody)
+				upstream.RetryAfter = max(upstream.RetryAfter, serverDelay)
+				return nil, upstream
 			}
-			delay := 750 * time.Millisecond * time.Duration(1<<attempt)
+
 			callbacks.emit("status", sessionID, fmt.Sprintf("Anthropic is temporarily unavailable; retrying in %s (%d/2).", delay, attempt+1))
 			select {
 			case <-ctx.Done():
@@ -2409,7 +2434,7 @@ func callGeminiNative(ctx context.Context, sessionID string, cfg AgentRuntimeCon
 			curAttempt.FinishHTTPError(resp.StatusCode, errBody, delay, true, daily)
 			resp = nil
 			curAttempt = nil
-			if daily || len(cfg.FallbackModels) > 0 || retries >= 2 || delay <= 0 || delay > time.Minute || retryWaited+delay > 2*time.Minute {
+			if !roomForProviderRetry(ctx, delay) || daily || len(cfg.FallbackModels) > 0 || retries >= 2 || delay <= 0 || delay > time.Minute || retryWaited+delay > 2*time.Minute {
 				return nil, &providerRateLimitError{
 					message:    fmt.Sprintf("Gemini rate-limited the request (HTTP 429): %s", strings.TrimSpace(providerMessage)),
 					retryAfter: delay,
@@ -2426,14 +2451,17 @@ func callGeminiNative(ctx context.Context, sessionID string, cfg AgentRuntimeCon
 		}
 		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			delay, serverDelay := responseBackoff(resp, retries)
 			curAttempt.FinishHTTPError(resp.StatusCode, errBody, 0, false, false)
 			status := resp.StatusCode
 			resp = nil
 			curAttempt = nil
-			if len(cfg.FallbackModels) > 0 || retries >= 2 || ctx.Err() != nil {
-				return nil, parseProviderErrorFromBody("Gemini API", status, errBody)
+			if !roomForProviderRetry(ctx, delay) || len(cfg.FallbackModels) > 0 || retries >= 2 {
+				upstream := parseProviderErrorFromBody("Gemini API", status, errBody)
+				upstream.RetryAfter = max(upstream.RetryAfter, serverDelay)
+				return nil, upstream
 			}
-			delay := 750 * time.Millisecond * time.Duration(1<<retries)
+
 			callbacks.emit("status", sessionID, fmt.Sprintf("Gemini is temporarily unavailable; retrying in %s (%d/2).", delay, retries+1))
 			select {
 			case <-ctx.Done():
@@ -3210,6 +3238,9 @@ func callOpenAIResponses(ctx context.Context, cfg AgentRuntimeConfig, sessionID 
 	var rateLimits *ModelRateLimitState
 	for retries := 0; retries < 3; retries++ {
 		curAttempt, resp, err = doTrackedModelAttempt(ctx, cfg, "openai-responses", sessionID, &callbacks, endpoint, data, imgCount, outputLimit, buildReq)
+		if callbacks.ProbeHeaders != nil {
+			callbacks.ProbeHeaders()
+		}
 		if err != nil {
 			if strings.Contains(err.Error(), "GLOBAL_TOKEN_BUDGET_EXCEEDED") || strings.Contains(err.Error(), "LOCAL_ONLY_BLOCKED") || isRedirectPolicyBlockError(err) || errors.Is(err, ErrProviderDailyQuotaExhausted) || isProviderPhaseTimeout(err) || modelRequestGuardFromContext(ctx) != nil {
 				return nil, err
@@ -3226,7 +3257,7 @@ func callOpenAIResponses(ctx context.Context, cfg AgentRuntimeConfig, sessionID 
 			curAttempt.FinishHTTPError(resp.StatusCode, responseBody, retryAfter, true, daily)
 			resp = nil
 			curAttempt = nil
-			if daily || len(cfg.FallbackModels) > 0 || retries >= 2 || retryAfter <= 0 || retryAfter > time.Minute {
+			if !roomForProviderRetry(ctx, retryAfter) || callbacks.ProbeHeaders != nil || daily || len(cfg.FallbackModels) > 0 || retries >= 2 || retryAfter <= 0 || retryAfter > time.Minute {
 				return nil, &providerRateLimitError{message: fmt.Sprintf("OpenAI Responses rate limited the request: %s", message), retryAfter: retryAfter}
 			}
 			callbacks.emit("status", sessionID, fmt.Sprintf("OpenAI Responses rate-limited the request; retrying in %s (%d/2).", formatRetryDelay(retryAfter), retries+1))
@@ -3239,12 +3270,13 @@ func callOpenAIResponses(ctx context.Context, cfg AgentRuntimeConfig, sessionID 
 		}
 		if resp.StatusCode >= 400 {
 			responseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+			delay, serverDelay := responseBackoff(resp, retries)
 			curAttempt.FinishHTTPError(resp.StatusCode, responseBody, 0, false, false)
 			status := resp.StatusCode
 			resp = nil
 			curAttempt = nil
-			if (status == http.StatusRequestTimeout || status >= 500) && len(cfg.FallbackModels) == 0 && retries < 2 && ctx.Err() == nil {
-				delay := 750 * time.Millisecond * time.Duration(1<<retries)
+			if roomForProviderRetry(ctx, delay) && callbacks.ProbeHeaders == nil && (status == http.StatusRequestTimeout || status >= 500) && len(cfg.FallbackModels) == 0 && retries < 2 && ctx.Err() == nil {
+
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
@@ -3252,7 +3284,9 @@ func callOpenAIResponses(ctx context.Context, cfg AgentRuntimeConfig, sessionID 
 				}
 				continue
 			}
-			return nil, parseProviderErrorFromBody("OpenAI Responses", status, responseBody)
+			upstream := parseProviderErrorFromBody("OpenAI Responses", status, responseBody)
+			upstream.RetryAfter = max(upstream.RetryAfter, serverDelay)
+			return nil, upstream
 		}
 		break
 	}
@@ -5030,6 +5064,9 @@ func classifyModelError(err error) modelErrorClass {
 			return modelErrorClass{compact: true, label: "context window"}
 		}
 		switch {
+		case provErr.HTTPStatus == http.StatusForbidden &&
+			provErr.Provider == "OpenAI Responses" && statusUpper == "PERMISSION_ERROR":
+			return modelErrorClass{permanent: true, label: "provider permission denied"}
 		case provErr.HTTPStatus == http.StatusBadRequest || statusUpper == "INVALID_ARGUMENT" || statusUpper == "INVALID_REQUEST_ERROR":
 			return modelErrorClass{permanent: true, label: "invalid request"}
 		case provErr.HTTPStatus == http.StatusUnauthorized || provErr.HTTPStatus == http.StatusForbidden ||
@@ -5462,7 +5499,7 @@ func (h *AgentRuntime) callModelWithRecoveryRoute(
 		}
 		var delay time.Duration
 		if transientRetries < 2 {
-			delay = 500 * time.Millisecond * time.Duration(1<<transientRetries)
+			delay = providerBackoff(transientRetries, 500*time.Millisecond)
 			transientRetries++
 			h.emit("status", sessionID, "The AI provider had a temporary error; retrying in "+delay.String()+".")
 		} else {
@@ -5520,37 +5557,22 @@ func ProbeModelInference(ctx context.Context, cfg AgentRuntimeConfig, acc *Usage
 	if acc == nil {
 		acc = defaultProbeUsageAccumulator
 	}
-	endpoint, err := openAICompatibleEndpoint(cfg)
-	if err != nil {
-		res.Error = err.Error()
-		return res
-	}
 	const maxTok = 128
-	payloadMap := map[string]any{
-		"model": cfg.Model,
-		"messages": []map[string]any{
-			{"role": "user", "content": "Call tool ping_check with value 'ok'."},
-		},
-		"tools": []map[string]any{{
-			"type": "function",
-			"function": map[string]any{
-				"name":        "ping_check",
-				"description": "Echo ping",
-				"parameters": map[string]any{
-					"type":       "object",
-					"properties": map[string]any{"value": map[string]any{"type": "string"}},
-					"required":   []string{"value"},
-				},
+	messages := []map[string]any{
+		{"role": "user", "content": "Call tool ping_check with value 'ok'."},
+	}
+	tools := []map[string]any{{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "ping_check",
+			"description": "Echo ping",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"value": map[string]any{"type": "string"}},
+				"required":   []string{"value"},
 			},
-		}},
-		"max_tokens": maxTok,
-		"stream":     false,
-	}
-	body, err := json.Marshal(payloadMap)
-	if err != nil {
-		res.Error = err.Error()
-		return res
-	}
+		},
+	}}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -5572,6 +5594,39 @@ func ProbeModelInference(ctx context.Context, cfg AgentRuntimeConfig, acc *Usage
 	}
 
 	t0 := time.Now()
+	if (openAIResponsesProvider{}).Supports(cfg) {
+		cfg.MaxOutputTokens = maxTok
+		callbacks.ProbeHeaders = func() { res.TTFTMs = time.Since(t0).Milliseconds() }
+		out, err := callOpenAIResponses(probeCtx, cfg, sessionID, messages, tools, false, callbacks)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		res.Reachable = true
+		for _, call := range out.ToolCalls {
+			if call.Name == "ping_check" {
+				res.SupportsTools = true
+				break
+			}
+		}
+		if usage := out.Usage; usage != nil && usage.UsageProvided {
+			res.SupportsUsage = true
+			res.PromptTokens, res.CompletionTokens, res.TotalTokens = usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens
+		}
+		return res
+	}
+	endpoint, err := openAICompatibleEndpoint(cfg)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	body, err := json.Marshal(map[string]any{
+		"model": cfg.Model, "messages": messages, "tools": tools, "max_tokens": maxTok, "stream": false,
+	})
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
 	attempt, resp, doErr := doTrackedModelAttempt(probeCtx, cfg, "openai-compatible", sessionID, &callbacks, endpoint, body, 0, maxTok, func(reqCtx context.Context) (*http.Request, error) {
 		req, rErr := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if rErr != nil {

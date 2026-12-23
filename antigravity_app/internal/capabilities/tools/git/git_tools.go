@@ -32,7 +32,6 @@ func runGitRunner(ctx context.Context, workspaceRoot string, args ...string) (st
 func RegisterGitTools(m *capabilities.Manager, workspaceRoot string) {
 	RegisterGitActionTool(m, workspaceRoot)
 	m.RegisterAlias("git_status", "git_action")
-	m.RegisterAlias("git_status", "git_action")
 	m.RegisterAlias("git_diff", "git_action")
 	m.RegisterAlias("git_commit", "git_action")
 }
@@ -56,17 +55,7 @@ func RegisterGitActionTool(m *capabilities.Manager, workspaceRoot string) {
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			action, _ := args["action"].(string)
-			if action == "" {
-				if msg, _ := args["message"].(string); msg != "" {
-					action = "commit"
-				} else if f, _ := args["file"].(string); f != "" {
-					action = "diff"
-				} else {
-					action = "status"
-				}
-			}
-
-			switch strings.ToLower(action) {
+			switch strings.ToLower(strings.TrimSpace(action)) {
 			case "status":
 				out, err := runGitRunner(ctx, workspaceRoot, "status", "--short", "--", ".", ":!.ttgide")
 				if err != nil {
@@ -78,11 +67,9 @@ func RegisterGitActionTool(m *capabilities.Manager, workspaceRoot string) {
 				return out, nil
 
 			case "diff":
-				cmdArgs := []string{"diff"}
+				cmdArgs := []string{"diff", "--", ".", ":!.ttgide"}
 				if f, ok := args["file"].(string); ok && f != "" {
-					cmdArgs = append(cmdArgs, f)
-				} else {
-					cmdArgs = append(cmdArgs, "--", ".", ":!.ttgide")
+					cmdArgs = []string{"--literal-pathspecs", "diff", "--", f}
 				}
 				out, err := runGitRunner(ctx, workspaceRoot, cmdArgs...)
 				if err != nil {
@@ -98,10 +85,12 @@ func RegisterGitActionTool(m *capabilities.Manager, workspaceRoot string) {
 				if msg == "" {
 					return "", fmt.Errorf("missing commit message ('message')")
 				}
-				if _, err := runGitRunner(ctx, workspaceRoot, "add", "-A", "--", ".", ":!.ttgide"); err != nil {
-					return "", fmt.Errorf("git add failed: %w", err)
+				if capabilities.IsNativeUserAction(ctx) {
+					if _, err := runGitRunner(ctx, workspaceRoot, "add", "-A", "--", ".", ":!.ttgide"); err != nil {
+						return "", fmt.Errorf("git add failed: %w", err)
+					}
+					_, _ = runGitRunner(ctx, workspaceRoot, "reset", "-q", "--", ".ttgide")
 				}
-				_, _ = runGitRunner(ctx, workspaceRoot, "reset", "-q", "--", ".ttgide")
 				return runGitRunner(ctx, workspaceRoot, "commit", "-m", msg)
 
 			case "log":

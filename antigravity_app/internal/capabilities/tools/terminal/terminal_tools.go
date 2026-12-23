@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -474,6 +475,25 @@ func resolveAuthorizedScriptPath(workspaceRoot, targetCwd, scratchDir, rawScript
 	return "", fmt.Errorf("script %q not found inside authorized workspace", rawScript)
 }
 
+// Keep the interpreter name for policy classification before execution.
+func pythonCommand(preferred string, lookup func(string) (string, error)) (string, error) {
+	candidates := []string{"python", "python3"}
+	if runtime.GOOS != "windows" {
+		candidates[0], candidates[1] = candidates[1], candidates[0]
+	}
+	if preferred == "python" || preferred == "python3" {
+		if candidates[0] != preferred {
+			candidates[0], candidates[1] = candidates[1], candidates[0]
+		}
+	}
+	for _, name := range candidates {
+		if path, err := lookup(name); err == nil && filepath.IsAbs(path) {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("Python not found on PATH (checked %s)", strings.Join(candidates, ", "))
+}
+
 func buildDirectScriptArgv(interpreter, scriptPath string, scriptArgs []string) ([]string, error) {
 	interp := strings.ToLower(strings.TrimSpace(interpreter))
 	ext := strings.ToLower(filepath.Ext(scriptPath))
@@ -491,13 +511,12 @@ func buildDirectScriptArgv(interpreter, scriptPath string, scriptArgs []string) 
 	}
 	switch interp {
 	case "python", "python3", "py":
-		exe := "python"
-		if _, err := exec.LookPath("python"); err != nil {
-			if _, err3 := exec.LookPath("python3"); err3 == nil {
-				exe = "python3"
-			} else if _, errPy := exec.LookPath("py"); errPy == nil {
-				exe = "py"
+		exe, err := pythonCommand(strings.ToLower(strings.TrimSpace(interpreter)), exec.LookPath)
+		if err != nil {
+			if _, launcherErr := exec.LookPath("py"); launcherErr != nil {
+				return nil, err
 			}
+			exe = "py"
 		}
 		argv := make([]string, 0, 2+len(scriptArgs))
 		argv = append(argv, exe, scriptPath)
@@ -1255,7 +1274,6 @@ func diffCommandSideEffectRoots(before map[string]fileStamp, roots ...string) ma
 // RegisterRunCommandTool dang ky rieng cong cu run_command
 // [RegisterRunCommandTool] Tác dụng: Đăng ký năng lực / công cụ run lệnh thực thi công cụ (Tool Call) | Gọi tới: m.Register, isBroadProcessTermination, bufferPowerShellSelectFirst, fsTools.ResolvePath, os.Stat, info.IsDir, ctx.Err, reserveTaskSlot, context.WithCancel, newTaskID, newTaskOutputCapture, cancel, releaseTaskSlot, exec.LookPath, exec.CommandContext, environmentWithDefault, capabilities.HideWindow, cmd.StdinPipe, outputCapture.Finalize, cmd.Start, stdinPipe.Close, addTask, truncateOutput, taskOutputNotice, killTaskProcess, m.RegisterAlias.
 func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
-	var startedCmdOps sync.Map // operationID -> true once OS process cmd.Start() is attempted
 
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
@@ -1266,27 +1284,45 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"command":     map[string]any{"type": "string", "description": "Shell command to execute (optional when script_path is provided)."},
-					"script_path": map[string]any{"type": "string", "description": "Optional path/filename of a .py, .js, .mjs, .cjs, or .ps1 script in the project or scratch workspace to run directly without shell escaping."},
-					"script_args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional argv arguments passed directly to script_path without shell quoting."},
-					"interpreter": map[string]any{"type": "string", "description": "Optional interpreter override (python, node, powershell) when using script_path."},
-					"shell":       map[string]any{"type": "string", "description": "Optional explicit shell override when executing command (powershell, pwsh, cmd, sh, bash)."},
-					"wait_ms":     map[string]any{"type": "integer", "minimum": 1, "maximum": 120000, "description": "How long to wait before returning a background task ID. Defaults to 35 seconds, or up to 120 seconds for long commands."},
-					"cwd":         map[string]any{"type": "string", "description": "Optional working directory inside the authorized workspace ('project', 'scratch', or a relative/absolute path inside workspace)."},
+					"command":         map[string]any{"type": "string", "description": "Shell command to execute (optional when script_path is provided)."},
+					"script_path":     map[string]any{"type": "string", "description": "Optional path/filename of a .py, .js, .mjs, .cjs, or .ps1 script in the project or scratch workspace to run directly without shell escaping."},
+					"script_args":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional argv arguments passed directly to script_path without shell quoting."},
+					"interpreter":     map[string]any{"type": "string", "description": "Optional interpreter override (python, node, powershell) when using script_path."},
+					"shell":           map[string]any{"type": "string", "description": "Optional shell override (powershell, pwsh, cmd, sh, bash). Windows defaults to PowerShell when available. Use an executable name such as curl.exe for native CLI arguments when a PowerShell alias shadows the command, or use the cmdlet’s own syntax."},
+					"wait_ms":         map[string]any{"type": "integer", "minimum": 1, "maximum": 120000, "description": "How long to wait before returning a background task ID. Defaults to 35 seconds, or up to 120 seconds for long commands."},
+					"cwd":             map[string]any{"type": "string", "description": "Use an existing workspace-relative directory or . for the root. project is a standalone alias, not a prefix. scratch requires provisioned scratch storage."},
+					"venv":            map[string]any{"type": "string", "description": "Optional workspace-relative virtualenv for offline Python execution. Its dependencies are staged read-only."},
+					"interactive_pty": map[string]any{"type": "boolean", "description": "Windows Trusted Developer only. Set command to powershell, then use manage_task pty_input, logs, status or kill with the returned task ID."},
+					"code_navigation": map[string]any{"type": "object", "description": "Trusted Developer only. Navigate Go, Python, JS, JSX, TS and TSX across files. Inspect combines definition, references and hover. Positions are 1-based UTF-16. Omit command, shell and script_path.",
+						"properties": map[string]any{
+							"action": map[string]any{"type": "string", "enum": []string{"definition", "references", "implementation", "hover", "inspect", "document_symbols"}},
+							"path":   map[string]any{"type": "string"},
+							"line":   map[string]any{"type": "integer", "minimum": 1},
+							"column": map[string]any{"type": "integer", "minimum": 1},
+						}, "required": []string{"action", "path"}, "additionalProperties": false,
+					},
+					"go_lsp": map[string]any{"type": "object", "description": "Trusted Developer only. Query installed gopls for Go definition or references across files. Omit command, shell and script_path.",
+						"properties": map[string]any{
+							"action": map[string]any{"type": "string", "enum": []string{"definition", "references"}},
+							"path":   map[string]any{"type": "string"},
+							"line":   map[string]any{"type": "integer", "minimum": 1},
+							"column": map[string]any{"type": "integer", "minimum": 1},
+						}, "required": []string{"action", "path", "line", "column"}, "additionalProperties": false,
+					},
 				},
 			},
 		},
-		Reconciler: func(ctx context.Context, opID string, args map[string]any) (bool, string, error) {
-			if strings.TrimSpace(opID) == "" {
-				return false, "", fmt.Errorf("missing operation identity for run_command reconciliation")
+		Handler: func(ctx context.Context, args map[string]any) (_ string, runErr error) {
+			launchPassed := false
+			defer func() {
+				if runErr != nil && !launchPassed {
+					recordTerminalLaunchRefusal(ctx)
+				}
+			}()
+			developerGrant, trustedDeveloper := capabilities.DeveloperExecutionFor(ctx, workspaceRoot)
+			if trustedDeveloper && (!capabilities.DeveloperCommandAdmitted(ctx) || developerGrant.Life.Err() != nil) {
+				return "", fmt.Errorf("Trusted Developer command requires active workspace write and command permissions")
 			}
-			// Only prove OutcomeNoEffect when validation/path/policy rejected the call BEFORE cmd.Start().
-			if _, started := startedCmdOps.Load(opID); !started {
-				return false, "", nil
-			}
-			return false, "", fmt.Errorf("OS process was already started for run_command operation %s; side effects cannot be proven absent", opID)
-		},
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
 			scratchDir, _ := args["_scratch_dir"].(string)
 			assistantSandboxOnly, _ := args["_assistant_sandbox_only"].(bool)
 			scriptPathArg, _ := args["script_path"].(string)
@@ -1296,6 +1332,28 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			shellArg, _ := args["shell"].(string)
 
 			cmdStr, _ := args["command"].(string)
+			lspQuery, legacyLSP := args["go_lsp"].(map[string]any)
+			navigation, useNavigation := args["code_navigation"].(map[string]any)
+			useLSP := legacyLSP || useNavigation
+			interactivePTY, _ := args["interactive_pty"].(bool)
+			if useLSP {
+				if !trustedDeveloper {
+					return "", fmt.Errorf("EXECUTION_BOUNDARY_BLOCKED: code navigation requires an active Trusted Developer grant")
+				}
+				if legacyLSP && useNavigation || cmdStr != "" || interactivePTY || scriptPathArg != "" || strings.TrimSpace(shellArg) != "" {
+					return "", fmt.Errorf("choose one navigation adapter, without shell, interactive_pty, command or script_path")
+				}
+				cmdStr = "gopls"
+			}
+			if interactivePTY {
+				if !trustedDeveloper {
+					return "", fmt.Errorf("EXECUTION_BOUNDARY_BLOCKED: agent PTY requires an active Trusted Developer grant")
+				}
+				if runtime.GOOS != "windows" || !strings.EqualFold(strings.TrimSpace(cmdStr), "powershell") ||
+					scriptPathArg != "" || strings.TrimSpace(shellArg) != "" {
+					return "", fmt.Errorf("agent PTY requires Windows and command powershell, without script_path or shell")
+				}
+			}
 			if cmdStr == "" {
 				for _, k := range []string{"CommandLine", "commandLine", "cmd", "command_line", "script"} {
 					if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
@@ -1333,6 +1391,9 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			}
 
 			waitMs := 35000
+			if useLSP {
+				waitMs = 8000
+			}
 			lowerCmdStr := strings.ToLower(cmdStr)
 			if strings.Contains(lowerCmdStr, "pip install") || strings.Contains(lowerCmdStr, "npm install") ||
 				strings.Contains(lowerCmdStr, "npm i") || strings.Contains(lowerCmdStr, "yarn") ||
@@ -1348,6 +1409,9 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				} else {
 					waitMs = int(w)
 				}
+			}
+			if interactivePTY {
+				waitMs = 100
 			}
 
 			targetCwd := workspaceRoot
@@ -1374,7 +1438,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				}
 				info, err := os.Stat(resolved)
 				if err != nil {
-					return "", fmt.Errorf("cannot use command working directory %q: %w", cwdArg, err)
+					return "", fmt.Errorf("cannot use command working directory %q: %w. List the workspace root and retry with an existing relative path. Do not invent project/ or scratch/ prefixes", cwdArg, err)
 				}
 				if !info.IsDir() {
 					return "", fmt.Errorf("command working directory %q is not a directory", cwdArg)
@@ -1382,14 +1446,12 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				targetCwd = resolved
 			}
 			managedArgv, managedEnv, managedRoot, typedProcess := capabilities.ManagedProcessFromContext(ctx)
-			if runtime.GOOS == "windows" && !typedProcess && scriptPathArg == "" {
+			if runtime.GOOS == "windows" && !typedProcess && scriptPathArg == "" && !trustedDeveloper {
 				shell := strings.ToLower(strings.TrimSpace(shellArg))
 				if shell == "" || shell == "powershell" || shell == "pwsh" {
 					if probes := parseToolchainVersionCommands(cmdStr); len(probes) != 0 {
 						return runToolchainVersions(ctx, workspaceRoot, cmdStr, probes, time.Duration(waitMs)*time.Millisecond, func() {
-							if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
-								startedCmdOps.Store(meta.OperationID, true)
-							}
+							launchPassed = true
 						})
 					}
 				}
@@ -1397,7 +1459,24 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 
 			var directArgv []string
 			var ps1UTF8Env map[string]string
-			if scriptPathArg != "" {
+			if useLSP {
+				var err error
+				if useNavigation {
+					directArgv, err = codeNavigationArgs(workspaceRoot, navigation, args)
+					cmdStr = "code_navigation"
+				} else {
+					directArgv, err = goLanguageServerArgs(workspaceRoot, lspQuery, args)
+					if err == nil {
+						cmdStr = "gopls " + strings.Join(directArgv[1:], " ")
+					}
+				}
+				if err != nil {
+					return "", err
+				}
+				if typedProcess {
+					return "", fmt.Errorf("host-pinned processes cannot use code navigation")
+				}
+			} else if scriptPathArg != "" {
 				resolvedScript, err := resolveAuthorizedScriptPath(workspaceRoot, targetCwd, scratchDir, scriptPathArg)
 				if err != nil {
 					return "", err
@@ -1446,19 +1525,57 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				}
 			}
 
+			explicitVenv, _ := args["venv"].(string)
+			_, projectReadOnly := capabilities.ReadOnlyProjectBoundaryFromContext(ctx)
+			strictBoundaryPolicy := capabilities.IsStrictExecutionBoundaryEnforced(ctx) || strings.TrimSpace(os.Getenv("TTG_LIVE_CANARY")) == "1"
+			var pythonSandbox bool
+			var pythonVenv string
+			if runtime.GOOS == "windows" && !typedProcess && !trustedDeveloper && strings.TrimSpace(shellArg) == "" && (strictBoundaryPolicy || projectReadOnly || explicitVenv != "") {
+				candidate := directArgv
+				if len(candidate) == 0 {
+					tokens, hasMeta := splitCommandTokens(cmdStr)
+					if !hasMeta {
+						candidate = tokens
+					}
+				}
+				if len(candidate) > 0 && (strings.EqualFold(candidate[0], "python") || strings.EqualFold(candidate[0], "python.exe") || strings.EqualFold(candidate[0], "python3")) {
+					pythonSandbox = true
+					var policyErr error
+					pythonVenv, policyErr = resolveOfflinePythonVenv(workspaceRoot, targetCwd, explicitVenv)
+					if policyErr == nil {
+						var exe string
+						exe, policyErr = exec.LookPath(candidate[0])
+						if policyErr == nil {
+							directArgv = append([]string{exe}, candidate[1:]...)
+						}
+					}
+					if policyErr != nil {
+						return "", fmt.Errorf("EXECUTION_BOUNDARY_BLOCKED: Python resource selection: %w", policyErr)
+					}
+				}
+			}
+			if explicitVenv != "" && !pythonSandbox {
+				return "", fmt.Errorf("EXECUTION_BOUNDARY_BLOCKED: venv requires a direct Python invocation")
+			}
+
 			var selectedShell terminalShellSpec
 			var compiledPS5Script string
 			hermeticGoTest := false
+			goBoundaryReason := ""
 			nodeTest := false
-			if runtime.GOOS == "windows" && !typedProcess && strings.TrimSpace(scriptPathArg) == "" && strings.TrimSpace(shellArg) == "" {
+			if runtime.GOOS == "windows" && !typedProcess && !trustedDeveloper && strings.TrimSpace(scriptPathArg) == "" && strings.TrimSpace(shellArg) == "" {
 				fields := strings.Fields(cmdStr)
 				nodeTest = len(fields) == 2 && (strings.EqualFold(fields[0], "node") || strings.EqualFold(fields[0], "node.exe")) && fields[1] == "--test"
 				if goArgs, okGo := parseHermeticGoTestArgv(cmdStr); okGo {
-					if pureOK, _ := verifyHermeticPureGoTestModule(targetCwd); pureOK {
+					if pureOK, reason := verifyHermeticPureGoTestModule(targetCwd); pureOK {
 						if goExe, lookErr := exec.LookPath("go"); lookErr == nil && strings.TrimSpace(goExe) != "" {
 							directArgv = append([]string{goExe}, goArgs[1:]...)
 							hermeticGoTest = true
+						} else {
+							goBoundaryReason = "GO_TOOLCHAIN_UNAVAILABLE"
 						}
+					} else {
+						goBoundaryReason = reason
 					}
 				}
 			}
@@ -1466,7 +1583,6 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			// host-verified hermetic boundary BEFORE spawning any child OS process.
 			// Never whitelist command names (e.g., git status/diff) as safe, and never
 			// treat Low-MIC or Job Object alone as proof of blocked external effects.
-			strictBoundaryPolicy := capabilities.IsStrictExecutionBoundaryEnforced(ctx) || strings.TrimSpace(os.Getenv("TTG_LIVE_CANARY")) == "1"
 			hermeticHostExperiment, candidateExperimentHermetic, expBoundaryReason := isHermeticHostExperimentProcess(ctx, typedProcess, managedArgv, managedEnv, managedRoot)
 			if nodeTest {
 				nodeExe, err := nodeTestInterpreter()
@@ -1475,18 +1591,11 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				}
 				directArgv = []string{nodeExe, "--test"}
 			}
-			if strictBoundaryPolicy && !hermeticGoTest && !hermeticHostExperiment && !nodeTest {
-				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-					WorkspaceRoot: targetCwd,
-					Boundary: &capabilities.ExecutionBoundaryEvidence{
-						Enforced:               true,
-						Kind:                   "pre_launch_boundary_refusal",
-						PreLaunchBlocked:       true,
-						ExternalEffectsBlocked: true,
-					},
-				})
+			if strictBoundaryPolicy && !trustedDeveloper && !hermeticGoTest && !hermeticHostExperiment && !nodeTest && !pythonSandbox {
 				detail := ""
-				if expBoundaryReason != "" {
+				if goBoundaryReason != "" {
+					detail = " (" + goBoundaryReason + ")"
+				} else if typedProcess && expBoundaryReason != "" {
 					detail = " (" + expBoundaryReason + ")"
 				}
 				return "", fmt.Errorf("EXECUTION_BOUNDARY_BLOCKED%s: command rejected before process launch because it lacks a host-verified hermetic execution boundary under strict execution policy; use workspace inspection tools (read_file, list_dir, find_files, grep_search) to inspect source files or run a verified hermetic test command", detail)
@@ -1519,6 +1628,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				if err != nil {
 					return "", err
 				}
+				releaseWorkspace = sync.OnceFunc(releaseWorkspace)
 			}
 			workspaceHandedOff := false
 			defer func() {
@@ -1542,6 +1652,16 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 
 			baseEnv := environmentWithDefault(os.Environ(), "PYTHONIOENCODING", "utf-8")
 			baseEnv = environmentWithDefault(baseEnv, "PYTHONUTF8", "1")
+			if useLSP {
+				baseEnv = environmentWithOverride(baseEnv, "GOPROXY", "off")
+				baseEnv = environmentWithOverride(baseEnv, "GONOPROXY", "none")
+				baseEnv = environmentWithOverride(baseEnv, "GOSUMDB", "off")
+				baseEnv = environmentWithOverride(baseEnv, "GOTOOLCHAIN", "local")
+				baseEnv = environmentWithOverride(baseEnv, "GOFLAGS", "-mod=readonly")
+				baseEnv = environmentWithOverride(baseEnv, "GOENV", "off")
+				baseEnv = environmentWithOverride(baseEnv, "GOVCS", "*:off")
+				baseEnv = navigationEnvironment(baseEnv)
+			}
 			if hermeticGoTest {
 				baseEnv = environmentWithOverride(baseEnv, "CGO_ENABLED", "0")
 				baseEnv = environmentWithOverride(baseEnv, "GOPROXY", "off")
@@ -1596,8 +1716,12 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			enforcedLowMIC := false
 			var lowMICWait func() (int, error)
 			var stdinPipe io.WriteCloser
+			var pty *UserPTY
 
-			beforeFilesSnap := snapshotCommandSideEffectRoots(targetCwd, scratchDir)
+			var beforeFilesSnap map[string]fileStamp
+			if !nodeTest && !pythonSandbox {
+				beforeFilesSnap = snapshotCommandSideEffectRoots(targetCwd, scratchDir)
+			}
 			boundaryEv := &capabilities.ExecutionBoundaryEvidence{
 				Enforced:               false,
 				Kind:                   "unconstrained_host_process",
@@ -1609,24 +1733,53 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				boundaryEv.Kind = "host_fixture_toolchain_setup"
 			}
 
-			if nodeTest {
-				inPipe, waitFn, cleanup, err := startNodeTestSandbox(ctx, taskCtx, cmd, outputCapture, workspaceRoot)
+			if trustedDeveloper {
+				stop := context.AfterFunc(developerGrant.Life, cancel)
+				if developerGrant.Life.Err() != nil {
+					cancel()
+				}
+				var inPipe io.WriteCloser
+				var waitFn func() (int, error)
+				var cleanup func()
+				var err error
+				if interactivePTY {
+					pty, waitFn, err = startManagedPTY(taskCtx, targetCwd, outputCapture)
+					cleanup = func() {}
+				} else {
+					inPipe, waitFn, cleanup, err = startTrustedDeveloperProcess(taskCtx, cmd, outputCapture)
+				}
+				if err != nil {
+					stop()
+					cancel()
+					releaseTaskSlot()
+					_, _, _, _ = outputCapture.Finalize(workspaceRoot)
+					return "", fmt.Errorf("start Trusted Developer job: %w", err)
+				}
+				launchPassed = true
+				stdinPipe, lowMICWait = inPipe, waitFn
+				lowMICCleanup = func() { stop(); cleanup() }
+				boundaryEv = &capabilities.ExecutionBoundaryEvidence{Kind: capabilities.DeveloperProcessBoundary, JobObjectIsolated: true}
+			} else if nodeTest || pythonSandbox {
+				kind := capabilities.NodeTestBoundary
+				start := startNodeTestSandbox
+				if pythonSandbox {
+					kind = "windows_lpac_offline_python"
+					start = func(ctx, taskCtx context.Context, cmd *exec.Cmd, output io.Writer, root string) (io.WriteCloser, func() (int, error), func(), error) {
+						return startPythonSandbox(ctx, taskCtx, cmd, output, root, pythonVenv)
+					}
+				}
+				inPipe, waitFn, cleanup, err := start(ctx, taskCtx, cmd, outputCapture, workspaceRoot)
 				if err != nil {
 					cancel()
 					releaseTaskSlot()
 					_, _, _, _ = outputCapture.Finalize(workspaceRoot)
-					capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{Boundary: &capabilities.ExecutionBoundaryEvidence{
-						Enforced: true, Kind: "pre_launch_boundary_refusal", PreLaunchBlocked: true,
-					}})
-					return "", fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: Node test sandbox: %w", err)
+					return "", fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: offline sandbox: %w", err)
 				}
-				if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
-					startedCmdOps.Store(strings.TrimSpace(meta.OperationID), true)
-				}
+				launchPassed = true
 				stdinPipe, lowMICWait, lowMICCleanup = inPipe, waitFn, cleanup
 				boundaryEv = &capabilities.ExecutionBoundaryEvidence{
-					Enforced: true, Kind: capabilities.NodeTestBoundary, DirectArgv: true, LowIntegrityToken: true,
-					JobObjectIsolated: true, SanitizedEnv: true, ExternalEffectsBlocked: true,
+					Enforced: true, Kind: kind, DirectArgv: true, LowIntegrityToken: true,
+					JobObjectIsolated: true, SanitizedEnv: true, ExternalEffectsBlocked: true, WorkspaceWritesBlocked: true,
 				}
 			} else if roBoundary, active := capabilities.ReadOnlyProjectBoundaryFromContext(ctx); active {
 				// Pure-Go verified hermeticGoTest needs zero scratch write access; drop AllowedScratchDir
@@ -1644,9 +1797,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 					_, _, _, _ = outputCapture.Finalize(workspaceRoot)
 					return "", isoErr
 				}
-				if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
-					startedCmdOps.Store(strings.TrimSpace(meta.OperationID), true)
-				}
+				launchPassed = true
 				stdinPipe = inPipe
 				lowMICWait = waitFn
 				lowMICCleanup = cFn
@@ -1674,9 +1825,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			} else if hermeticGoTest {
 				inPipe, waitFn, cFn, isoErr := startReadOnlyProjectProcess(taskCtx, cmd, outputCapture, targetCwd, "")
 				if isoErr == nil {
-					if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
-						startedCmdOps.Store(strings.TrimSpace(meta.OperationID), true)
-					}
+					launchPassed = true
 					stdinPipe = inPipe
 					lowMICWait = waitFn
 					lowMICCleanup = cFn
@@ -1693,24 +1842,10 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 						ExternalEffectsBlocked:   true,
 					}
 				} else {
-					var pErr error
-					stdinPipe, pErr = cmd.StdinPipe()
-					if pErr != nil {
-						cancel()
-						releaseTaskSlot()
-						_, _, _, _ = outputCapture.Finalize(workspaceRoot)
-						return "", fmt.Errorf("khoi tao stdin pipe that bai: %w", pErr)
-					}
-					if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
-						startedCmdOps.Store(strings.TrimSpace(meta.OperationID), true)
-					}
-					if err := cmd.Start(); err != nil {
-						cancel()
-						_ = stdinPipe.Close()
-						releaseTaskSlot()
-						_, _, _, _ = outputCapture.Finalize(workspaceRoot)
-						return "", fmt.Errorf("khoi dong lenh that bai: %w", err)
-					}
+					cancel()
+					releaseTaskSlot()
+					_, _, _, _ = outputCapture.Finalize(workspaceRoot)
+					return "", fmt.Errorf("TERMINAL_ISOLATION_UNSUPPORTED: Go test sandbox: %w", isoErr)
 				}
 			} else {
 				var pErr error
@@ -1721,9 +1856,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 					_, _, _, _ = outputCapture.Finalize(workspaceRoot)
 					return "", fmt.Errorf("khoi tao stdin pipe that bai: %w", pErr)
 				}
-				if meta, ok := capabilities.OperationMetaFromContext(ctx); ok && strings.TrimSpace(meta.OperationID) != "" {
-					startedCmdOps.Store(strings.TrimSpace(meta.OperationID), true)
-				}
+				launchPassed = true // Treat a failed host start as uncertain unless the launcher can attest to refusal.
 				if err := cmd.Start(); err != nil {
 					cancel()
 					_ = stdinPipe.Close()
@@ -1742,7 +1875,13 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				Cmd:       cmd,
 				Buffer:    outputCapture.buffer,
 				Stdin:     stdinPipe,
+				pty:       pty,
+				workspace: workspaceRoot,
+				grantLife: developerGrant.Life,
 				cancel:    cancel,
+				workDir:   targetCwd,
+				boundary:  boundaryEv,
+				settled:   make(chan struct{}),
 			}
 			if capabilities.TaskContractEnabled() {
 				bgTask.taskLink = terminalTaskLink(ctx, workspaceRoot, sessionID, taskID)
@@ -1752,7 +1891,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 			captureManagedTask(ctx, bgTask)
 			var sideEffectFiles map[string]string
 			defer func() {
-				recordManagedEvidenceWithBoundary(ctx, bgTask, targetCwd, sideEffectFiles, boundaryEv)
+				recordManagedEvidenceWithBoundary(ctx, bgTask, sideEffectFiles)
 			}()
 
 			workspaceHandedOff = true
@@ -1786,6 +1925,8 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 					bgTask.ExitCode = lowExitCode
 				} else if cmd.ProcessState != nil {
 					bgTask.ExitCode = cmd.ProcessState.ExitCode()
+				} else {
+					bgTask.ExitCode = -1
 				}
 				wasBg := bgTask.IsBackgrounded
 				bgTask.mu.Unlock()
@@ -1796,6 +1937,7 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				// Process ownership ends before optional observation callbacks.
 				// A slow UI/debug consumer must not retain workspace admission.
 				releaseAdmission()
+				close(bgTask.settled)
 				doneChan <- err
 				if observe != nil && capabilities.TaskContractEnabled() {
 					observe(bgTask.Observation())
@@ -1808,7 +1950,9 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 
 			select {
 			case err := <-doneChan:
-				sideEffectFiles = diffCommandSideEffectRoots(beforeFilesSnap, targetCwd, scratchDir)
+				if boundaryEv == nil || !boundaryEv.WorkspaceWritesBlocked {
+					sideEffectFiles = diffCommandSideEffectRoots(beforeFilesSnap, targetCwd, scratchDir)
+				}
 				outStr := truncateOutput(outputCapture.String(), 25000)
 				outStr += taskOutputNotice(bgTask.OutputPath, bgTask.OutputTruncated)
 				if err != nil {
@@ -1826,16 +1970,39 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 				return outStr, nil
 
 			case <-ctx.Done():
-				cancel()
-				killTaskProcess(bgTask)
-				<-doneChan
-				sideEffectFiles = diffCommandSideEffectRoots(beforeFilesSnap, targetCwd, scratchDir)
-				return "", ctx.Err()
+				// Give an already finishing managed one-shot process a brief
+				// chance to publish its exit and output before killing its job.
+				if trustedDeveloper && !interactivePTY {
+					timer := time.NewTimer(200 * time.Millisecond)
+					select {
+					case <-doneChan:
+						timer.Stop()
+					case <-timer.C:
+						cancel()
+						<-doneChan
+					}
+				} else {
+					cancel()
+					if !trustedDeveloper {
+						killTaskProcess(bgTask)
+					}
+					<-doneChan
+				}
+				if boundaryEv == nil || !boundaryEv.WorkspaceWritesBlocked {
+					sideEffectFiles = diffCommandSideEffectRoots(beforeFilesSnap, targetCwd, scratchDir)
+				}
+				return truncateOutput(outputCapture.String(), 25000), ctx.Err()
 
 			case <-time.After(time.Duration(waitMs) * time.Millisecond):
 				bgTask.mu.Lock()
 				bgTask.IsBackgrounded = true
 				bgTask.mu.Unlock()
+				if trustedDeveloper {
+					releaseWorkspace()
+				}
+				if interactivePTY {
+					return fmt.Sprintf("PowerShell PTY started. TaskId: %q. Use manage_task pty_input, logs, status or kill.", taskID), nil
+				}
 				return fmt.Sprintf("[TIEN TRINH CHAY NGAM] Lenh van dang thuc thi sau %d ms.\nTaskId: \"%s\"\nLenh: %s\nSu dung tool 'manage_task' voi action='status', 'logs', 'send_input' (khi can nhap du lieu) hoac 'kill' de quan ly.", waitMs, taskID, cmdStr), nil
 			}
 		},
@@ -1843,6 +2010,34 @@ func RegisterRunCommandTool(m *capabilities.Manager, workspaceRoot string) {
 
 	m.RegisterAlias("execute_command", "run_command")
 	m.RegisterAlias("Bash", "run_command")
+}
+
+func recordTerminalLaunchRefusal(ctx context.Context) {
+	capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{Boundary: &capabilities.ExecutionBoundaryEvidence{
+		Enforced: true, Kind: "pre_launch_boundary_refusal", PreLaunchBlocked: true,
+	}})
+}
+
+func resolveOfflinePythonVenv(workspaceRoot, cwd, requested string) (string, error) {
+	if requested != "" {
+		if !filepath.IsLocal(requested) {
+			return "", fmt.Errorf("virtualenv must be a relative workspace directory")
+		}
+		dir, err := fsTools.ResolvePath(workspaceRoot, requested)
+		if err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	for _, name := range []string{".venv", "venv"} {
+		dir := filepath.Join(cwd, name)
+		if _, err := os.Lstat(filepath.Join(dir, "pyvenv.cfg")); err == nil {
+			return fsTools.ResolvePath(workspaceRoot, dir)
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	return "", nil
 }
 
 func nodeTestInterpreter() (string, error) {
@@ -1869,19 +2064,20 @@ func RegisterManageTaskTool(m *capabilities.Manager) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:        "manage_task",
-			Description: "Manage IDE-owned background terminal processes: list running tasks (list), inspect exit status (status), read recent output (logs), write to stdin (send_input), or terminate tasks (kill, kill_all).",
+			Description: "Manage terminal processes owned by this chat. Use pty_input for a Trusted Developer PowerShell PTY (queues a line or Ctrl+C), logs for output, status to check progress, and kill to close. Use send_input for ordinary jobs.",
 			Category:    "terminal",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":  map[string]any{"type": "string", "enum": []string{"list", "status", "logs", "send_input", "kill", "kill_all"}, "description": "Task operation."},
-					"task_id": map[string]any{"type": "string", "description": "Required for status, logs, send_input, and kill."},
-					"input":   map[string]any{"type": "string", "description": "Input sent to a process for send_input."},
+					"action":  map[string]any{"type": "string", "enum": []string{"list", "status", "logs", "send_input", "pty_input", "kill", "kill_all"}, "description": "Task operation."},
+					"task_id": map[string]any{"type": "string", "description": "Required for status, logs, send_input, pty_input, and kill."},
+					"input":   map[string]any{"type": "string", "description": "Input for send_input or a single line for pty_input. Use the single U+0003 character for Ctrl+C."},
+					"wait_ms": map[string]any{"type": "integer", "minimum": 1, "maximum": 5000, "description": "For logs, optionally wait this long for the owned job to exit before reading its latest output."},
 				},
 				"required": []string{"action"},
 			},
 		},
-		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+		Handler: func(ctx context.Context, args map[string]any) (_ string, runErr error) {
 			action, ok := args["action"].(string)
 			if !ok || action == "" {
 				return "", fmt.Errorf("thieu tham so 'action' (list, status, logs, send_input, kill, kill_all)")
@@ -1890,15 +2086,17 @@ func RegisterManageTaskTool(m *capabilities.Manager) {
 			taskID, _ := args["task_id"].(string)
 			sessionID, _ := args["_session_id"].(string)
 
-			globalTaskManager.mu.RLock()
-			defer globalTaskManager.mu.RUnlock()
 			findSessionTask := func(id string) (*BackgroundTask, bool) {
+				globalTaskManager.mu.RLock()
+				defer globalTaskManager.mu.RUnlock()
 				task, exists := globalTaskManager.tasks[id]
 				return task, exists && task.SessionID == sessionID
 			}
 
 			switch strings.ToLower(action) {
 			case "list":
+				globalTaskManager.mu.RLock()
+				defer globalTaskManager.mu.RUnlock()
 				var lines []string
 				for id, t := range globalTaskManager.tasks {
 					if t.SessionID != sessionID {
@@ -1960,6 +2158,16 @@ func RegisterManageTaskTool(m *capabilities.Manager) {
 				if !exists {
 					return "", fmt.Errorf("khong tim thay task voi ID: %s", taskID)
 				}
+				if ms := positiveTerminalInteger(args["wait_ms"]); ms > 0 && t.settled != nil {
+					timer := time.NewTimer(time.Duration(min(ms, 5000)) * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-t.settled:
+					case <-timer.C:
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
 				t.mu.RLock()
 				defer t.mu.RUnlock()
 				logs := truncateOutput(t.Buffer.String(), 20000)
@@ -1970,6 +2178,47 @@ func RegisterManageTaskTool(m *capabilities.Manager) {
 					return fmt.Sprintf("Task %s has no output yet.", taskID), nil
 				}
 				return fmt.Sprintf("=== TASK LOGS: %s ===\n%s%s", taskID, logs, taskOutputCaptureNotice(t.OutputPath, t.OutputTruncated, t.OutputCaptureError)), nil
+
+			case "pty_input":
+				defer func() {
+					if runErr != nil {
+						recordTerminalLaunchRefusal(ctx)
+					}
+				}()
+				if sessionID == "" {
+					return "", fmt.Errorf("PTY input requires an owned chat session")
+				}
+				t, exists := findSessionTask(taskID)
+				if !exists || t.pty == nil {
+					return "", fmt.Errorf("no owned interactive PTY for this task")
+				}
+				grant, ok := capabilities.DeveloperExecutionFor(ctx, t.workspace)
+				if !ok || !capabilities.DeveloperCommandAdmitted(ctx) || grant.Life != t.grantLife || grant.Life.Err() != nil {
+					return "", fmt.Errorf("PTY input requires the current Trusted Developer grant and command permission")
+				}
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				input, _ := args["input"].(string)
+				if input != "\x03" {
+					if strings.TrimSpace(input) == "" || strings.ContainsAny(input, "\r\n\x00\x1b") {
+						return "", fmt.Errorf("PTY input must be a nonempty single line or Ctrl+C")
+					}
+					for _, pattern := range forbiddenCommands {
+						if strings.Contains(strings.ToLower(input), strings.ToLower(pattern)) {
+							return "", fmt.Errorf("PTY command blocked by terminal policy")
+						}
+					}
+					if isBroadProcessTermination(input) {
+						return "", fmt.Errorf("broad process termination is blocked; use manage_task kill with the owned task ID")
+					}
+					input += "\r"
+				}
+				if err := t.pty.Write(input); err != nil {
+					return "", err
+				}
+				recordManagedProcessEvidence(ctx, t, nil, true)
+				return fmt.Sprintf("Input queued for PTY %s. Read logs to inspect shell output.", taskID), nil
 
 			case "send_input":
 				if taskID == "" {
@@ -1995,12 +2244,16 @@ func RegisterManageTaskTool(m *capabilities.Manager) {
 				if !strings.HasSuffix(inputStr, "\n") {
 					inputStr += "\n"
 				}
-				_, err := t.Stdin.Write([]byte(inputStr))
+				n, err := t.Stdin.Write([]byte(inputStr))
+				if err == nil && n != len(inputStr) {
+					err = io.ErrShortWrite
+				}
 				t.mu.Unlock()
 				if err != nil {
 					return "", fmt.Errorf("loi khi gui du lieu vao stdin cua task %s: %w", taskID, err)
 				}
-				return fmt.Sprintf("✓ Da gui input toi task %s: %q", taskID, strings.TrimSpace(inputStr)), nil
+				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{Process: &capabilities.ProcessEvidence{TaskID: taskID, StdinWritten: true}})
+				return fmt.Sprintf("Input written to task %s. Check logs or status for the result.", taskID), nil
 
 			case "kill":
 				if taskID == "" {
@@ -2017,9 +2270,20 @@ func RegisterManageTaskTool(m *capabilities.Manager) {
 					return "", fmt.Errorf("task %s da ket thuc", taskID)
 				}
 				cancelTask(t)
+				if t.boundary != nil && t.boundary.Kind == capabilities.DeveloperProcessBoundary && t.settled != nil {
+					select {
+					case <-t.settled:
+						recordManagedEvidence(ctx, t)
+						return fmt.Sprintf("Job %s đã dừng.", taskID), nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				}
 				return fmt.Sprintf("Da gui yeu cau dung tien trinh cua Task: %s", taskID), nil
 
 			case "kill_all":
+				globalTaskManager.mu.RLock()
+				defer globalTaskManager.mu.RUnlock()
 				count := 0
 				for _, t := range globalTaskManager.tasks {
 					if t.SessionID != sessionID {
@@ -2105,6 +2369,9 @@ type BackgroundTask struct {
 	Cmd                *exec.Cmd
 	Buffer             *boundedBuffer
 	Stdin              io.WriteCloser
+	pty                *UserPTY
+	workspace          string
+	grantLife          context.Context
 	mu                 sync.RWMutex
 	Done               bool
 	Canceled           bool
@@ -2116,6 +2383,9 @@ type BackgroundTask struct {
 	OutputCaptureError string
 	cancel             context.CancelFunc
 	IsBackgrounded     bool
+	workDir            string
+	boundary           *capabilities.ExecutionBoundaryEvidence
+	settled            chan struct{}
 }
 
 // Caller holds t.mu. Exit zero proves process completion, not task acceptance.
@@ -2355,6 +2625,9 @@ func cancelTask(task *BackgroundTask) {
 	if task.cancel != nil {
 		task.cancel()
 	}
+	if task.boundary != nil && task.boundary.Kind == capabilities.DeveloperProcessBoundary {
+		return // The Job Object owns the process tree for Trusted Developer jobs.
+	}
 	killTaskProcess(task)
 }
 
@@ -2391,6 +2664,25 @@ func IsTaskRunning(taskID string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return !t.Done
+}
+
+// Expose only job IDs owned by this session and workspace.
+func ActiveSessionJobIDs(root, session string) []string {
+	if root == "" || session == "" {
+		return nil
+	}
+	globalTaskManager.mu.RLock()
+	defer globalTaskManager.mu.RUnlock()
+	var ids []string
+	for id, t := range globalTaskManager.tasks {
+		t.mu.RLock()
+		if t.SessionID == session && t.workspace == root && !t.Done && t.IsBackgrounded && (t.grantLife == nil || t.grantLife.Err() == nil) {
+			ids = append(ids, id)
+		}
+		t.mu.RUnlock()
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // GetActiveTaskIDs tra ve danh sach cac taskID dang thuc su chay ngam

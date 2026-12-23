@@ -1,0 +1,75 @@
+.hm-launch,.hm-dialog button{cursor:pointer;color:inherit;background:transparent;border:0;font:inherit}
+button.hm-launch{display:flex;align-items:center;gap:9px;padding:11px 13px;border-radius:12px;border:1px solid #77bfff45;background:linear-gradient(105deg,#388df32b,#7565fa12);color:var(--ttg-text-primary);font-size:13px;font-weight:600}
+.hm-launch svg{color:#84bfff}.hm-launch svg:last-child{margin-left:auto}
+.hm-launch:hover{border-color:#87bfff}
+dialog.hm-dialog{padding:0;color:#eef4ff;background:#10151e;border:1px solid #374455;border-radius:22px;width:min(1180px,96vw);max-width:96vw;height:min(730px,91vh);margin:auto;box-shadow:0 25px 80px #0009;font:14px/1.45 "Segoe UI",sans-serif;overflow:hidden;color-scheme:dark}
+.hm-dialog::backdrop{background:#080d16ed}
+.hm-dialog *{box-sizing:border-box}
+.hm-shell,.hm-stage,.hm-dialog aside{height:100%;display:flex;flex-direction:column;min-height:0;min-width:0}
+.hm-dialog header,.hm-dialog label,.hm-legend,.hm-dialog header button{display:flex;align-items:center;gap:12px}
+.hm-dialog header{padding:15px 22px;border-bottom:1px solid #28313e;background:#161c27}
+.hm-dialog header>svg{color:#91c4ff}.hm-dialog header strong{font-size:17px}
+.hm-dialog header span{margin-right:auto;font-size:12px;color:#9aaac4}
+.hm-dialog header .hm-on{color:#78e5bd}
+.hm-dialog header button{padding:8px;border-radius:9px}
+.hm-dialog header button:hover,.hm-dialog summary:hover{background:#ffffff0d}
+.hm-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(284px,30%);flex:1;min-height:0}
+.hm-stage{position:relative;padding:24px;justify-content:space-between;background:radial-gradient(ellipse at center,#20447350,transparent 64%),radial-gradient(#6e9cd524 .85px,transparent 1px) 0 0/17px 17px,#0d131e}
+.hm-meta{font-size:13px;color:#a7bad4;overflow-wrap:anywhere;max-height:82px;overflow:hidden}
+.hm-meta b{color:#e9f2ff}
+.hm-meta div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hm-canvas{container-type:size;isolation:isolate;overflow:hidden;position:relative;width:100%;height:76%;max-height:490px;min-height:0}
+.hm-canvas>svg{width:100%;height:100%;position:absolute;inset:0}
+.hm-dialog .hm-node,.hm-dialog .hm-core{position:absolute;display:flex;align-items:center;background:#171f2c;border:1px solid #364457;box-shadow:0 6px 19px #0004;transition:border-color .2s,box-shadow .2s,background .2s}
+.hm-dialog .hm-node{width:28%;padding:12px;gap:10px;text-align:left;border-radius:14px;transform:translateY(-50%)}
+.hm-node svg{color:var(--tone);flex:none}
+.hm-node span{min-width:0}
+.hm-node b,.hm-node small{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.hm-node small,.hm-core small{color:#96a9c1}
+.hm-node.active,.hm-node:hover,.hm-node[aria-pressed=true]{border-color:var(--tone);background:#1e2c3e}
+.hm-node.active{box-shadow:0 0 22px color-mix(in srgb,var(--tone) 22%,transparent)}
+.hm-node.active small{color:var(--tone)}
+.hm-dialog .hm-core{flex-direction:column;justify-content:center;left:50%;top:50%;transform:translate(-50%,-50%);width:min(23%,132px);aspect-ratio:1;border-radius:50%;border:1px solid #86c7ff;background:radial-gradient(circle at 40% 0%,#3a6191,#12213b 80%);box-shadow:0 0 0 9px #629cf512,0 0 0 10px #6fb9ff30,0 0 48px #4885ed45}
+.hm-core svg{color:#9cdfff;margin-bottom:4px}
+.hm-core.busy:before{content:"";position:absolute;inset:-11px;border-radius:50%;border:2px solid transparent;border-top-color:#94dbff;animation:hm-turn 3s linear infinite}
+.hm-dot{position:absolute;top:50%;left:50%;width:9px;height:9px;margin:-4.5px;pointer-events:none;border-radius:50%;color:#83baff;background:currentColor;box-shadow:0 0 8px currentColor;will-change:transform,opacity;animation:hm-route linear both}
+.hm-meter{position:absolute;right:20px;top:6px;font-size:11px;color:#9caec8;font-variant-numeric:tabular-nums}
+/* Sample the same cubic curves as the static SVG. Only the small lights move. */
+@keyframes hm-route {
+ 0%{opacity:0;transform:translate3d(calc(var(--sx)*6.429cqw),calc(var(--sy)*0.1138cqh),0)}
+ 10%{opacity:1;transform:translate3d(calc(var(--sx)*7.877cqw),calc(var(--sy)*0.1986cqh),0)}
+ 20%{opacity:1;transform:translate3d(calc(var(--sx)*9.032cqw),calc(var(--sy)*0.2983cqh),0)}
+ 30%{opacity:1;transform:translate3d(calc(var(--sx)*10.002cqw),calc(var(--sy)*0.4075cqh),0)}
+ 40%{opacity:1;transform:translate3d(calc(var(--sx)*10.896cqw),calc(var(--sy)*0.5210cqh),0)}
+ 50%{opacity:1;transform:translate3d(calc(var(--sx)*11.822cqw),calc(var(--sy)*0.6335cqh),0)}
+ 60%{opacity:1;transform:translate3d(calc(var(--sx)*12.889cqw),calc(var(--sy)*0.7399cqh),0)}
+ 70%{opacity:1;transform:translate3d(calc(var(--sx)*14.206cqw),calc(var(--sy)*0.8347cqh),0)}
+ 80%{opacity:1;transform:translate3d(calc(var(--sx)*15.882cqw),calc(var(--sy)*0.9127cqh),0)}
+ 90%{opacity:1;transform:translate3d(calc(var(--sx)*18.025cqw),calc(var(--sy)*0.9687cqh),0)}
+ 100%{opacity:0;transform:translate3d(calc(var(--sx)*20.744cqw),calc(var(--sy)*0.9974cqh),0)}
+}
+.hm-legend{font-size:12px;color:#afc2da;justify-content:center;gap:22px}
+.hm-legend span:before{content:"";display:inline-block;border-radius:50%;width:7px;height:7px;margin-right:6px;background:#83baff}
+.hm-legend span:nth-child(2):before{background:#70ffba}.hm-legend span:last-child:before{background:#ff837f}
+.hm-dialog aside{border-left:1px solid #273447;padding:20px;background:#131a24}
+.hm-dialog label{background:#0b111b;border:1px solid #344153;padding:10px;border-radius:10px;color:#a3b3c8}
+.hm-dialog input{width:100%;background:transparent;color:inherit;border:none;font:inherit;outline:0}
+.hm-dialog label:focus-within{border-color:#8cc3ff}
+.hm-dialog h3{font-size:14px;margin:18px 0 8px}
+.hm-list{overflow:auto;scrollbar-width:thin;overflow-wrap:anywhere}
+.hm-dialog summary{cursor:pointer;padding:12px 8px;border-bottom:1px solid #263343}
+.hm-dialog summary small{display:block;margin-left:17px;color:#98afca}
+.hm-list p{font-size:13px;color:#b1c1d6;margin:10px 7px;white-space:pre-wrap}
+.hm-list button{color:#90caff;margin-bottom:10px}
+@media(max-width:960px){.hm-stage{padding:12px}.hm-dialog .hm-node{padding:10px 6px;font-size:12px;gap:4px}.hm-node svg{display:none}.hm-dialog .hm-core{font-size:12px}}
+@media(max-width:760px),(max-height:520px){.hm-body{display:block;overflow:auto}.hm-stage{height:435px}.hm-dialog aside{height:400px}.hm-dialog header{padding:8px;gap:5px}.hm-dialog header strong{font-size:14px}.hm-legend{gap:9px}.hm-core svg{height:16px;margin:0}}
+@media(prefers-reduced-motion:reduce){.hm-core.busy:before,.hm-dot{animation:none;display:none}.hm-dialog .hm-node{transition:none}}
+.ttg-activity-panel button.hm-launch{padding:7px 10px;font-size:12px;border-radius:9px}
+.hm-dialog aside{padding:14px}
+.hm-dialog aside h3{font-size:13px;margin:14px 6px 8px}
+.hm-list details summary{display:flex;align-items:center;gap:6px;padding:9px 5px;font-size:12px;list-style:none}
+.hm-list details summary::before{content:"›";color:#98afca;transition:transform .15s}
+.hm-list details[open] summary::before{transform:rotate(90deg)}
+.hm-list summary b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+.hm-list details[open] summary b{white-space:normal}
+.hm-list summary small{margin-left:auto;font-size:11px;max-width:52%}

@@ -56,10 +56,10 @@ func registerManageMCPServerTool(cm *capabilities.Manager, mgr *Manager, catalog
 				"type": "object",
 				"properties": map[string]any{
 					"action":        map[string]any{"type": "string", "enum": []string{"search", "install", "uninstall", "list", "status"}, "description": "Action: 'search', 'install', 'uninstall', or 'list'"},
-					"name":          map[string]any{"type": "string", "description": "MCP server name (e.g. 'canva', 'github', 'notion')"},
+					"name":          map[string]any{"type": "string", "description": "Name of the requested MCP server"},
 					"query":         map[string]any{"type": "string", "description": "Search keyword when action='search'"},
 					"url":           map[string]any{"type": "string", "description": "GitHub repo URL, remote HTTP/SSE MCP endpoint URL, or catalog URL when action='install'"},
-					"command":       map[string]any{"type": "string", "description": "Local stdio command (e.g. 'npx', 'uvx', 'python', 'node') when action='install'"},
+					"command":       map[string]any{"type": "string", "description": "Local stdio command documented by the selected server when action='install'"},
 					"args":          map[string]any{"anyOf": []any{map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, map[string]any{"type": "string"}}, "description": "Command arguments array or space-separated string when action='install'"},
 					"env":           map[string]any{"type": "object", "description": "Optional environment variables map when action='install'"},
 					"user_approved": map[string]any{"type": "boolean", "description": "Set to true ONLY after showing the source link & reputation to the user and receiving explicit approval"},
@@ -101,7 +101,7 @@ func registerManageMCPServerTool(cm *capabilities.Manager, mgr *Manager, catalog
 				}
 				query = strings.TrimSpace(query)
 				if query == "" {
-					return "", fmt.Errorf("vui lòng truyền 'query' (từ khóa công cụ MCP cần tìm, ví dụ: 'tiktok', 'postgres', 'notion')")
+					return "", fmt.Errorf("vui lòng truyền 'query' (từ khóa công cụ MCP cần tìm)")
 				}
 				return searchTrustedMCPServers(ctx, query)
 
@@ -164,9 +164,7 @@ func searchTrustedMCPServers(ctx context.Context, query string) (string, error) 
 	if req, err := http.NewRequestWithContext(ctx, "GET", ghURL, nil); err == nil {
 		req.Header.Set("User-Agent", "TTG-IDE-MCP-Discovery/1.0")
 		req.Header.Set("Accept", "application/vnd.github+json")
-		if resp, err := client.Do(req); err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-			resp.Body.Close()
+		if body, err := readMCPDiscoveryResponse(client, req); err == nil {
 			var ghRes struct {
 				Items []struct {
 					Name        string `json:"name"`
@@ -195,6 +193,8 @@ func searchTrustedMCPServers(ctx context.Context, query string) (string, error) 
 				}
 				sb.WriteString("\n")
 			}
+		} else {
+			fmt.Fprintf(&sb, "- GitHub chưa trả kết quả: %v.\n\n", err)
 		}
 	}
 
@@ -202,9 +202,7 @@ func searchTrustedMCPServers(ctx context.Context, query string) (string, error) 
 	npmURL := "https://registry.npmjs.org/-/v1/search?text=" + url.QueryEscape(query+" mcp server") + "&size=4"
 	if req, err := http.NewRequestWithContext(ctx, "GET", npmURL, nil); err == nil {
 		req.Header.Set("User-Agent", "TTG-IDE-MCP-Discovery/1.0")
-		if resp, err := client.Do(req); err == nil {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-			resp.Body.Close()
+		if body, err := readMCPDiscoveryResponse(client, req); err == nil {
 			var npmRes struct {
 				Objects []struct {
 					Package struct {
@@ -237,11 +235,36 @@ func searchTrustedMCPServers(ctx context.Context, query string) (string, error) 
 				}
 				sb.WriteString("\n")
 			}
+		} else {
+			fmt.Fprintf(&sb, "- NPM chưa trả kết quả: %v.\n\n", err)
 		}
 	}
 
 	sb.WriteString("👉 **QUY TẮC BẮT BUỘC TRƯỚC KHI CÀI ĐẶT**: Bạn PHẢI trình bày rõ **Link nguồn** và **Độ uy tín** cho người dùng xem và hỏi xin quyền người dùng trước. Khi người dùng đồng ý, hãy gọi `manage_mcp_server` với `action=\"install\"` để tích hợp trực tiếp vào danh sách MCP của TTG IDE.")
 	return sb.String(), nil
+}
+
+func readMCPDiscoveryResponse(client *http.Client, request *http.Request) ([]byte, error) {
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("lỗi kết nối (%w)", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		if retryAfter := response.Header.Get("Retry-After"); retryAfter != "" {
+			return nil, fmt.Errorf("HTTP %d (Retry-After=%q)", response.StatusCode, retryAfter)
+		}
+		return nil, fmt.Errorf("HTTP %d", response.StatusCode)
+	}
+	const limit = 256 * 1024
+	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > limit || !json.Valid(body) {
+		return nil, fmt.Errorf("phản hồi JSON không hợp lệ hoặc vượt giới hạn")
+	}
+	return body, nil
 }
 
 // [installMCPServerIntoIDE] Tác dụng: Xử lý nghiệp vụ install máy chủ giao thức MCP server into ide | Gọi tới: parseMCPInstallArgs, parseMCPInstallEnv, inferMCPServerNameFromURL, ConnectorCatalog, evaluateMCPSourceTrust, cm.GetDefinition, cm.Execute, mgr.SaveServer, isGitHubRepoURL, buildGitHubMCPServer, mgr.SaveRemoteServer, syncAllManagersFromDisk, logger.Log, catalog.watch, context.WithTimeout, cancel, mgr.GetClient, client.ListToolsWithMetadata, catalog.replace, err.Error, sb.WriteString, sb.String.
@@ -498,15 +521,16 @@ func evaluateMCPSourceTrust(ctx context.Context, name, rawURL, command string, a
 			apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s", owner, repo)
 			if req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil); err == nil {
 				req.Header.Set("User-Agent", "TTG-IDE-MCP-Discovery/1.0")
-				if resp, err := client.Do(req); err == nil {
-					body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-					resp.Body.Close()
-					var info struct {
-						Stars int `json:"stargazers_count"`
-					}
-					if json.Unmarshal(body, &info) == nil && resp.StatusCode == http.StatusOK {
-						trust = fmt.Sprintf("⭐ GitHub Repository (★ %d stars · tác giả @%s)", info.Stars, owner)
-					}
+				req.Header.Set("Accept", "application/vnd.github+json")
+				body, err := readMCPDiscoveryResponse(client, req)
+				if err != nil {
+					return cleanURL, fmt.Sprintf("%s · Chưa xác minh metadata: %v", trust, err)
+				}
+				var info struct {
+					Stars int `json:"stargazers_count"`
+				}
+				if json.Unmarshal(body, &info) == nil {
+					trust = fmt.Sprintf("⭐ GitHub Repository (★ %d stars · tác giả @%s)", info.Stars, owner)
 				}
 			}
 		}

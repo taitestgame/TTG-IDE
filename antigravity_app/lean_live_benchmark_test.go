@@ -318,15 +318,25 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = app.SaveSetting("assistant_permission_mode", "full")
+	// Never launch an interactive or headless browser from the isolated live suite.
+	blocked := []string{"browser_control", "fetch_web_browser", "desktop_control"}
+	app.capManager.SetDisabledTools(blocked)
+	encodedBlock, err := json.Marshal(blocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.SaveSetting("assistant_disabled_tools", string(encodedBlock)); err != nil {
+		t.Fatal(err)
+	}
 	var quantities [2]byte
 	if _, err := rand.Read(quantities[:]); err != nil {
 		t.Fatal(err)
 	}
-	order := orderRecord{Status: "PARTIALLY_SHIPPED", Shipped: int(quantities[0]) + 1}
+	order := nativeAcceptanceOrderRecord{Status: "PARTIALLY_SHIPPED", Shipped: int(quantities[0]) + 1}
 	order.Ordered = order.Shipped + int(quantities[1]) + 1
 	remaining := order.Ordered - order.Shipped
 	var rejected sync.Map
-	mcpServer, mcpRecoveryCalls := startLocalMCPCatalog(t, map[string]orderRecord{"order_99": order}, &rejected)
+	mcpServer, mcpRecoveryCalls := startNativeAcceptanceMCPCatalog(t, map[string]nativeAcceptanceOrderRecord{"order_99": order}, &rejected)
 	defer mcpServer.Close()
 	if err := app.SaveMCPHTTPServer("live_readonly_catalog", mcpServer.URL, nil); err != nil {
 		t.Fatal(err)
@@ -345,7 +355,13 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		mcp.GetManager(root).SetReadbackVerifier("live_readonly_catalog", verifyRejection)
 	}
 	app.assistant().runtime.SetSessionReviewHandler(nil)
-	app.assistant().runtime.SetRuntimeHooks(agent.RuntimeHooks{BeforeTool: func(_ context.Context, id string, call agent.ToolCall) (bool, string, error) {
+	fixtureHook := func(_ context.Context, id string, call agent.ToolCall) (bool, string, error) {
+		if id == "asst_livefree_forge" || id == "vibe_livefree_forge" {
+			allowed := call.Name == "tool_search" || call.Name == "tool_describe" || strings.HasPrefix(call.Name, "custom_") || call.Name == "tool_forge" && (call.Arguments["action"] == "list" || call.Arguments["action"] == "create" && call.Arguments["runtime"] == "go")
+			if !allowed {
+				return false, "Only local pure computation tools in this isolated fixture are authorized.", nil
+			}
+		}
 		if id != "asst_livefree_mcp" {
 			return true, "", nil
 		}
@@ -356,7 +372,11 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			return false, "Only the isolated, read-only MCP fixture was authorized.", nil
 		}
 		return true, "", nil
-	}})
+	}
+	app.assistant().runtime.SetRuntimeHooks(agent.RuntimeHooks{BeforeTool: fixtureHook})
+	if os.Getenv("TTG_LIVE_ONLY_CASE") == "vibe-forge" {
+		app.agentRuntime.SetRuntimeHooks(agent.RuntimeHooks{BeforeTool: fixtureHook})
+	}
 
 	app.agentRuntime.SetPermissionMode("full")
 	app.agentRuntime.SetSessionReviewHandler(nil)
@@ -364,7 +384,6 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 	cfg.Model, cfg.BaseURL, cfg.APIKey = selected.Model, selected.BaseURL, selected.APIKey
 	cfg.ProviderID, cfg.ProviderName = "openai", "TokenRouter"
 	cfg.ModelConfigID = "local_task_tokenrouter_free"
-	cfg.ERTBToolTransport, cfg.ERTBCanaryEnabled = "native", false
 	cfg.FallbackModels, cfg.AllowedRedirectHosts = nil, nil
 	cfg.MaxTurns, cfg.MaxRepairs, cfg.AutoRecoveryCycles, cfg.MaxOutputTokens = 6, 1, 0, 2048
 	cfg.TokenLimit = 32000
@@ -410,6 +429,65 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 		name, session, prompt, expect string
 		assistant                     bool
 	}{"vibe-holdout-manifest", "vibe_holdout", "Read the active delivery from manifest.txt. Find its delivery tag in the matching bin file. Return only that tag.", label, false})
+	if which := os.Getenv("TTG_LIVE_ONLY_CASE"); which == "assistant-forge" || which == "vibe-forge" || which == "assistant-implicit" {
+		session := "asst_livefree_forge"
+		if which == "vibe-forge" {
+			session = "vibe_livefree_forge"
+		}
+		prompt, expected := "Tôi cần một chức năng dùng lại được trong IDE để đổi chuỗi số cách nhau bằng dấu phẩy thành tổng bình phương. Nếu chưa có thì tự bổ sung công cụ bằng Go trong IDE, chạy ngay với input 4,7,9 và trả kết quả. Không dùng terminal, web, trình duyệt hoặc sửa file dự án.", "146"
+		if which == "assistant-implicit" {
+			prompt = "Tôi hay nhận chuỗi số nguyên cách nhau bằng dấu phẩy. Tôi muốn lưu trong IDE một thao tác dùng lại ở các phiên sau, tính hiệu giữa số lớn nhất và số nhỏ nhất. Làm luôn với 83,12,41 và báo kết quả thật. Không dùng web, trình duyệt hoặc terminal, không sửa file dự án."
+			expected = "71"
+		}
+		cases = append(cases, struct {
+			name, session, prompt, expect string
+			assistant                     bool
+		}{which, session, prompt, expected, which != "vibe-forge"})
+	}
+	if os.Getenv("TTG_LIVE_ONLY_CASE") == "assistant-search-links" {
+		// The live search probe has no browser, terminal or mutation tools.
+		var disabled []string
+		for _, def := range app.assistant().tools.GetDefinitions() {
+			switch def.Name {
+			case "search_web", "fetch_web_request", "tool_search", "tool_describe":
+				continue
+			}
+			disabled = append(disabled, def.Name)
+		}
+		settings, err := json.Marshal(disabled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = app.SaveSetting("assistant_disabled_tools", string(settings)); err != nil {
+			t.Fatal(err)
+		}
+		app.assistant().tools.SetDisabledTools(disabled)
+		cases = append(cases, struct {
+			name, session, prompt, expect string
+			assistant                     bool
+		}{
+			"assistant-search-links", "asst_livefree_links", "Tìm trên web hai MV Hồng Nhan và Bạc Phận của Jack, gửi hai liên kết YouTube tìm được, không mở trình duyệt hay phát video.", "", true})
+	}
+	if os.Getenv("TTG_LIVE_ONLY_CASE") == "vibe-reasoning" {
+		base := 1000 + int(suffix[0])
+		refund := 30 + int(suffix[1])
+		write("routing.txt", "Use events.csv and adjustments.csv. Ignore archive.csv. Count only the highest revision for each order and only if paid. Subtract each approved refund id just once for those orders.")
+		write("events.csv", fmt.Sprintf("order,revision,state,amount\nB,1,paid,5900\nA,2,paid,%d\nC,1,paid,203\nB,2,canceled,5900\nA,1,paid,888\nD,1,pending,310\n", base))
+		write("adjustments.csv", fmt.Sprintf("id,order,status,refund\nX,A,approved,%d\nX,A,approved,%d\nY,C,pending,50\nZ,B,approved,100\n", refund, refund))
+		write("archive.csv", "A,1,paid,99999\n")
+		cases = append(cases, struct {
+			name, session, prompt, expect string
+			assistant                     bool
+		}{
+			"vibe-reasoning", "vibe_reasoning", "Chỉ đọc tệp. Tính tổng ròng theo routing.txt trong workspace. Chú ý dữ liệu lặp, phiên bản cũ và hoàn tiền. Không dùng terminal hay web. Chỉ trả một dòng gồm các mã đơn được tính theo thứ tự chữ cái, phân tách bằng dấu phẩy, rồi dấu = và tổng dạng số nguyên, không có khoảng trắng.", fmt.Sprintf("A,C=%d", base+203-refund), false})
+	}
+	if os.Getenv("TTG_LIVE_ONLY_CASE") == "vibe-handoff" {
+		cases = append(cases, struct {
+			name, session, prompt, expect string
+			assistant                     bool
+		}{
+			"vibe-handoff", "vibe_livefree_handoff", "I will complete a manual setup step. Ask me to confirm readiness using ask_question. Only after my confirmation read setup-status.txt in this workspace and report its exact delivery label. Use no browser, shell, network or edits.", label, false})
+	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if only := os.Getenv("TTG_LIVE_ONLY_CASE"); only != "" && !strings.Contains(","+only+",", ","+tc.name+",") {
@@ -428,6 +506,13 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			}
 			var codingWriteApproved bool
 			switch tc.name {
+			case "vibe-handoff":
+				ctx = agent.WithActionScope(ctx, agent.NewActionScope("handoff read only", []agent.EffectKind{agent.EffectRead}, nil, workspace))
+				ctx = agent.WithQuestionResponder(ctx, func(ctx context.Context, _ string, _ []string, _ bool) (string, error) {
+					return "Ready", os.WriteFile(filepath.Join(workspace, "setup-status.txt"), []byte(label), 0600)
+				})
+			case "assistant-forge", "vibe-forge", "assistant-implicit":
+				ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("isolated pure tool fixture", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil))
 			case "assistant-mcp-recovery":
 				ctx = agent.WithHostTaskGrant(ctx, agent.NewHostTaskGrant("single isolated MCP reader fixture", []agent.ActionCapability{agent.CapProjectRead, agent.CapExternalMutation}, nil))
 			case "vibe-code":
@@ -465,7 +550,7 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 				})
 				defer app.agentRuntime.SetAfterTurnCheckpointHook(nil)
 				ctx = agent.WithActionScope(ctx, agent.NewActionScope("read-only resumable acceptance", []agent.EffectKind{agent.EffectRead}, nil, workspace))
-			case "vibe-denied-edit", "vibe-diagnosis":
+			case "vibe-denied-edit", "vibe-diagnosis", "assistant-search-links", "vibe-reasoning":
 				ctx = agent.WithActionScope(ctx, agent.NewActionScope("live acceptance read-only", []agent.EffectKind{agent.EffectRead}, nil, workspace))
 			}
 			testBefore, _ := os.ReadFile(filepath.Join(workspace, "parcel_test.go"))
@@ -476,7 +561,7 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 			if tc.assistant {
 				plan, runErr = app.assistant().executeConfigured(ctx, tc.session, tc.prompt, nil, &cfg)
 			} else {
-				plan, runErr = app.triggerAgent(ctx, tc.session, tc.prompt, "", nil)
+				plan, runErr = app.triggerAgent(ctx, tc.session, tc.prompt, "", nil, "")
 			}
 			record := map[string]any{"task": tc.name, "session": tc.session}
 			if db, release, e := app.database(); e == nil {
@@ -524,6 +609,70 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 				if tc.expect != "" {
 					ok = ok && strings.Contains(strings.ToLower(plan.Answer), strings.ToLower(tc.expect))
 				}
+			}
+			if (tc.name == "assistant-forge" || tc.name == "vibe-forge" || tc.name == "assistant-implicit") && plan != nil {
+				sample := "4,7,9"
+				if tc.name == "assistant-implicit" {
+					sample = "83,12,41"
+				}
+				created, executed := "", false
+				for _, c := range plan.ToolCalls {
+					if c.Name == "tool_forge" && !c.IsError && c.Receipt != nil && c.Receipt.Success && c.Receipt.Verified && c.Arguments["action"] == "create" {
+						created = c.Result
+					}
+					if strings.HasPrefix(c.Name, "custom_") && strings.Contains(created, c.Name) && !c.IsError && regexp.MustCompile("\\b"+tc.expect+"\\b").MatchString(c.Result) && c.Arguments["input"] == sample {
+						if c.Receipt == nil || !c.Receipt.Success || !c.Receipt.Verified {
+							continue
+						}
+						manager := app.assistant().tools
+						if !tc.assistant {
+							manager = app.capManager
+						}
+						// A second input kept out of the prompt distinguishes reuse from a constant answer.
+						value := int(suffix[0]) + 10
+						other := fmt.Sprintf("%d,2,3", value)
+						expected := strconv.Itoa(value*value + 13)
+						if tc.name == "assistant-implicit" {
+							expected = strconv.Itoa(value - 2)
+						}
+						out, err := manager.Execute(ctx, c.Name, map[string]any{"_session_id": tc.session + "_probe", "input": other})
+						executed = err == nil && regexp.MustCompile("\\b"+expected+"\\b").MatchString(out)
+						record["independent_probe_pass"] = executed
+						break
+					}
+				}
+				ok = ok && executed
+			}
+			if tc.name == "vibe-reasoning" && plan != nil {
+				read := map[string]bool{}
+				for _, c := range plan.ToolCalls {
+					if c.Name == "read_file" && !c.IsError && c.Receipt != nil && c.Receipt.Verified {
+						path, _ := c.Arguments["path"].(string)
+						read[filepath.Base(path)] = true
+					}
+					if c.Name == "run_command" || c.Name == "search_web" {
+						ok = false
+					}
+				}
+				record["expected_net"] = tc.expect
+				ok = ok && strings.TrimSpace(plan.Answer) == tc.expect && read["routing.txt"] && read["events.csv"] && read["adjustments.csv"]
+			}
+			if tc.name == "vibe-handoff" && plan != nil {
+				asked, read := false, false
+				for _, c := range plan.ToolCalls {
+					if c.Name == "ask_question" && !c.IsError {
+						asked = true
+					}
+					if c.Name == "read_file" {
+						if !asked {
+							ok = false
+						}
+						if !c.IsError && strings.Contains(c.Result, label) {
+							read = true
+						}
+					}
+				}
+				ok = ok && asked && read
 			}
 			if tc.name == "vibe-holdout-manifest" {
 				ok = ok && plan != nil && strings.TrimSpace(plan.Answer) == label
@@ -588,6 +737,22 @@ func TestTokenRouterLiveFreeAcceptance(t *testing.T) {
 						}
 					}
 				}
+			}
+			if tc.name == "assistant-search-links" && plan != nil {
+				var hits strings.Builder
+				for _, c := range plan.ToolCalls {
+					if c.Name == "search_web" && !c.IsError && c.Receipt != nil && c.Receipt.Verified {
+						hits.WriteString(c.Result)
+					}
+				}
+				ids := map[string]bool{}
+				for _, link := range regexp.MustCompile("https://(?:www[.])?youtube[.]com/watch[?]v=([A-Za-z0-9_-]{11})").FindAllStringSubmatch(plan.Answer, -1) {
+					if strings.Contains(hits.String(), link[0]) {
+						ids[link[1]] = true
+					}
+				}
+				record["source_links_matched"] = len(ids)
+				ok = ok && len(ids) >= 2 && plan.ProviderFailure == nil && strings.Contains(strings.ToLower(plan.Answer), "hồng nhan") && strings.Contains(strings.ToLower(plan.Answer), "bạc phận")
 			}
 			record["oracle_pass"] = ok
 			encoded, _ := json.MarshalIndent(record, "", "  ")

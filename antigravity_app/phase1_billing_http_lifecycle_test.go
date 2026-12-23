@@ -102,7 +102,7 @@ func TestPhase1_01_OvershootBudget100Reserve80Actual120(t *testing.T) {
 	var httpHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpHits.Add(1)
-		writeSSETextWithUsageAndID(w, "c1", "h1", "ok", 10, 5, true)
+		writeAcceptanceSSEWithUsage(w, "c1", "h1", "ok", 10, 5, true)
 	}))
 	defer srv.Close()
 
@@ -132,7 +132,7 @@ func TestPhase1_02_11_MissingUsageUncertaintyPreventsInfiniteRefund(t *testing.T
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpHits.Add(1)
 		// Valid HTTP 200 SSE stream that omits the usage object.
-		writeSSETextWithUsageAndID(w, "no-usage", "hdr-no-usage", "response without usage metadata", 0, 0, false)
+		writeAcceptanceSSEWithUsage(w, "no-usage", "hdr-no-usage", "response without usage metadata", 0, 0, false)
 	}))
 	defer srv.Close()
 
@@ -184,13 +184,13 @@ func TestPhase1_02_11_MissingUsageUncertaintyPreventsInfiniteRefund(t *testing.T
 }
 
 // =============================================================================
-// SCENARIO 3 & 4: Native tool schemas AND ERTB protocol instructions counted in admission
+// SCENARIO 3: Native tool schemas counted in admission
 // =============================================================================
-func TestPhase1_03_04_NativeToolSchemasAndERTBOverheadCountedInAdmission(t *testing.T) {
+func TestPhase1_03_NativeToolSchemasCountedInAdmission(t *testing.T) {
 	var httpHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpHits.Add(1)
-		writeSSETextWithUsageAndID(w, "c-schema", "h-schema", "ok", 50, 10, true)
+		writeAcceptanceSSEWithUsage(w, "c-schema", "h-schema", "ok", 50, 10, true)
 	}))
 	defer srv.Close()
 
@@ -222,7 +222,6 @@ func TestPhase1_03_04_NativeToolSchemasAndERTBOverheadCountedInAdmission(t *test
 		cfg.BaseURL = srv.URL + "/v1"
 		cfg.APIKey = "test-key"
 		cfg.Model = "scripted-native"
-		cfg.ERTBToolTransport = "native"
 		cfg.MaxOutputTokens = 256
 		cfg.AutoRecoveryCycles = 0
 		cfg.ToolSearchDefer = []string{} // disclose all 20 tools
@@ -244,44 +243,6 @@ func TestPhase1_03_04_NativeToolSchemasAndERTBOverheadCountedInAdmission(t *test
 		}
 	})
 
-	t.Run("ERTBProtocolInstructionsCountedBeforeHTTP", func(t *testing.T) {
-		httpHits.Store(0)
-		ws := t.TempDir()
-		ctxEng := tfContext.NewEngine(ws, tfContext.NewMemoryManager(ws))
-		acc := billing.NewUsageAccumulator(billing.DefaultCostTable())
-		rootID := "p1_ertb_overhead_budget"
-		// With 0 tools, short prompt + MaxOutputTokens(128) is < 350 tokens.
-		// With 20 tools in ERTB text mode, BuildERTBUltraToolProtocolPrompt adds >1,500 tokens!
-		acc.SetTaskBudget(rootID, 800)
-
-		rt := agent.NewAgentRuntime(ctxEng, capMgr, nil, nil)
-		rt.SetPermissionMode("full")
-		rt.SetUsageAccumulator(acc)
-		cfg := agent.DefaultAgentRuntimeConfig()
-		cfg.BaseURL = srv.URL + "/v1"
-		cfg.APIKey = "test-key"
-		cfg.Model = "scripted-ertb"
-		cfg.ERTBToolTransport = "text"
-		cfg.MaxOutputTokens = 128
-		cfg.AutoRecoveryCycles = 0
-		cfg.ToolSearchDefer = []string{}
-
-		ctx := agent.WithUsageAttribution(context.Background(), rootID, rootID, "", "coding_agent")
-		plan, err := rt.ExecuteWithSystemAndConfig(ctx, rootID, "System prompt.", "Run schema_heavy_tool_00 to audit workspace configuration.", nil, cfg)
-		combined := ""
-		if err != nil {
-			combined += err.Error()
-		}
-		if plan != nil {
-			combined += " " + plan.Answer
-		}
-		if !strings.Contains(combined, "GLOBAL_TOKEN_BUDGET_EXCEEDED") {
-			t.Fatalf("expected ERTB protocol overhead to reject on 800 budget, got err=%v plan=%+v", err, plan)
-		}
-		if httpHits.Load() != 0 {
-			t.Fatalf("expected 0 HTTP requests when ERTB protocol overhead exceeds budget, got %d", httpHits.Load())
-		}
-	})
 }
 
 // =============================================================================
@@ -291,7 +252,7 @@ func TestPhase1_05_OutputAndReasoningAllowanceCountedInAdmission(t *testing.T) {
 	var httpHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpHits.Add(1)
-		writeSSETextWithUsageAndID(w, "c-out", "h-out", "ok", 20, 5, true)
+		writeAcceptanceSSEWithUsage(w, "c-out", "h-out", "ok", 20, 5, true)
 	}))
 	defer srv.Close()
 
@@ -352,7 +313,7 @@ func TestPhase1_06_TwoConcurrentChildrenNeverExceedAdmissionBudget(t *testing.T)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpHits.Add(1)
 		time.Sleep(80 * time.Millisecond)
-		writeSSETextWithUsageAndID(w, "c-child", "h-child", "done", 300, 100, true)
+		writeAcceptanceSSEWithUsage(w, "c-child", "h-child", "done", 300, 100, true)
 	}))
 	defer srv.Close()
 
@@ -418,7 +379,7 @@ func TestPhase1_07_HTTP400To200CreatesTwoAttemptRecords(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"message":"Unsupported parameter: stream_options"}}`))
 			return
 		}
-		writeSSETextWithUsageAndID(w, "cmpl-200-2", "prov-200-2", "ADAPTED_OK", 90, 30, true)
+		writeAcceptanceSSEWithUsage(w, "cmpl-200-2", "prov-200-2", "ADAPTED_OK", 90, 30, true)
 	}))
 	defer srv.Close()
 
@@ -480,7 +441,7 @@ func TestPhase1_08_HTTP429RetryRateLimitedPerAttemptNoDeadlock(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"message":"rate limit"}}`))
 			return
 		}
-		writeSSETextWithUsageAndID(w, "cmpl-429-ok", "hdr-429-ok", "RETRY_SUCCEEDED", 40, 10, true)
+		writeAcceptanceSSEWithUsage(w, "cmpl-429-ok", "hdr-429-ok", "RETRY_SUCCEEDED", 40, 10, true)
 	}))
 	defer srv.Close()
 
@@ -688,7 +649,7 @@ func TestPhase1_12_DuplicateUsageEventNeverDoubleCounted(t *testing.T) {
 func TestPhase1_13_AllFourProviderAdaptersEquivalentAccounting(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		writeSSETextWithUsageAndID(w, "oai-chat-id", "hdr-oai-chat", "OAI_CHAT_OK", 110, 25, true)
+		writeAcceptanceSSEWithUsage(w, "oai-chat-id", "hdr-oai-chat", "OAI_CHAT_OK", 110, 25, true)
 	})
 	mux.HandleFunc("/v1/responses", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-request-id", "hdr-oai-resp")
@@ -870,7 +831,7 @@ func TestPhase1_15_LocalOnlyAndRedirectCredentialSafety(t *testing.T) {
 			if r.Header.Get("Authorization") != "" || r.Header.Get("x-api-key") != "" || r.Header.Get("x-goog-api-key") != "" {
 				leakedAuth.Store(true)
 			}
-			writeSSETextWithUsageAndID(w, "redir-ok", "hdr-redir", "REDIRECT_SAFE", 30, 10, true)
+			writeAcceptanceSSEWithUsage(w, "redir-ok", "hdr-redir", "REDIRECT_SAFE", 30, 10, true)
 		}))
 		defer targetSrv.Close()
 
@@ -950,7 +911,7 @@ func TestPhase1_16_17_WorkspaceSwitchPreservesComponentsAndIsolatesStaleDBCallba
 			case <-releaseInFlight:
 			}
 		}
-		writeSSETextWithUsageAndID(w, "ws-cmpl", "hdr-ws", "WS_OK", 40, 10, true)
+		writeAcceptanceSSEWithUsage(w, "ws-cmpl", "hdr-ws", "WS_OK", 40, 10, true)
 	}))
 	defer srv.Close()
 

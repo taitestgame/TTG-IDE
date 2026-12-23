@@ -620,7 +620,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
   const changedFilesMap = new Map<string, ChangedFileSummary>();
   toolCalls.forEach((tc) => {
     const isEdit = ['write_file', 'create_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'modify_file'].includes(tc.name);
-    if (!isEdit) return;
+    if (!isEdit || tc.isError || !tc.result) return;
 
     const args = tc.arguments || {};
     const rawPath = args.path || args.targetFile || args.TargetFile || args.AbsolutePath || args.filePath || '';
@@ -1053,6 +1053,13 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
             (typeof args.file === 'string' && args.file !== 'file' ? args.file : '') ||
             '';
           const filename = rawPath ? String(rawPath).split(/[/\\]/).filter(Boolean).pop() || rawPath : 'index.html';
+          if (seg.tc.isError) {
+            return (
+              <div key={seg.id} role="status" title={seg.tc.result || undefined} style={{ color: '#f87171', fontSize: '13px', padding: '3px 0' }}>
+                Sửa tệp thất bại · {rawPath || seg.tc.name}
+              </div>
+            );
+          }
 
           let startLine = Number(args.StartLine || args.startLine) || 1;
           let endLine = Number(args.EndLine || args.endLine) || 0;
@@ -1090,7 +1097,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                 className="hover:text-white group"
               title={`Open and highlight this code in the editor (${filename} L${startLine}-L${endLine})`}
               >
-                <span style={{ color: '#9ca3af' }}>{seg.diff.isNew === null ? 'Updated' : seg.diff.isNew ? 'Created' : 'Modified'}</span>
+                <span style={{ color: '#9ca3af' }}>{!seg.tc.result ? 'Đang sửa' : seg.diff.isNew === null ? 'Updated' : seg.diff.isNew ? 'Created' : 'Modified'}</span>
                 <StandardFileIcon filename={filename} size={15} />
                 <span style={{ color: '#f4f4f5', fontWeight: 500 }} className="group-hover:underline">
                   {filename}
@@ -1108,10 +1115,11 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
         if (seg.type === 'cmd') {
           const cmd = String(seg.tc.arguments?.command || seg.tc.arguments?.CommandLine || seg.tc.arguments?.cmd || '').trim();
           const output = String(seg.tc.result || '').trim();
+          const needsReconciliation = seg.tc.receipt?.outcome === 'unknown_outcome' || output.includes('UNKNOWN_OUTCOME');
           const isCmdExecuting = isLive && !seg.tc.result && sIdx === blocks.length - 1;
           const hasError = Boolean(seg.tc.isError) || output.includes('ParserError') || output.includes("The token '&&'") || output.includes('SyntaxError');
           const isBackground = output.includes('[TIEN TRINH CHAY NGAM]') || output.includes('TaskId:');
-          const isCmdExpanded = expandedCmds[seg.id] ?? hasError;
+          const isCmdExpanded = expandedCmds[seg.id] ?? (hasError || needsReconciliation);
           const isCopied = copiedCmds[seg.id] ?? false;
 
           const taskIdMatch = output.match(/TaskId:\s*["']?([^"'\s]+)["']?/);
@@ -1176,7 +1184,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                 className="group"
               >
                 <span style={{ color: '#a1a1aa', fontSize: '13px', fontWeight: 500 }}>
-                  {isCmdExecuting ? 'Running' : isBackground ? 'Running in background' : hasError ? 'Command failed' : 'Ran'}
+                  {isCmdExecuting ? 'Running' : needsReconciliation ? 'Cần đối soát' : isBackground ? 'Running in background' : hasError ? 'Command failed' : 'Ran'}
                 </span>
                 <Terminal size={13} color={isKilled ? '#f87171' : hasError ? '#f87171' : isBackground ? '#fbbf24' : '#38bdf8'} style={{ flexShrink: 0 }} />
 
@@ -1241,6 +1249,10 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                     <Loader2 size={10} className="animate-spin" />
                     <span>Running...</span>
                   </span>
+                ) : needsReconciliation ? (
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', color: '#fbbf24', fontSize: '11px' }}>
+                    <AlertTriangle size={12} /> Cần đối soát
+                  </span>
                 ) : hasError ? (
                   <span
                     style={{
@@ -1271,7 +1283,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                   >
                     <span>⏳ Background</span>
                   </span>
-                ) : (
+                ) : seg.tc.receipt?.verified ? (
                   <span
                     style={{
                       display: 'inline-flex',
@@ -1285,7 +1297,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                   >
                     <CheckCircle2 size={12} />
                   </span>
-                )}
+                ) : null}
 
                 {output ? (
                   isCmdExpanded ? <ChevronDown size={12} color="#71717a" /> : <ChevronRight size={12} color="#71717a" />
@@ -1357,7 +1369,7 @@ export const TrajectoryStream: React.FC<TrajectoryStreamProps> = ({
                         }}
                       />
                       <span style={{ color: '#d4d4d8', fontWeight: 600 }}>
-                        {isKilled ? 'Process stopped' : hasError ? 'PowerShell (Parser / Execution Error)' : isBackground ? 'Background task' : 'PowerShell Console'}
+                        {isKilled ? 'Process stopped' : needsReconciliation ? 'WAL cần đối soát kết quả lệnh' : hasError ? 'Lỗi thực thi terminal' : isBackground ? 'Background task' : 'PowerShell Console'}
                       </span>
                     </div>
 

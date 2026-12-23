@@ -65,6 +65,7 @@ export interface AppSidebarProps {
   sessions: SidebarSessionItem[];
   currentSessionId: string;
   runningSessionId?: string | null;
+  runningSessionIds?: readonly string[];
   onSelectSession: (sess: { id: string; title: string }) => void;
   onNewConversation: () => void;
   onDeleteSession: (e: React.MouseEvent, id: string) => void;
@@ -72,6 +73,7 @@ export interface AppSidebarProps {
   onOpenCommandPalette: () => void;
   onOpenSettings: (tab?: string) => void;
   assistantSessions?: SidebarSessionItem[];
+  onDeleteAssistantSession?: (id: string) => void;
   currentAssistantSessionId?: string;
   onSelectAssistantSession?: (id: string) => void;
   onNewAssistantConversation?: () => void;
@@ -95,6 +97,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
   sessions,
   currentSessionId,
   runningSessionId,
+  runningSessionIds,
   onSelectSession,
   onNewConversation,
   onDeleteSession,
@@ -102,6 +105,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
   onOpenCommandPalette,
   onOpenSettings,
   assistantSessions = [],
+  onDeleteAssistantSession,
   currentAssistantSessionId = '',
   onSelectAssistantSession,
   onNewAssistantConversation,
@@ -455,6 +459,30 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
                                 <MessageSquare size={12} style={{ flexShrink: 0, opacity: 0.7 }} />
                                 <span>{sess.title || VI.nav.newConversation}</span>
                               </button>
+                              <button
+                                type="button"
+                                className="ttg-session-more"
+                                aria-label="Tùy chọn phiên Trợ lý"
+                                aria-expanded={openMenuId === sess.id}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={() => setOpenMenuId(openMenuId === sess.id ? null : sess.id)}
+                              >
+                                <MoreHorizontal size={13} />
+                              </button>
+                              {openMenuId === sess.id && (
+                                <div className="workbench-history-menu ttg-animate-popover" onMouseDown={(e) => e.stopPropagation()}>
+                                  <button
+                                    type="button"
+                                    style={{ color: 'var(--ttg-danger)', display: 'flex', alignItems: 'center', gap: 6 }}
+                                    onClick={() => {
+                                      setOpenMenuId(null);
+                                      onDeleteAssistantSession?.(sess.id);
+                                    }}
+                                  >
+                                    <Trash2 size={12} /> Xóa phiên
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           );
                         })
@@ -535,7 +563,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = memo(({
                       ) : (
                         filteredSessions.slice(0, 40).map((sess) => {
                           const isActive = sess.id === currentSessionId;
-                          const isRunning = sess.id === runningSessionId;
+                          const isRunning = sess.id === runningSessionId || runningSessionIds?.includes(sess.id);
                           return (
                             <div
                               key={sess.id}

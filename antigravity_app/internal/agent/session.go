@@ -298,6 +298,13 @@ func (h *AgentRuntime) SetPermissionMode(mode string) {
 }
 
 // [AgentRuntime.RequestToolApproval] Tác dụng: Xử lý nghiệp vụ request công cụ (Tool Call) yêu cầu phê duyệt quyền | Gọi tới: reportProgress, UnixNano, registerApproval, removeApproval, h.emit, ctx.Err.
+type toolApprovalObserverKey struct{}
+
+// WithToolApprovalObserver mirrors pending requests to an additional operator view.
+func WithToolApprovalObserver(ctx context.Context, observe func(AgentEvent)) context.Context {
+	return context.WithValue(ctx, toolApprovalObserverKey{}, observe)
+}
+
 func (h *AgentRuntime) RequestToolApproval(ctx context.Context, sessionID, requestID, toolName, reason string, args map[string]any) (bool, error) {
 	reportProgress(ctx, "Đang chờ bạn phê duyệt: "+toolName)
 	if requestID == "" {
@@ -307,13 +314,19 @@ func (h *AgentRuntime) RequestToolApproval(ctx context.Context, sessionID, reque
 	defer h.sessions.lifecycle.removeApproval(requestID)
 
 	h.emit("status", sessionID, StatusAwaitingApproval)
-	h.emit("approval_required", sessionID, map[string]any{
+	payload := map[string]any{
 		"requestId": requestID,
 		"toolName":  toolName,
 		"reason":    reason,
 		"arguments": args,
-	})
-	defer h.emit("approval_resolved", sessionID, map[string]any{"requestId": requestID})
+	}
+	resolved := map[string]any{"requestId": requestID}
+	if observe, _ := ctx.Value(toolApprovalObserverKey{}).(func(AgentEvent)); observe != nil {
+		observe(AgentEvent{Type: "approval_required", SessionID: sessionID, Payload: payload})
+		defer observe(AgentEvent{Type: "approval_resolved", SessionID: sessionID, Payload: resolved})
+	}
+	h.emit("approval_required", sessionID, payload)
+	defer h.emit("approval_resolved", sessionID, resolved)
 	select {
 	case approved := <-answer:
 		return approved, nil

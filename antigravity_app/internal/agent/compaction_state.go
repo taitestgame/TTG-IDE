@@ -197,6 +197,8 @@ type CompactionState struct {
 	BaseRevision                int64            `json:"base_revision,omitempty"`
 	Revision                    int64            `json:"revision"`
 	CompactionCount             int              `json:"compaction_count"`
+	WindowInputBytes int `json:"window_input_bytes,omitempty"`
+	WindowOutputBytes int `json:"window_output_bytes,omitempty"`
 	NativeProjectedMessages     int              `json:"native_projected_messages,omitempty"`
 	UpdatedAt                   string           `json:"updated_at"`
 	OriginalObjective           string           `json:"original_objective,omitempty"`

@@ -119,6 +119,30 @@ func startTerminalAppContainer(ctx, taskCtx context.Context, cmd *exec.Cmd, outp
 	if err := os.Mkdir(work, 0700); err != nil {
 		return nil, nil, nil, err
 	}
+	// Windows redirects TEMP for the AppContainer into its profile under the
+	// provided LocalAppData. Keep that profile under the private staging root.
+	temp := filepath.Join(stage, "Packages", strings.ToLower(windows.UTF16PtrToString(name)), "AC", "Temp")
+	if err := os.MkdirAll(temp, 0700); err != nil {
+		return nil, nil, nil, err
+	}
+	tempSD, err := windows.SecurityDescriptorFromString(fmt.Sprintf(
+		"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;%s)(A;OICI;0x1301bf;;;%s)S:(ML;OICI;NW;;;LW)", user.User.Sid, sid))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tempDACL, _, err := tempSD.DACL()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tempLabel, _, err := tempSD.SACL()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := windows.SetNamedSecurityInfo(temp, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION|windows.LABEL_SECURITY_INFORMATION,
+		nil, nil, tempDACL, tempLabel); err != nil {
+		return nil, nil, nil, err
+	}
 	argv, err := prepare(stage, work)
 	if err != nil {
 		return nil, nil, nil, err
@@ -136,7 +160,7 @@ func startTerminalAppContainer(ctx, taskCtx context.Context, cmd *exec.Cmd, outp
 		return nil, nil, nil, err
 	}
 	env, err := buildUTF16EnvironmentBlock([]string{
-		"SystemRoot=" + os.Getenv("SystemRoot"), "TEMP=" + stage, "TMP=" + stage,
+		"SystemRoot=" + os.Getenv("SystemRoot"), "TEMP=" + temp, "TMP=" + temp,
 		"APPDATA=" + stage, "LOCALAPPDATA=" + stage, "USERPROFILE=" + stage,
 	})
 	if err != nil {
@@ -273,6 +297,16 @@ func verifyNodeAppContainer(process windows.Handle, sid, registryRead *windows.S
 }
 
 func stageNodeTestInputs(ctx context.Context, source, dest string) error {
+	return stageOfflineTree(ctx, source, dest, func(rel string, entry fs.DirEntry) bool {
+		name := strings.ToLower(entry.Name())
+		return name == ".git" || name == ".ttgide"
+	})
+}
+
+func stageOfflineTree(ctx context.Context, source, dest string, omit func(string, fs.DirEntry) bool) error {
+	if err := verifyNoReparsePointOnPath(source); err != nil {
+		return err
+	}
 	root, err := os.OpenRoot(source)
 	if err != nil {
 		return err
@@ -290,8 +324,7 @@ func stageNodeTestInputs(ctx context.Context, source, dest string) error {
 		if rel == "." {
 			return nil
 		}
-		switch strings.ToLower(entry.Name()) {
-		case ".git", ".ttgide":
+		if omit != nil && omit(rel, entry) {
 			if entry.IsDir() {
 				return fs.SkipDir
 			}
@@ -299,27 +332,34 @@ func stageNodeTestInputs(ctx context.Context, source, dest string) error {
 		}
 		remainingEntries--
 		if remainingEntries < 0 {
-			return fmt.Errorf("Node test snapshot exceeds 12000 entries")
+			return fmt.Errorf("offline execution input exceeds 12000 entries")
 		}
 		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
 		if win, ok := info.Sys().(*syscall.Win32FileAttributeData); ok && win.FileAttributes&fileAttributeReparsePoint != 0 {
-			return fmt.Errorf("Node test snapshot rejects reparse point %q", rel)
+			return fmt.Errorf("offline execution input rejects reparse point %q", rel)
 		}
 		path := filepath.Join(dest, filepath.FromSlash(rel))
 		if info.IsDir() {
 			return os.Mkdir(path, 0700)
 		}
 		if !info.Mode().IsRegular() || info.Size() > remainingBytes {
-			return fmt.Errorf("Node test snapshot cannot include %q within its file and size limits", rel)
+			return fmt.Errorf("offline execution input cannot include %q within its file and size limits", rel)
 		}
 		f, err := root.Open(filepath.FromSlash(rel))
 		if err != nil {
 			return err
 		}
 		defer f.Close()
+		var opened windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &opened); err != nil {
+			return err
+		}
+		if opened.NumberOfLinks != 1 || opened.FileAttributes&(fileAttributeReparsePoint|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+			return fmt.Errorf("offline execution input is not an independent regular file: %q", rel)
+		}
 		n, err := writeNodeTestFile(f, path, remainingBytes)
 		remainingBytes -= n
 		return err

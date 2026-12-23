@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { WailsService } from '../../services/wailsBridge';
+import { InteractiveTerminal } from './InteractiveTerminal';
 
 // [VSCodeTerminalProps] Tác dụng: Giao diện (interface) định nghĩa hợp đồng phương thức cho vs code cửa sổ dòng lệnh Terminal props | Liên kết: frontend/src/components/terminal/VSCodeTerminal.tsx.
 interface VSCodeTerminalProps {
@@ -31,7 +32,7 @@ interface TermEntry {
 }
 
 export const VSCodeTerminal: React.FC<VSCodeTerminalProps> = ({
-  workspace = 'C:\\code\\python\\Anchuyennganh',
+  workspace = '',
   height = 260,
   onClose,
 }) => {
@@ -42,6 +43,7 @@ export const VSCodeTerminal: React.FC<VSCodeTerminalProps> = ({
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [isRunning, setIsRunning] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
+  const [interactive, setInteractive] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -49,7 +51,7 @@ export const VSCodeTerminal: React.FC<VSCodeTerminalProps> = ({
   // Chuẩn hóa đường dẫn hiển thị theo chuẩn Windows PowerShell
   const displayWs = workspace
     ? workspace.replace(/\//g, '\\')
-    : 'C:\\code\\python\\Anchuyennganh';
+    : 'Workspace';
 
   // Tự động cuộn xuống dòng mới nhất khi có kết quả
   useEffect(() => {
@@ -159,6 +161,11 @@ export const VSCodeTerminal: React.FC<VSCodeTerminalProps> = ({
           </button>
         </div>
         <div className="ttg-terminal-toolbar" role="group" aria-label="Điều khiển Terminal">
+          <button type="button" className="ttg-terminal-tab" aria-pressed={interactive}
+            title="Terminal người dùng với quyền của tài khoản Windows"
+            onClick={() => { setActiveTab('terminal'); setInteractive((value) => !value); }}>
+            PTY
+          </button>
           <span className="ttg-terminal-shell" title="Windows PowerShell">
             <TerminalIcon size={14} strokeWidth={1.7} />
             PowerShell
@@ -219,6 +226,8 @@ export const VSCodeTerminal: React.FC<VSCodeTerminalProps> = ({
             Chạy lệnh build/test hoặc linter trong Terminal để kiểm chứng lỗi thực tế của workspace.
           </div>
         </div>
+      ) : interactive ? (
+        <InteractiveTerminal workspace={workspace} />
       ) : (
         /* Real Interactive PowerShell Terminal (Exact match to screenshot) */
         <div
@@ -277,7 +286,7 @@ export const VSCodeTerminal: React.FC<VSCodeTerminalProps> = ({
             </div>
           )}
 
-          {/* Active Prompt Line (Exact match to user's screenshot: o PS C:\code\python\Anchuyennganh> []) */}
+          {/* Active Prompt Line */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <span style={{ color: '#64748b', fontSize: '10px' }}>○</span>
             <span style={{ color: '#f1f5f9', fontWeight: 500, whiteSpace: 'nowrap' }}>

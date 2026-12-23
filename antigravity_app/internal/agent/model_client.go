@@ -789,6 +789,7 @@ func (h *AgentRuntime) callModelOrFallbackWithConfig(ctx context.Context, sessio
 	if cause := context.Cause(ctx); cause != nil {
 		err = cause
 	}
+	h.emit("provider_finished", sessionID, map[string]any{"model": cfg.Model, "failed": err != nil})
 	if hooks.AfterModel != nil {
 		hooks.AfterModel(ctx, sessionID, output, err)
 	}
@@ -798,11 +799,17 @@ func (h *AgentRuntime) callModelOrFallbackWithConfig(ctx context.Context, sessio
 // CallQuickChat executes a single-turn chat completion without tool schemas using the configured model route and fallbacks.
 // [AgentRuntime.CallQuickChat] Tác dụng: Gọi kết nối tới quick chat | Gọi tới: h.callModelOrFallbackWithConfig.
 func (h *AgentRuntime) CallQuickChat(ctx context.Context, cfg AgentRuntimeConfig, systemPrompt, userPrompt string) (string, error) {
+	return h.CallScopedQuickChat(ctx, cfg, "quick_chat", systemPrompt, userPrompt)
+}
+
+// CallScopedQuickChat sends only the supplied text and attributes the request
+// to its caller's session. It does not load history or expose tools.
+func (h *AgentRuntime) CallScopedQuickChat(ctx context.Context, cfg AgentRuntimeConfig, session, systemPrompt, userPrompt string) (string, error) {
 	messages := []map[string]any{
 		{"role": "system", "content": systemPrompt},
 		{"role": "user", "content": userPrompt},
 	}
-	out, err := h.callModelOrFallbackWithConfig(ctx, "quantum_council", cfg, messages, nil)
+	out, err := h.callModelOrFallbackWithConfig(ctx, session, cfg, messages, nil)
 	if err != nil {
 		return "", err
 	}
@@ -927,6 +934,11 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		"stream":                                 true,
 		"stream_options":                         map[string]any{"include_usage": true},
 	}
+	// A gateway may end a stream without delivering the last tool delta.
+	if whole, _ := ctx.Value(nativeWholeReplyKey{}).(bool); whole {
+		reqBody["stream"] = false
+		delete(reqBody, "stream_options")
+	}
 	visionCount := imageBlockCount(normalizedMessages)
 	if useNativeTools {
 		reqBody["tools"] = sanitizeToolSchemas(tools)
@@ -985,7 +997,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		if e == nil {
 			return false
 		}
-		if isProviderPhaseTimeout(e) || errors.Is(e, ErrProviderDailyQuotaExhausted) || modelRequestGuardFromContext(ctx) != nil {
+		if errors.Is(e, errProviderStepFull) || isProviderPhaseTimeout(e) || errors.Is(e, ErrProviderDailyQuotaExhausted) || modelRequestGuardFromContext(ctx) != nil {
 			return true
 		}
 		msg := e.Error()
@@ -1020,7 +1032,12 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 				retryable = false
 			}
 		}
-		if !retryable || ctx.Err() != nil {
+		step, _ := ctx.Value(providerStepKey{}).(*providerStep)
+		if !retryable || isNativeLoopbackConnectionRefused(err) || ctx.Err() != nil || step.full() || modelRequestGuardFromContext(ctx) != nil {
+			break
+		}
+		retryDelay, _ := responseBackoff(resp, attempt)
+		if !roomForProviderRetry(ctx, retryDelay) {
 			break
 		}
 		if resp != nil && curAttempt != nil {
@@ -1029,8 +1046,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 			resp = nil
 			curAttempt = nil
 		}
-		retryDelay := 750 * time.Millisecond * time.Duration(1<<attempt)
-		callbacks.emit("status", sessionID, fmt.Sprintf("AI provider temporarily unavailable; retrying in %s (%d/%d).", retryDelay, attempt+1, maxTransportRetries))
+		callbacks.emit("status", sessionID, fmt.Sprintf("%s · Thử lại sau %s (%d/%d)", cfg.Model, retryDelay.Round(time.Millisecond), attempt+1, maxTransportRetries))
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -1123,7 +1139,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		logger.Log("WARN", "AI-RateLimit", fmt.Sprintf("HTTP 429 model='%s': %s", cfg.Model, string(body)))
 
 		_, viaRecoveryRoute := ctx.Value(modelStreamActivityKey{}).(*modelStreamActivity)
-		if daily || viaRecoveryRoute || len(cfg.FallbackModels) > 0 || retries >= 2 || retryAfter <= 0 || retryAfter > time.Minute || retryWaited+retryAfter > 2*time.Minute {
+		if !roomForProviderRetry(ctx, retryAfter) || daily || viaRecoveryRoute || len(cfg.FallbackModels) > 0 || retries >= 2 || retryAfter <= 0 || retryAfter > time.Minute || retryWaited+retryAfter > 2*time.Minute {
 			delay := ""
 			if retryAfter > 0 {
 				delay = fmt.Sprintf(" Hãy thử lại sau khoảng %s.", formatRetryDelay(retryAfter))
@@ -1151,9 +1167,11 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		}
 	}
 
+	var serverDelay time.Duration
 	// Preserve final HTTP errors so they can be reported with provider details.
 	if resp != nil && resp.StatusCode >= 400 {
 		origStatusCode = resp.StatusCode
+		serverDelay, _ = parseRateLimitDetails(nil, resp.Header.Get("Retry-After"))
 		b, _ := io.ReadAll(resp.Body)
 		origBodyStr = string(b)
 		if curAttempt != nil {
@@ -1174,6 +1192,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 		}
 		if origStatusCode > 0 {
 			provErr := parseProviderErrorFromBody("OpenAI-compatible API", origStatusCode, []byte(origBodyStr))
+			provErr.RetryAfter = max(provErr.RetryAfter, serverDelay)
 			if visionCount > 0 && (origStatusCode == 400 || origStatusCode == 422) {
 				provErr.Message += fmt.Sprintf(" (Lưu ý: Lượt gửi có đính kèm %d ảnh. Endpoint/Model %q có thể không hỗ trợ nhận ảnh trực tiếp hoặc từ chối định dạng ảnh này)", visionCount, cfg.Model)
 			}
@@ -1250,6 +1269,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 			scanner := bufio.NewScanner(resp.Body)
 			scanner.Buffer(make([]byte, 64*1024), 5*1024*1024)
 			sawDone := false
+			malformedEvent := false
 			sseChunkCount := 0
 			for scanner.Scan() {
 				line := strings.TrimSpace(scanner.Text())
@@ -1276,6 +1296,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 					} `json:"choices"`
 				}
 				if json.Unmarshal([]byte(payload), &chunk) != nil {
+					malformedEvent = true
 					continue
 				}
 				if providerRespID == "" && strings.TrimSpace(chunk.ID) != "" {
@@ -1292,7 +1313,9 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 					hasConfirmedOutput = parsedU.HasConfirmedOutput
 					usageIsPartial = parsedU.Partial
 				}
-				if len(chunk.Choices) == 0 {
+				// Read trailing usage even after a corrupt frame, but do not
+				// append deltas that may depend on the missing event.
+				if malformedEvent || len(chunk.Choices) == 0 {
 					syncSSECapture(accumulator, false)
 					continue
 				}
@@ -1316,6 +1339,19 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 					curAttempt.FinishResponse(activeCapture, scanErr, capturedRateLimits)
 				}
 				return partialFinal, scanErr
+			}
+			if malformedEvent {
+				streamErr := &ProviderError{
+					Provider:       "OpenAI-compatible stream",
+					HTTPStatus:     http.StatusBadGateway,
+					ProviderStatus: "INVALID_STREAM",
+					Message:        "The provider sent a malformed JSON event.",
+				}
+				syncSSECapture(accumulator, true)
+				if curAttempt != nil {
+					curAttempt.FinishResponse(activeCapture, streamErr, capturedRateLimits)
+				}
+				return partialFinal, streamErr
 			}
 			finishReason = accumulator.GetFinishReason()
 			var finalizeErr error
@@ -1347,10 +1383,14 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 			// A token-limit stop is a valid, resumable turn. Return the visible
 			// prefix to the ReAct loop so it can append a continuation prompt;
 			// replaying the whole request would duplicate the streamed prefix.
-			if finishReason == "length" && accumulator.HasUserVisibleOutput() {
+			if finishReason == "length" && (accumulator.HasUserVisibleOutput() || len(accumulator.toolCalls) > 0) {
 				partialContent := extractUserStreamText(accumulator.contentBuilder.String())
 				partialThinking, _ := IsolateThinking(accumulator.reasoningBuilder.String())
-				callbacks.emit("status", sessionID, "The provider reached the output limit. Continuing from the received prefix without replaying it.")
+				if len(accumulator.toolCalls) > 0 {
+					// Even a visible preamble does not make a partial tool batch a final answer.
+					partialContent = ""
+				}
+				callbacks.emit("status", sessionID, "The provider reached the output limit.")
 				var finalUsage *ModelUsage
 				if curAttempt != nil {
 					finalUsage = curAttempt.FinishResponse(activeCapture, nil, capturedRateLimits)
@@ -1367,6 +1407,14 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 					FinishReason: finishReason,
 					Usage:        finalUsage,
 				}, nil
+			}
+			// Native sessions own their single bounded whole-response repair.
+			// Reject the entire batch before processing any of its calls.
+			if ctx.Value(providerStepKey{}) != nil && finalizeErr != nil && scanErr == nil && (finishReason == "tool_calls" || finishReason == "stop" || finishReason == "") {
+				if curAttempt != nil {
+					curAttempt.FinishResponse(activeCapture, finalizeErr, capturedRateLimits)
+				}
+				return nil, fmt.Errorf("%w: %w", errNativeInvalidBatch, finalizeErr)
 			}
 			if accumulator.HasUserVisibleOutput() && (scanErr != nil || (!sawDone && finishReason == "")) {
 				detail := fmt.Sprintf("incomplete streamed response (missing completion marker and finish reason; chunks=%d)", sseChunkCount)
@@ -1607,16 +1655,22 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 	}
 	if len(toolCalls) == 0 {
 		if rawTC, ok := msgMap["tool_calls"].([]any); ok && len(rawTC) > 0 {
+			rejectBatch := func(parseErr error) error {
+				if curAttempt != nil {
+					curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
+				}
+				if ctx.Value(providerStepKey{}) != nil {
+					return fmt.Errorf("%w: %w", errNativeInvalidBatch, parseErr)
+				}
+				return parseErr
+			}
 			seenNonStreamIDs := make(map[string]bool, len(rawTC))
 			parsedBatch := make([]ToolCall, 0, len(rawTC))
 			for _, tcItem := range rawTC {
 				tcBytes, mErr := json.Marshal(tcItem)
 				if mErr != nil {
 					parseErr := fmt.Errorf("native tool call batch contains unserializable element: %w", mErr)
-					if curAttempt != nil {
-						curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
-					}
-					return nil, parseErr
+					return nil, rejectBatch(parseErr)
 				}
 				var tc struct {
 					ID           string `json:"id"`
@@ -1628,33 +1682,21 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 				}
 				if uErr := json.Unmarshal(tcBytes, &tc); uErr != nil {
 					parseErr := fmt.Errorf("native tool call batch contains malformed element: %w", uErr)
-					if curAttempt != nil {
-						curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
-					}
-					return nil, parseErr
+					return nil, rejectBatch(parseErr)
 				}
 				if strings.TrimSpace(tc.Function.Name) == "" {
 					parseErr := fmt.Errorf("INVALID_NATIVE_CALL_NAME: native tool call is missing its function name")
-					if curAttempt != nil {
-						curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
-					}
-					return nil, parseErr
+					return nil, rejectBatch(parseErr)
 				}
 				cleanID := strings.TrimSpace(tc.ID)
 				if cleanID == "" {
 					parseErr := fmt.Errorf("INVALID_NATIVE_CALL_ID: native tool call %q is missing its id", tc.Function.Name)
-					if curAttempt != nil {
-						curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
-					}
-					return nil, parseErr
+					return nil, rejectBatch(parseErr)
 				}
 				if cleanID != "" {
 					if seenNonStreamIDs[cleanID] {
 						parseErr := fmt.Errorf("DUPLICATE_TOOL_CALL_ID: duplicate native tool call id %q", cleanID)
-						if curAttempt != nil {
-							curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
-						}
-						return nil, parseErr
+						return nil, rejectBatch(parseErr)
 					}
 					seenNonStreamIDs[cleanID] = true
 				}
@@ -1664,10 +1706,7 @@ func callOpenAICompatible(ctx context.Context, sessionID string, cfg AgentRuntim
 					args, decodeErr = decodeToolArgumentObject(tc.Function.Arguments)
 					if decodeErr != nil {
 						parseErr := fmt.Errorf("native tool call %q has invalid JSON object arguments: %w", tc.Function.Name, decodeErr)
-						if curAttempt != nil {
-							curAttempt.FinishResponse(activeCapture, parseErr, capturedRateLimits)
-						}
-						return nil, parseErr
+						return nil, rejectBatch(parseErr)
 					}
 				}
 				toolCallObj := ToolCall{
@@ -2161,11 +2200,11 @@ func parseRateLimitDetails(body []byte, retryAfterHeader string) (time.Duration,
 	}
 	findRetry(payload)
 
-	if retrySeconds == 0 {
+	if retryAfterHeader != "" {
 		if seconds, err := strconv.ParseFloat(strings.TrimSpace(retryAfterHeader), 64); err == nil && seconds > 0 {
-			retrySeconds = seconds
+			retrySeconds = max(retrySeconds, seconds)
 		} else if retryAt, err := http.ParseTime(retryAfterHeader); err == nil {
-			retrySeconds = time.Until(retryAt).Seconds()
+			retrySeconds = max(retrySeconds, time.Until(retryAt).Seconds())
 		}
 	}
 	if retrySeconds == 0 {
@@ -2175,6 +2214,9 @@ func parseRateLimitDetails(body []byte, retryAfterHeader string) (time.Duration,
 	}
 	if message == "" {
 		message = strings.TrimSpace(string(body))
+	}
+	if retrySeconds >= float64(1<<63)/float64(time.Second) {
+		return time.Duration(1<<63 - 1), message
 	}
 	return time.Duration(retrySeconds * float64(time.Second)), message
 }

@@ -33,7 +33,14 @@ func (g *Gateway) AskQuestion(ctx context.Context, chatID int64, question string
 	}
 	g.pendingQuestions[chatID] = pending
 	g.mu.Unlock()
-	defer func() { g.mu.Lock(); delete(g.pendingQuestions, chatID); g.mu.Unlock() }()
+	defer func() {
+		g.mu.Lock()
+		// Another question can start as soon as the first answer is delivered.
+		if g.pendingQuestions[chatID] == pending {
+			delete(g.pendingQuestions, chatID)
+		}
+		g.mu.Unlock()
+	}()
 	var message strings.Builder
 	message.WriteString("❓ " + question)
 	for i, option := range options {
@@ -47,6 +54,9 @@ func (g *Gateway) AskQuestion(ctx context.Context, chatID int64, question string
 	case <-ctx.Done():
 		return "", ctx.Err()
 	case answer := <-pending.answers:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		return answer, nil
 	}
 }
@@ -59,6 +69,7 @@ func (g *Gateway) answerPendingQuestion(ctx context.Context, chatID int64, answe
 		g.mu.Unlock()
 		return false
 	}
+	answer = strings.TrimSpace(answer)
 	valid := pending.allowCustom || len(pending.options) == 0
 	if index, err := strconv.Atoi(answer); err == nil && index > 0 && index <= len(pending.options) {
 		answer, valid = pending.options[index-1], true

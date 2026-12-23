@@ -1336,6 +1336,20 @@ func RegisterEditFileTool(m *capabilities.Manager, workspaceRoot string) {
 		isCRLF := strings.Contains(rawContent, "\r\n")
 		content := strings.ReplaceAll(rawContent, "\r\n", "\n")
 
+		if patch, _ := args["unified_diff"].(string); patch != "" {
+			updated, err := applyUnifiedHunks(content, patch)
+			if err != nil {
+				return "", err
+			}
+			if isCRLF {
+				updated = strings.ReplaceAll(updated, "\n", "\r\n")
+			}
+			if err := replaceFileBytesChecked(ctx, fullPath, []byte(updated)); err != nil {
+				return "", fmt.Errorf("failed to write file after patch: %w", err)
+			}
+			return fmt.Sprintf("Successfully applied unified diff to file: %s", path), nil
+		}
+
 		rawRepls, ok := args["replacements"].([]any)
 		if !ok || len(rawRepls) == 0 {
 			rawRepls, ok = args["ReplacementChunks"].([]any)
@@ -1435,16 +1449,17 @@ func RegisterEditFileTool(m *capabilities.Manager, workspaceRoot string) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:         "edit_file",
-			Description:  "Edit code in an existing file. Supports single snippet replacement (target/replacement or Cline-style SEARCH/REPLACE diff) and multi-snippet replacements (replacements: [{target, replacement}]). Tolerates whitespace/indentation variations.",
+			Description:  "Edit code in an existing file. Use unified_diff for exact unified diff hunks, or use target/replacement, SEARCH/REPLACE diff, or replacements for snippet edits.",
 			Category:     "fs",
 			RequiresAuth: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"path":        map[string]any{"type": "string", "minLength": 1, "description": "Relative or absolute path of the file to edit"},
-					"target":      map[string]any{"type": "string", "description": "Original code snippet to replace (optional if using diff or replacements)"},
-					"replacement": map[string]any{"type": "string", "description": "New replacement code snippet (optional if using diff or replacements)"},
-					"diff":        map[string]any{"type": "string", "description": "SEARCH/REPLACE diff block (optional)"},
+					"path":         map[string]any{"type": "string", "minLength": 1, "description": "Relative or absolute path of the file to edit"},
+					"unified_diff": map[string]any{"type": "string", "description": "Unified @@ hunks for this existing file, without ---/+++ file headers. All context must match current content exactly."},
+					"target":       map[string]any{"type": "string", "description": "Original code snippet to replace (optional if using diff or replacements)"},
+					"replacement":  map[string]any{"type": "string", "description": "New replacement code snippet (optional if using diff or replacements)"},
+					"diff":         map[string]any{"type": "string", "description": "SEARCH/REPLACE diff block (optional)"},
 					"replacements": map[string]any{
 						"type":        "array",
 						"description": "Array of replacement objects: [{target, replacement, start_line, end_line}] (optional)",

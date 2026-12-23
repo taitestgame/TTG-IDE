@@ -468,6 +468,12 @@ func (h *AgentRuntime) saveResumableCheckpointWithSnapshot(snap runtimeCheckpoin
 				stage = WALStageUnknown
 				stepStatus = "UNKNOWN"
 				hasUnknownOutcome = true
+			} else if tc.Receipt.Outcome == capabilities.OutcomeObserved {
+				// A journaled invocation must not be replayed even when its
+				// side effects have not been verified.
+				outcome = capabilities.OutcomeObserved
+				stage = WALStageCommitted
+				stepStatus = "COMPLETED"
 			} else if tc.Receipt.Success && tc.Receipt.Outcome != capabilities.OutcomeFailed {
 				if tc.Receipt.Outcome == capabilities.OutcomeNoEffect {
 					outcome = capabilities.OutcomeNoEffect
@@ -2467,7 +2473,10 @@ func (rm *ResumableManager) AuthorizeLocalTaskResume(taskID, expectedSourceFinge
 	if plan.Eligibility == EligibilityNotResumable {
 		return nil, fmt.Errorf("TASK_NOT_RESUMABLE: %s", plan.CurrentStatus)
 	}
-	if plan.Eligibility == EligibilityBlockedBudgetExhausted || !plan.BudgetValid {
+	if plan.Eligibility == EligibilityBlockedReconciliation || len(plan.UnknownEffectSteps) > 0 {
+		return nil, fmt.Errorf("UNKNOWN_OUTCOME: prior execution or usage requires reconciliation before resume")
+	}
+	if plan.Eligibility == EligibilityBlockedBudgetExhausted {
 		return nil, fmt.Errorf("BUDGET_EXHAUSTED: cumulative task budget exhausted; budget is never reset on resume")
 	}
 	if plan.Eligibility == EligibilityBlockedStaleSource {
@@ -2475,9 +2484,6 @@ func (rm *ResumableManager) AuthorizeLocalTaskResume(taskID, expectedSourceFinge
 	}
 	if plan.Eligibility == EligibilityBlockedExpiredApproval {
 		return nil, fmt.Errorf("BLOCKED_EXPIRED_AUTHORITY")
-	}
-	if plan.Eligibility == EligibilityBlockedReconciliation || len(plan.UnknownEffectSteps) > 0 {
-		return nil, fmt.Errorf("UNKNOWN_OUTCOME: external effect reconciliation required before resume")
 	}
 	if task.FencingToken != expectedFencingToken {
 		return nil, fmt.Errorf("STALE_RESUME_PLAN_FENCING: current=%d expected=%d", task.FencingToken, expectedFencingToken)
@@ -2512,7 +2518,10 @@ func (rm *ResumableManager) AuthorizeControlledNonIdempotentResume(taskID, expec
 	if plan.Eligibility == EligibilityNotResumable {
 		return nil, fmt.Errorf("TASK_NOT_RESUMABLE: %s", plan.CurrentStatus)
 	}
-	if plan.Eligibility == EligibilityBlockedBudgetExhausted || !plan.BudgetValid {
+	if plan.Eligibility == EligibilityBlockedReconciliation || len(plan.UnknownEffectSteps) > 0 {
+		return nil, fmt.Errorf("UNKNOWN_OUTCOME: prior execution or usage requires reconciliation before resume")
+	}
+	if plan.Eligibility == EligibilityBlockedBudgetExhausted {
 		return nil, fmt.Errorf("BUDGET_EXHAUSTED: cumulative task budget exhausted; budget is never reset on resume")
 	}
 	if plan.Eligibility == EligibilityBlockedStaleSource {
@@ -2520,9 +2529,6 @@ func (rm *ResumableManager) AuthorizeControlledNonIdempotentResume(taskID, expec
 	}
 	if plan.Eligibility == EligibilityBlockedExpiredApproval || !plan.AuthorityValid || !plan.PermissionsValid {
 		return nil, fmt.Errorf("BLOCKED_EXPIRED_AUTHORITY")
-	}
-	if plan.Eligibility == EligibilityBlockedReconciliation || len(plan.UnknownEffectSteps) > 0 {
-		return nil, fmt.Errorf("UNKNOWN_OUTCOME: external effect reconciliation required before resume")
 	}
 	if task.FencingToken != expectedFencingToken {
 		return nil, fmt.Errorf("STALE_RESUME_PLAN_FENCING: current=%d expected=%d", task.FencingToken, expectedFencingToken)

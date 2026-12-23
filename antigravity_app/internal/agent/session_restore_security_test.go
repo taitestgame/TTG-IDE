@@ -101,7 +101,6 @@ func newTestRestoreRuntime(t *testing.T, baseURL string, store SessionStore) *Ag
 	cfg.BaseURL = baseURL
 	cfg.APIKey = "local-test-key"
 	cfg.LocalOnly = true
-	cfg.ERTBToolTransport = "native"
 	cfg.MaxTurns = 4
 	cfg.MaxRepairs = 0
 	cfg.AutoRecoveryCycles = 0

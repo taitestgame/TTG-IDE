@@ -33,6 +33,7 @@ const (
 	OutcomeNoEffect  EffectOutcome = "proven_no_effect"
 	OutcomeFailed    EffectOutcome = "failed"
 	OutcomeUnknown   EffectOutcome = "unknown_outcome"
+	OutcomeObserved  EffectOutcome = "process_observed"
 )
 
 type EvidenceKind string

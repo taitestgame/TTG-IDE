@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"mime"
 	"net"
@@ -29,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 	"ttgide/internal/capabilities"
+	desktopTool "ttgide/internal/capabilities/tools/desktop"
 	"ttgide/internal/logger"
 )
 
@@ -104,6 +106,8 @@ type MCPCallDetails struct {
 	ClaimedOperationID string
 	ClaimedServer      string
 	ClaimedTool        string
+	captureFiles       map[string]string
+	focusReadback      string
 }
 
 // [MCPToolList] Cấu trúc dữ liệu (struct) biểu diễn máy chủ giao thức MCP công cụ (Tool Call) list (internal/capabilities/tools/mcp/mcp_client.go).
@@ -208,7 +212,7 @@ var builtinAgentDesktopTools = []MCPToolInfo{
 				"args": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "CLI arguments passed to agent-desktop (e.g. ['--app', 'Code.exe', '--compact', '-i'] or ['@s123:e5'])",
+					"description": "CLI arguments for the selected command. Inventory and screenshot return JSON automatically. For screenshot use only --app, --window-id, or --screen. TTG validates and saves the image itself. Discover an app or window before using its identifier.",
 				},
 			},
 			"required": []string{"command"},
@@ -218,12 +222,33 @@ var builtinAgentDesktopTools = []MCPToolInfo{
 
 // [runBuiltinAgentDesktop] Tác dụng: Chạy luồng xử lý builtin Agent tự hành desktop | Gọi tới: context.WithTimeout, cancel, exec.CommandContext, capabilities.HideWindow, cmd.CombinedOutput, err.Error.
 func runBuiltinAgentDesktop(ctx context.Context, args map[string]any) (string, error) {
-	subcmd := "status"
-	if raw, ok := args["command"].(string); ok && strings.TrimSpace(raw) != "" {
-		subcmd = strings.TrimSpace(raw)
+	raw, _ := args["command"].(string)
+	subcmd := strings.TrimSpace(raw)
+	if subcmd == "" {
+		return "", fmt.Errorf("agent-desktop requires an explicit command")
 	}
 	cliArgs := []string{subcmd}
-	if rawArgs, ok := args["args"].([]any); ok {
+	var windowHandle uintptr
+	focusArgs, focusByID := capabilities.AgentDesktopFocusArgs(args)
+	if subcmd == "screenshot" {
+		captureArgs, ok := capabilities.AgentDesktopScreenshotArgs(args)
+		if !ok {
+			return "", fmt.Errorf("INVALID_SCREENSHOT_ARGUMENTS: use only --app, --window-id or --screen; TTG provides the output location")
+		}
+		windowHandle = agentDesktopNativeWindowHandle(agentDesktopWindowID(captureArgs))
+		if _, minimized, _ := desktopTool.ObserveWindow(windowHandle); minimized {
+			return "", errors.New("AGENT_DESKTOP_WINDOW_MINIMIZED: restore this window before retrying the screenshot; do not switch to a full-screen capture")
+		}
+		cliArgs = append(cliArgs, captureArgs...)
+	} else if subcmd == "focus-window" && focusByID && agentDesktopWindowID(focusArgs) != "" {
+		cliArgs = append(cliArgs, focusArgs...)
+	} else if capabilities.IsAgentDesktopInventory(args) {
+		inventoryArgs, ok := capabilities.AgentDesktopWindowInventoryArgs(args)
+		if !ok {
+			return "", errors.New("INVALID_INVENTORY_ARGUMENTS: list-windows and list-apps accept only --app or --timeout-ms; list-displays and status take no options; output is already JSON")
+		}
+		cliArgs = append(cliArgs, inventoryArgs...)
+	} else if rawArgs, ok := args["args"].([]any); ok {
 		for _, item := range rawArgs {
 			cliArgs = append(cliArgs, fmt.Sprint(item))
 		}
@@ -238,6 +263,32 @@ func runBuiltinAgentDesktop(ctx context.Context, args map[string]any) (string, e
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, binPath, cliArgs...)
 	capabilities.HideWindow(cmd)
+	if subcmd == "screenshot" {
+		pipe, err := cmd.StdoutPipe()
+		if err != nil {
+			return "", fmt.Errorf("AGENT_DESKTOP_CAPTURE_PIPE: %w", err)
+		}
+		if err := cmd.Start(); err != nil {
+			return "", fmt.Errorf("AGENT_DESKTOP_CAPTURE_START: %w", err)
+		}
+		const maxOutput = (maxMCPImageBytes+2)/3*4 + 8192
+		raw, readErr := io.ReadAll(io.LimitReader(pipe, maxOutput+1))
+		if len(raw) > maxOutput || readErr != nil {
+			cancel()
+			_ = cmd.Wait()
+			return "", fmt.Errorf("AGENT_DESKTOP_CAPTURE_OUTPUT: could not read a bounded image response")
+		}
+		if err := cmd.Wait(); err != nil {
+			if _, minimized, _ := desktopTool.ObserveWindow(windowHandle); minimized {
+				return "", errors.New("AGENT_DESKTOP_WINDOW_MINIMIZED: restore this window before retrying the screenshot; do not switch to a full-screen capture")
+			}
+			if code := agentDesktopSafeCLIErrorCode(raw); code != "" {
+				return "", fmt.Errorf("AGENT_DESKTOP_CAPTURE_FAILED [%s]: %w", code, err)
+			}
+			return "", fmt.Errorf("AGENT_DESKTOP_CAPTURE_FAILED: %w", err)
+		}
+		return string(raw), nil
+	}
 	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if err != nil {
@@ -247,6 +298,84 @@ func runBuiltinAgentDesktop(ctx context.Context, args map[string]any) (string, e
 		return "", fmt.Errorf("agent-desktop %s error: %s", subcmd, text)
 	}
 	return text, nil
+}
+
+func agentDesktopWindowID(args []string) string {
+	var windowID string
+	for i := 0; i < len(args); i++ {
+		key, value, inline := strings.Cut(args[i], "=")
+		if !inline {
+			if i+1 == len(args) {
+				return ""
+			}
+			i++
+			value = args[i]
+		}
+		if key == "--window-id" {
+			if windowID != "" {
+				return ""
+			}
+			windowID = value
+		}
+	}
+	return windowID
+}
+
+func agentDesktopNativeWindowHandle(id string) uintptr {
+	value, ok := strings.CutPrefix(id, "w-")
+	if !ok {
+		return 0
+	}
+	handle, err := strconv.ParseUint(value, 10, strconv.IntSize)
+	if err != nil || strconv.FormatUint(handle, 10) != value {
+		return 0
+	}
+	return uintptr(handle)
+}
+
+func agentDesktopSafeCLIErrorCode(raw []byte) string {
+	var reply struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	if json.Unmarshal(raw, &reply) != nil || len(reply.Error.Code) > 64 {
+		return ""
+	}
+	for _, ch := range reply.Error.Code {
+		if ch != '_' && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') {
+			return ""
+		}
+	}
+	return reply.Error.Code
+}
+
+func verifyAgentDesktopFocus(args map[string]any, output string, observe func(uintptr) (uint32, bool, bool)) string {
+	targetArgs, ok := capabilities.AgentDesktopFocusArgs(args)
+	if !ok {
+		return ""
+	}
+	id := agentDesktopWindowID(targetArgs)
+	handle := agentDesktopNativeWindowHandle(id)
+	if handle == 0 {
+		return ""
+	}
+	var reply struct {
+		OK      bool   `json:"ok"`
+		Command string `json:"command"`
+		Data    struct {
+			Focused struct {
+				ID  string `json:"id"`
+				PID uint32 `json:"pid"`
+			} `json:"focused"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(output), &reply) != nil || !reply.OK || reply.Command != "focus-window" || reply.Data.Focused.ID != id {
+		return ""
+	}
+	pid, minimized, focused := observe(handle)
+	if pid == 0 || pid != reply.Data.Focused.PID || minimized || !focused {
+		return ""
+	}
+	return capabilities.ExecutionDigest(map[string]any{"window_id": id, "pid": pid, "foreground": true})
 }
 
 // Start khởi chạy tiến trình con và thực hiện bắt tay khởi tạo MCP (Initialize Handshake)
@@ -705,6 +834,13 @@ func (c *Client) callToolOnceDetailed(ctx context.Context, toolName string, args
 			return details, fmt.Errorf("unknown tool %q on agent-desktop MCP server", toolName)
 		}
 		out, err := runBuiltinAgentDesktop(ctx, args)
+		command, _ := args["command"].(string)
+		if strings.TrimSpace(command) == "screenshot" && err == nil {
+			out, details.captureFiles, err = storeAgentDesktopScreenshot(ctx, c.workspaceDir, out)
+		}
+		if strings.TrimSpace(command) == "focus-window" && err == nil && ctx.Err() == nil {
+			details.focusReadback = verifyAgentDesktopFocus(args, out, desktopTool.ObserveWindow)
+		}
 		details.ResultText = out
 		if err != nil {
 			details.ProtocolStatus = capabilities.ExternalProtocolError
@@ -844,6 +980,48 @@ func (c *Client) callToolOnceDetailed(ctx context.Context, toolName string, args
 	details.ResultText = resultText
 	classifyMCPRemotePayload(&details, resultText)
 	return details, nil
+}
+
+// storeAgentDesktopScreenshot handles only the local CLI response. The image
+// never becomes model-visible tool text or a raw receipt payload.
+func storeAgentDesktopScreenshot(ctx context.Context, workspaceRoot, response string) (string, map[string]string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	var reply struct {
+		OK      bool   `json:"ok"`
+		Command string `json:"command"`
+		Data    struct {
+			Data   string `json:"data"`
+			Format string `json:"format"`
+			Width  int    `json:"width"`
+			Height int    `json:"height"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(response), &reply) != nil || !reply.OK || reply.Command != "screenshot" ||
+		!strings.EqualFold(reply.Data.Format, "png") || len(reply.Data.Data) > base64.StdEncoding.EncodedLen(maxMCPImageBytes) {
+		return "", nil, fmt.Errorf("INVALID_SCREENSHOT_RESPONSE: expected a bounded PNG from Agent Desktop")
+	}
+	payload, err := base64.StdEncoding.DecodeString(reply.Data.Data)
+	if err != nil || len(payload) == 0 || len(payload) > maxMCPImageBytes {
+		return "", nil, fmt.Errorf("INVALID_SCREENSHOT_IMAGE: PNG data is invalid or too large")
+	}
+	info, err := png.DecodeConfig(bytes.NewReader(payload))
+	if err != nil || info.Width <= 0 || info.Height <= 0 || int64(info.Width)*int64(info.Height) > 16000000 ||
+		info.Width != reply.Data.Width || info.Height != reply.Data.Height {
+		return "", nil, fmt.Errorf("INVALID_SCREENSHOT_IMAGE: PNG header or dimensions do not match the capture")
+	}
+	if _, err := png.Decode(bytes.NewReader(payload)); err != nil {
+		return "", nil, fmt.Errorf("INVALID_SCREENSHOT_IMAGE: PNG could not be decoded")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	path, _, hash, err := capabilities.WriteContainedAtomicFile(workspaceRoot, []string{".ttgide", "mcp-media"}, "desktop-capture", ".png", payload, maxMCPImageBytes)
+	if err != nil {
+		return "", nil, fmt.Errorf("SCREENSHOT_STORAGE_FAILED: %w", err)
+	}
+	return fmt.Sprintf("Captured a verified PNG (%d×%d). TTG will attach the image to this conversation.", info.Width, info.Height), map[string]string{path: hash}, nil
 }
 
 // [Client.maybePollCanvaAsyncJob] Tác dụng: Xử lý nghiệp vụ maybe poll canva async job | Gọi tới: parseCanvaAsyncJobState, logger.Log, timer.Stop, c.callToolOnce.

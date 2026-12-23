@@ -1,6 +1,5 @@
 // TỆP: internal/capabilities/tools/desktop/desktop_tools.go
-// MỤC ĐÍCH: Đăng ký công cụ điều khiển máy tính cơ bản (launch_app, close_app, screenshot, list_apps, run_desktop_command).
-// Ghi chú: Điều khiển cây UI nâng cao (https://github.com/vercel-labs/agent-desktop) được kết nối qua MCP server (agent_desktop), không nhúng cứng vào tool này.
+// MỤC ĐÍCH: Đăng ký công cụ mở ứng dụng Windows và xác minh cửa sổ của tiến trình đã mở.
 
 package desktop
 
@@ -12,13 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"time"
 
 	"ttgide/internal/capabilities"
-	"ttgide/internal/capabilities/tools/web"
 )
 
 // [ControlHealth] Cấu trúc dữ liệu (struct) biểu diễn control health (internal/capabilities/tools/desktop/desktop_tools.go).
@@ -82,34 +79,6 @@ func sanitizedDesktopEnv() []string {
 		out = append(out, kv)
 	}
 	return out
-}
-
-// desktopForbiddenCommandRules enforces a fail-closed boundary against arbitrary destructive,
-// obfuscated, shell-escaping, file-mutating, or host-secret-reading PowerShell commands.
-var desktopForbiddenCommandRules = []struct {
-	reason  string
-	pattern *regexp.Regexp
-}{
-	{"obfuscated_or_encoded_exec", regexp.MustCompile(`(?i)(?:^|\s)-(?:e|ec|enc|encodedcommand)\b|frombase64string|invoke-expression|\biex\b`)},
-	{"remote_download_or_network_exec", regexp.MustCompile(`(?i)downloadstring|downloadfile|invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|\bcurl\b|\bwget\b|net\.webclient|bitsadmin`)},
-	{"host_secret_or_env_access", regexp.MustCompile(`(?i)ttg_host_security_state_root|host_security|\bhmac\b|\$env:|env:|get-childitem\s+env|gci\s+env|ls\s+env|get-item\s+env`)},
-	{"shell_escape_or_nested_interpreter", regexp.MustCompile(`(?i)\bcmd(?:\.exe)?\b|\bpowershell(?:\.exe)?\b|\bpwsh(?:\.exe)?\b|\bwmic(?:\.exe)?\b|\bschtasks(?:\.exe)?\b|\brundll32\b|\bmshta\b|\bcscript\b|\bwscript\b`)},
-	{"destructive_or_privilege_tampering", regexp.MustCompile(`(?i)remove-item|\brm\b|\bdel\b|\berase\b|clear-content|set-executionpolicy|new-service|stop-computer|restart-computer|format-volume|\breg(?:\.exe)?\s+(?:add|delete|save|export|import)|net\s+(?:user|localgroup)`)},
-	{"direct_filesystem_mutation_or_redirection", regexp.MustCompile(`(?i)set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|\[system\.io\.file\]|>>?|\|\s*tee\b`)},
-}
-
-// validateDesktopCommandBoundary rejects arbitrary unsafe PowerShell execution before launch.
-func validateDesktopCommandBoundary(cmdStr string) error {
-	trimmed := strings.TrimSpace(cmdStr)
-	if trimmed == "" {
-		return fmt.Errorf("DESKTOP_COMMAND_BOUNDARY_BLOCKED: empty command")
-	}
-	for _, rule := range desktopForbiddenCommandRules {
-		if rule.pattern.MatchString(trimmed) {
-			return fmt.Errorf("DESKTOP_COMMAND_BOUNDARY_BLOCKED (%s): arbitrary or unsafe PowerShell execution is prohibited by desktop execution boundary", rule.reason)
-		}
-	}
-	return nil
 }
 
 // runManagedDesktopProcess runs a desktop helper process inside a Windows Job Object
@@ -214,286 +183,44 @@ func runManagedDesktopProcess(
 	}
 }
 
-// RegisterDesktopTools đăng ký công cụ điều khiển máy tính cơ bản (không nhúng cứng agent-desktop)
-// [RegisterDesktopTools] Tác dụng: Đăng ký năng lực / công cụ desktop danh sách công cụ (Tools) | Gọi tới: m.Register, launchDesktopApp, closeDesktopApp, TakeDesktopScreenshotContext, listDesktopApps, runDesktopCommand, m.RegisterAlias.
+// RegisterDesktopTools exposes one desktop action to the model: opening a
+// local executable discovered on this Windows installation.
 func RegisterDesktopTools(m *capabilities.Manager, workspaceRoot string) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:        "desktop_control",
-			Description: "Basic local desktop control: launch or close applications (launch_app, close_app), list open windows (list_apps), capture screenshots (screenshot), or run a bounded desktop PowerShell inspection command (run_desktop_command). Native OS volume/audio controls and UI Automation element trees are not built into desktop_control; UI element automation requires a connected 'agent_desktop' MCP server.",
+			Description: "Open an installed Windows application after approval. Supply its display name or the exact local EXE path. The IDE resolves its installed path and shows it for confirmation.",
 			Category:    "desktop",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action": map[string]any{
-						"type":        "string",
-						"enum":        []string{"launch_app", "close_app", "screenshot", "list_apps", "run_desktop_command"},
-						"description": "Desktop action: launch_app, close_app, screenshot, list_apps, or run_desktop_command.",
-					},
-					"app_name": map[string]any{
-						"type":        "string",
-						"description": "Application name to launch or close (for example Chrome, Edge, Notepad, Calculator).",
-					},
-					"command": map[string]any{
-						"type":        "string",
-						"description": "Bounded PowerShell desktop command to run when action='run_desktop_command'.",
-					},
+					"action":   map[string]any{"type": "string", "enum": []string{"launch_app"}},
+					"app_name": map[string]any{"type": "string", "description": "Installed application's display name or an exact local EXE path supplied by the user."},
 				},
-				"required": []string{"action"},
+				"required":             []string{"action", "app_name"},
+				"additionalProperties": false,
 			},
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
-			if err := ctx.Err(); err != nil {
-				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-					WorkspaceRoot: workspaceRoot,
-					Process: &capabilities.ProcessEvidence{
-						LifecycleState: capabilities.ProcessLifecycleUnknown,
-						Done:           false,
-						Canceled:       true,
-						ExitCode:       nil,
-						WorkDir:        workspaceRoot,
-						Command:        "desktop_control:canceled_before_exec",
-					},
-					Boundary: &capabilities.ExecutionBoundaryEvidence{
-						Enforced:         true,
-						PreLaunchBlocked: true,
-						Kind:             "desktop_pre_cancel",
-					},
-				})
-				return "", err
-			}
 			action, _ := args["action"].(string)
-			if action == "" {
-				return "", fmt.Errorf("thiếu tham số 'action'")
+			appName, _ := args["app_name"].(string)
+			if !strings.EqualFold(strings.TrimSpace(action), "launch_app") || strings.TrimSpace(appName) == "" {
+				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+					Boundary: &capabilities.ExecutionBoundaryEvidence{
+						Kind: "desktop_launch_app", Enforced: true, PreLaunchBlocked: true,
+					},
+				})
+				return "", fmt.Errorf("desktop_control chỉ hỗ trợ launch_app với tên ứng dụng hoặc đường dẫn EXE")
 			}
-
-			switch strings.ToLower(action) {
-			case "launch_app":
-				appName, _ := args["app_name"].(string)
-				if strings.TrimSpace(appName) == "" {
-					return "", fmt.Errorf("vui lòng cung cấp 'app_name' (tên phần mềm cần mở)")
-				}
-				out, procEv, boundary, err := launchDesktopAppObserved(ctx, workspaceRoot, appName)
-				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-					WorkspaceRoot: workspaceRoot,
-					Process:       &procEv,
-					Boundary:      &boundary,
-				})
-				return out, err
-
-			case "close_app":
-				appName, _ := args["app_name"].(string)
-				if strings.TrimSpace(appName) == "" {
-					return "", fmt.Errorf("vui lòng cung cấp 'app_name' (phần mềm cần đóng)")
-				}
-				out, procEv, boundary, err := closeDesktopAppObserved(ctx, workspaceRoot, appName)
-				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-					WorkspaceRoot: workspaceRoot,
-					Process:       &procEv,
-					Boundary:      &boundary,
-				})
-				return out, err
-
-			case "screenshot":
-				destDir := filepath.Join(workspaceRoot, "telegram")
-				if dir, ok := args["_working_dir"].(string); ok && strings.TrimSpace(dir) != "" {
-					destDir = dir
-				}
-				path, procEv, boundary, err := takeDesktopScreenshotObserved(ctx, workspaceRoot, destDir)
-				ev := capabilities.ToolEvidence{
-					WorkspaceRoot: workspaceRoot,
-					Process:       &procEv,
-					Boundary:      &boundary,
-				}
-				if err != nil {
-					capabilities.RecordToolEvidence(ctx, ev)
-					return "", err
-				}
-				if ver, vErr := capabilities.FileVersion(path); vErr == nil && ver != "" && ver != "MISSING" {
-					ev.Files = map[string]string{path: ver}
-					procEv.LifecycleState = capabilities.ProcessLifecycleVerified
-				}
-				capabilities.RecordToolEvidence(ctx, ev)
-				return fmt.Sprintf("Đã chụp màn hình và lưu tại: %s", path), nil
-
-			case "list_apps":
-				out, procEv, boundary, err := listDesktopAppsObserved(ctx, workspaceRoot)
-				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-					WorkspaceRoot: workspaceRoot,
-					Process:       &procEv,
-					Boundary:      &boundary,
-				})
-				return out, err
-
-			case "run_desktop_command":
-				cmdStr, _ := args["command"].(string)
-				if strings.TrimSpace(cmdStr) == "" {
-					return "", fmt.Errorf("vui lòng cung cấp 'command'")
-				}
-				out, procEv, boundary, err := runDesktopCommandObserved(ctx, workspaceRoot, cmdStr)
-				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
-					WorkspaceRoot: workspaceRoot,
-					Process:       &procEv,
-					Boundary:      &boundary,
-				})
-				return out, err
-
-			default:
-				return "", fmt.Errorf("hành động desktop không hợp lệ: %s (để điều khiển UI nâng cao qua agent-desktop, hãy dùng công cụ MCP 'call_mcp_tool' với server 'agent_desktop')", action)
-			}
+			out, process, boundary, err := launchDesktopAppObserved(ctx, workspaceRoot, appName)
+			capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+				WorkspaceRoot: workspaceRoot,
+				Process:       &process,
+				Boundary:      &boundary,
+			})
+			return out, err
 		},
 	})
-
-	m.RegisterAlias("computer_use", "desktop_control")
-	m.RegisterAlias("launch_application", "desktop_control")
-}
-
-// [closeDesktopApp] Tác dụng: Đóng kết nối / giải phóng tài nguyên desktop app.
-func closeDesktopApp(ctx context.Context, appName string) (string, error) {
-	out, _, _, err := closeDesktopAppObserved(ctx, "", appName)
-	return out, err
-}
-
-func closeDesktopAppObserved(ctx context.Context, workDir, appName string) (string, capabilities.ProcessEvidence, capabilities.ExecutionBoundaryEvidence, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	ev := capabilities.ProcessEvidence{
-		LifecycleState: capabilities.ProcessLifecycleUnknown,
-		WorkDir:        workDir,
-		Command:        "desktop_control:close_app",
-	}
-	boundary := capabilities.ExecutionBoundaryEvidence{Kind: "desktop_close_app", Enforced: true}
-	if runtime.GOOS != "windows" {
-		boundary.PreLaunchBlocked = true
-		return "", ev, boundary, fmt.Errorf("đóng ứng dụng hiện chỉ hỗ trợ trên Windows")
-	}
-	name, ok := desktopProcessName(appName)
-	if !ok {
-		boundary.PreLaunchBlocked = true
-		return "", ev, boundary, fmt.Errorf("chưa hỗ trợ đóng ứng dụng %q; thử Chrome, Edge, Firefox, VS Code, Notepad hoặc Calculator", appName)
-	}
-	script := fmt.Sprintf(`$p=Get-Process -Name '%s' -ErrorAction SilentlyContinue; if(-not $p){Write-Output 'PROCESS_NOT_RUNNING'; exit 0}; $p | Where-Object {$_.MainWindowHandle -ne 0} | ForEach-Object {$_.CloseMainWindow() | Out-Null}; $p | Wait-Process -Timeout 3 -ErrorAction SilentlyContinue; if(Get-Process -Name '%s' -ErrorAction SilentlyContinue){Stop-Process -Name '%s' -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300}; if(Get-Process -Name '%s' -ErrorAction SilentlyContinue){Write-Error 'PROCESS_STILL_RUNNING'; exit 1}; Write-Output 'PROCESS_CLOSED_VERIFIED'`, name, name, name, name)
-	out, procEv, bnd, err := runManagedDesktopProcess(ctx, workDir, "desktop_control:close_app", "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
-	trimmed := strings.TrimSpace(out)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return trimmed, procEv, bnd, err
-		}
-		return trimmed, procEv, bnd, fmt.Errorf("failed to close %s: %w (%s)", appName, err, trimmed)
-	}
-	if strings.Contains(trimmed, "PROCESS_NOT_RUNNING") {
-		procEv.LifecycleState = capabilities.ProcessLifecycleVerified
-		return fmt.Sprintf("Application %q (%s) was not running.", appName, name), procEv, bnd, nil
-	}
-	if strings.Contains(trimmed, "PROCESS_CLOSED_VERIFIED") {
-		procEv.LifecycleState = capabilities.ProcessLifecycleVerified
-		return fmt.Sprintf("Closed and verified application %q (%s).", appName, name), procEv, bnd, nil
-	}
-	procEv.LifecycleState = capabilities.ProcessLifecycleUnknown
-	return trimmed, procEv, bnd, fmt.Errorf("close_app %q exited without verification marker", appName)
-}
-
-// desktopProcessName resolves an exact normalized application alias to its Windows process name.
-func desktopProcessName(appName string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(appName)) {
-	case "chrome", "google chrome", "chrome.exe":
-		return "chrome", true
-	case "edge", "microsoft edge", "msedge", "msedge.exe":
-		return "msedge", true
-	case "firefox", "mozilla firefox", "firefox.exe":
-		return "firefox", true
-	case "vscode", "vs code", "visual studio code", "code", "code.exe":
-		return "Code", true
-	case "notepad", "notepad.exe":
-		return "notepad", true
-	case "notepad++", "notepad++.exe":
-		return "notepad++", true
-	case "calculator", "calc", "calc.exe":
-		return "Calculator", true
-	default:
-		return "", false
-	}
-}
-
-func firstExistingFile(paths []string) string {
-	for _, c := range paths {
-		if strings.TrimSpace(c) == "" {
-			continue
-		}
-		if info, err := os.Stat(c); err == nil && !info.IsDir() {
-			return c
-		}
-	}
-	return ""
-}
-
-// resolveDesktopLaunchTarget resolves an application by:
-// 1. Validated absolute executable path,
-// 2. Exact normalized alias table (never arbitrary substring matching),
-// 3. Exact executable lookup via exec.LookPath.
-func resolveDesktopLaunchTarget(appName string) (string, error) {
-	trimmed := strings.TrimSpace(appName)
-	if trimmed == "" {
-		return "", fmt.Errorf("APPLICATION_NOT_FOUND: empty application name")
-	}
-	if filepath.IsAbs(trimmed) {
-		info, err := os.Stat(trimmed)
-		if err != nil || info.IsDir() {
-			return "", fmt.Errorf("APPLICATION_NOT_FOUND: executable path %q does not exist", trimmed)
-		}
-		return trimmed, nil
-	}
-	lower := strings.ToLower(trimmed)
-	type aliasSpec struct {
-		paths    []string
-		fallback string
-	}
-	exactAliases := map[string]aliasSpec{
-		"ultraviewer":        {paths: []string{`C:\Program Files (x86)\UltraViewer\UltraViewer_Desktop.exe`, `C:\Program Files\UltraViewer\UltraViewer_Desktop.exe`}, fallback: "UltraViewer_Desktop.exe"},
-		"ultra viewer":       {paths: []string{`C:\Program Files (x86)\UltraViewer\UltraViewer_Desktop.exe`, `C:\Program Files\UltraViewer\UltraViewer_Desktop.exe`}, fallback: "UltraViewer_Desktop.exe"},
-		"teamviewer":         {paths: []string{`C:\Program Files\TeamViewer\TeamViewer.exe`, `C:\Program Files (x86)\TeamViewer\TeamViewer.exe`}, fallback: "TeamViewer.exe"},
-		"team viewer":        {paths: []string{`C:\Program Files\TeamViewer\TeamViewer.exe`, `C:\Program Files (x86)\TeamViewer\TeamViewer.exe`}, fallback: "TeamViewer.exe"},
-		"chrome":             {paths: []string{`C:\Program Files\Google\Chrome\Application\chrome.exe`, `C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`, filepath.Join(os.Getenv("LOCALAPPDATA"), "Google", "Chrome", "Application", "chrome.exe")}, fallback: "chrome.exe"},
-		"google chrome":      {paths: []string{`C:\Program Files\Google\Chrome\Application\chrome.exe`, `C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`, filepath.Join(os.Getenv("LOCALAPPDATA"), "Google", "Chrome", "Application", "chrome.exe")}, fallback: "chrome.exe"},
-		"chrome.exe":         {paths: []string{`C:\Program Files\Google\Chrome\Application\chrome.exe`, `C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`, filepath.Join(os.Getenv("LOCALAPPDATA"), "Google", "Chrome", "Application", "chrome.exe")}, fallback: "chrome.exe"},
-		"edge":               {paths: []string{`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`, `C:\Program Files\Microsoft\Edge\Application\msedge.exe`}, fallback: "msedge.exe"},
-		"microsoft edge":     {paths: []string{`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`, `C:\Program Files\Microsoft\Edge\Application\msedge.exe`}, fallback: "msedge.exe"},
-		"msedge.exe":         {paths: []string{`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`, `C:\Program Files\Microsoft\Edge\Application\msedge.exe`}, fallback: "msedge.exe"},
-		"firefox":            {paths: []string{`C:\Program Files\Mozilla Firefox\firefox.exe`, `C:\Program Files (x86)\Mozilla Firefox\firefox.exe`}, fallback: "firefox.exe"},
-		"mozilla firefox":    {paths: []string{`C:\Program Files\Mozilla Firefox\firefox.exe`, `C:\Program Files (x86)\Mozilla Firefox\firefox.exe`}, fallback: "firefox.exe"},
-		"notepad":            {fallback: "notepad.exe"},
-		"notepad.exe":        {fallback: "notepad.exe"},
-		"notepad++":          {paths: []string{`C:\Program Files\Notepad++\notepad++.exe`, `C:\Program Files (x86)\Notepad++\notepad++.exe`}, fallback: "notepad++.exe"},
-		"calc":               {fallback: "calc.exe"},
-		"calculator":         {fallback: "calc.exe"},
-		"calc.exe":           {fallback: "calc.exe"},
-		"code":               {fallback: "code"},
-		"vscode":             {fallback: "code"},
-		"vs code":            {fallback: "code"},
-		"visual studio code": {fallback: "code"},
-		"explorer":           {fallback: "explorer.exe"},
-		"file explorer":      {fallback: "explorer.exe"},
-		"explorer.exe":       {fallback: "explorer.exe"},
-	}
-	if spec, ok := exactAliases[lower]; ok {
-		if existing := firstExistingFile(spec.paths); existing != "" {
-			return existing, nil
-		}
-		if resolved, err := exec.LookPath(spec.fallback); err == nil {
-			return resolved, nil
-		}
-		return "", fmt.Errorf("APPLICATION_NOT_FOUND: %q (%s) is not installed or not in PATH", trimmed, spec.fallback)
-	}
-	// Reject ambiguous or unknown names unless an exact executable exists on PATH.
-	if resolved, err := exec.LookPath(trimmed); err == nil {
-		return resolved, nil
-	}
-	return "", fmt.Errorf("APPLICATION_NOT_FOUND: no exact installed application matches %q (provide an exact executable path or known application alias)", trimmed)
-}
-
-func launchDesktopApp(ctx context.Context, appName string) (string, error) {
-	out, _, _, err := launchDesktopAppObserved(ctx, "", appName)
-	return out, err
 }
 
 // launchDesktopAppObserved launches a desktop executable and records its truthful OS lifecycle:
@@ -523,7 +250,14 @@ func launchDesktopAppObserved(ctx context.Context, workDir, appName string) (str
 		boundary.Enforced = true
 		return "", ev, boundary, fmt.Errorf("desktop application launching is currently supported on Windows only")
 	}
-	targetExe, err := resolveDesktopLaunchTarget(appName)
+	if path := strings.TrimSpace(appName); filepath.IsAbs(path) {
+		if err := capabilities.ValidateLocalStoragePath(filepath.Clean(path)); err != nil {
+			boundary.PreLaunchBlocked = true
+			boundary.Enforced = true
+			return "", ev, boundary, fmt.Errorf("không thể mở đường dẫn EXE đã xác nhận: %w", err)
+		}
+	}
+	targetExe, err := ResolveDesktopLaunchTarget(appName)
 	if err != nil {
 		boundary.PreLaunchBlocked = true
 		boundary.Enforced = true
@@ -531,8 +265,8 @@ func launchDesktopAppObserved(ctx context.Context, workDir, appName string) (str
 	}
 	ev.Command = "desktop_control:launch_app:" + filepath.Base(targetExe)
 
+	// An explicitly requested application must be visible. Only discovery helpers run hidden.
 	cmd := exec.Command(targetExe)
-	capabilities.HideWindow(cmd)
 	cmd.Env = sanitizedDesktopEnv()
 	if err := cmd.Start(); err != nil {
 		ev.LifecycleState = capabilities.ProcessLifecycleUnknown
@@ -604,6 +338,30 @@ func observeStartedDesktopApp(ctx context.Context, cmd *exec.Cmd, appName, targe
 	}
 	if probeErr == nil {
 		ev.LifecycleState = capabilities.ProcessLifecycleRunning
+		windowDeadline := time.NewTimer(2 * time.Second)
+		defer windowDeadline.Stop()
+		windowPoll := time.NewTicker(80 * time.Millisecond)
+		defer windowPoll.Stop()
+		for {
+			if ctx.Err() != nil {
+				return cancelObservation()
+			}
+			if desktopProcessHasVisibleWindow(ev.PID) {
+				if exited, err := desktopProcessSignaled(cmd.Process, 0); err == nil && !exited {
+					ev.LifecycleState = capabilities.ProcessLifecycleVerified
+					return fmt.Sprintf("Đã mở %q và xác nhận cửa sổ của tiến trình PID %d.", appName, ev.PID), ev, boundary, nil
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return cancelObservation()
+			case waitErr := <-waitCh:
+				return observeExit(waitErr)
+			case <-windowDeadline.C:
+				return fmt.Sprintf("Launched %q (%s, pid=%d), but its window was not verified.", appName, targetExe, ev.PID), ev, boundary, nil
+			case <-windowPoll.C:
+			}
+		}
 	}
 	return fmt.Sprintf("Launched %q (%s, pid=%d, observation=%s). Verify target window state before confirming completion.", appName, targetExe, ev.PID, ev.LifecycleState), ev, boundary, nil
 }
@@ -664,86 +422,4 @@ $bmp.Dispose()
 	}
 	procEv.LifecycleState = capabilities.ProcessLifecycleVerified
 	return destPath, procEv, bnd, nil
-}
-
-// [listDesktopApps] Tác dụng: Liệt kê danh sách desktop apps.
-func listDesktopApps(ctx context.Context) (string, error) {
-	out, _, _, err := listDesktopAppsObserved(ctx, "")
-	return out, err
-}
-
-func listDesktopAppsObserved(ctx context.Context, workDir string) (string, capabilities.ProcessEvidence, capabilities.ExecutionBoundaryEvidence, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	psScript := `Get-Process | Where-Object { $_.MainWindowTitle -ne "" } | Select-Object ProcessName, Id, MainWindowTitle | Format-Table -AutoSize | Out-String`
-	out, procEv, bnd, err := runManagedDesktopProcess(ctx, workDir, "desktop_control:list_apps", "powershell", "-NoProfile", "-NonInteractive", "-Command", psScript)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return "", procEv, bnd, err
-		}
-		return "", procEv, bnd, fmt.Errorf("không thể lấy danh sách ứng dụng: %w", err)
-	}
-	procEv.LifecycleState = capabilities.ProcessLifecycleVerified
-	res := strings.TrimSpace(out)
-	if res == "" {
-		return "Không tìm thấy cửa sổ ứng dụng người dùng nào đang mở.", procEv, bnd, nil
-	}
-	return fmt.Sprintf("Các ứng dụng đang mở trên màn hình:\n%s", res), procEv, bnd, nil
-}
-
-var youtubeURLPattern = regexp.MustCompile(`https?://(?:www\.|m\.)?(?:youtube\.com/[^\s"'` + "`" + `)]+|youtu\.be/[^\s"'` + "`" + `)]+)`)
-
-// [runDesktopCommand] Tác dụng: Chạy luồng xử lý desktop lệnh thực thi có ranh giới an toàn.
-func runDesktopCommand(ctx context.Context, cmdStr string) (string, error) {
-	out, _, _, err := runDesktopCommandObserved(ctx, "", cmdStr)
-	return out, err
-}
-
-func runDesktopCommandObserved(ctx context.Context, workDir, cmdStr string) (string, capabilities.ProcessEvidence, capabilities.ExecutionBoundaryEvidence, error) {
-	if err := validateDesktopCommandBoundary(cmdStr); err != nil {
-		return "", capabilities.ProcessEvidence{
-			LifecycleState: capabilities.ProcessLifecycleUnknown,
-			Done:           false,
-			Canceled:       false,
-			ExitCode:       nil,
-			WorkDir:        workDir,
-			Command:        "desktop_control:run_desktop_command:blocked",
-		}, capabilities.ExecutionBoundaryEvidence{
-			Enforced:         true,
-			PreLaunchBlocked: true,
-			Kind:             "desktop_powershell_boundary",
-		}, err
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	var notes []string
-	for _, match := range youtubeURLPattern.FindAllString(cmdStr, -1) {
-		resolved, title, err := web.ResolveYouTubeURL(ctx, match)
-		if err != nil {
-			return "", capabilities.ProcessEvidence{
-				LifecycleState: capabilities.ProcessLifecycleUnknown,
-				WorkDir:        workDir,
-				Command:        "desktop_control:run_desktop_command",
-			}, capabilities.ExecutionBoundaryEvidence{Enforced: true, PreLaunchBlocked: true, Kind: "desktop_youtube_resolve"}, err
-		}
-		if resolved != "" && resolved != match {
-			cmdStr = strings.ReplaceAll(cmdStr, match, resolved)
-		}
-		if title != "" {
-			notes = append(notes, fmt.Sprintf("Đã mở video YouTube hợp lệ: %q (%s)", title, resolved))
-		}
-	}
-
-	out, procEv, bnd, err := runManagedDesktopProcess(ctx, workDir, "desktop_control:run_desktop_command", "powershell", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; "+cmdStr)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return out, procEv, bnd, err
-		}
-		return out, procEv, bnd, fmt.Errorf("lệnh desktop thất bại: %w (%s)", err, strings.TrimSpace(out))
-	}
-	if len(notes) > 0 {
-		return strings.TrimSpace(out + "\n" + strings.Join(notes, "\n")), procEv, bnd, nil
-	}
-	return out, procEv, bnd, nil
 }

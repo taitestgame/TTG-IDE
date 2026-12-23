@@ -45,6 +45,7 @@ func (e *providerPhaseTimeout) Unwrap() error { return context.DeadlineExceeded 
 func isProviderPhaseTimeout(err error) bool   { var e *providerPhaseTimeout; return errors.As(err, &e) }
 
 type runtimeTimeoutPolicyKey struct{}
+type bufferedRetryKey struct{}
 
 // A separate first-data watchdog is needed: SSE comments are not model data.
 // Cancelling the HTTP request unblocks reads; no goroutine executes tools later.
@@ -56,6 +57,11 @@ type modelDeadlineTransport struct {
 func (t modelDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
 	headerLimit := timeoutSeconds(t.policy.HeaderSeconds, 45)
+	// A provider can buffer a complete generation before sending headers.
+	// On a bounded retry only, give it the remaining request window.
+	if t.policy.HeaderSeconds <= 0 && req.Context().Value(bufferedRetryKey{}) == true {
+		headerLimit = min(90*time.Second, timeoutSeconds(t.policy.RequestSeconds, 120))
+	}
 	headerTimer := time.AfterFunc(headerLimit, func() { cancel(&providerPhaseTimeout{"HEADERS", headerLimit}) })
 	resp, err := t.base.RoundTrip(req.Clone(ctx))
 	headerTimer.Stop()
@@ -76,7 +82,8 @@ func (t modelDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, er
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		limit := timeoutSeconds(t.policy.FirstDataSeconds, 45)
 		body := &modelDeadlineBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, sse: strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")}
-		body.timer = time.AfterFunc(limit, func() { cancel(&providerPhaseTimeout{"FIRST_DATA", limit}) })
+		body.limit = limit
+		body.arm("FIRST_DATA")
 		resp.Body = body
 	} else {
 		resp.Body = &modelDeadlineBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancel}
@@ -86,20 +93,59 @@ func (t modelDeadlineTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 type modelDeadlineBody struct {
 	io.ReadCloser
-	ctx     context.Context
-	cancel  context.CancelCauseFunc
-	timer   *time.Timer
-	sse     bool
-	pending []byte
-	once    sync.Once
+	ctx        context.Context
+	cancel     context.CancelCauseFunc
+	timer      *time.Timer
+	sse        bool
+	pending    []byte
+	mu         sync.Mutex
+	limit      time.Duration
+	generation uint64
+	closed     bool
+	lastData   time.Time
 }
 
-func (b *modelDeadlineBody) meaningful() {
-	b.once.Do(func() {
-		if b.timer != nil {
-			b.timer.Stop()
+// Heartbeats and SSE comments do not count as progress. Use one timer per
+// stream, even when thousands of tokens arrive within a single idle window.
+func (b *modelDeadlineBody) arm(phase string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.limit <= 0 {
+		return
+	}
+	b.lastData = time.Now()
+	if b.timer != nil {
+		return
+	}
+	b.timer = time.AfterFunc(b.limit, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.closed {
+			return
 		}
+		if remain := b.limit - time.Since(b.lastData); remain > 0 {
+			b.timer.Reset(remain)
+			return
+		}
+		if b.generation > 0 {
+			phase = "STREAM_IDLE"
+		}
+		b.cancel(&providerPhaseTimeout{phase, b.limit})
 	})
+}
+func (b *modelDeadlineBody) meaningful() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.timer == nil {
+		return
+	}
+	if !b.sse {
+		b.timer.Stop()
+		b.closed = true
+		return
+	}
+	b.generation++
+	b.lastData = time.Now()
 }
 func (b *modelDeadlineBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
@@ -130,7 +176,16 @@ func (b *modelDeadlineBody) Read(p []byte) (int, error) {
 	}
 	return n, err
 }
-func (b *modelDeadlineBody) Close() error { b.meaningful(); b.cancel(nil); return b.ReadCloser.Close() }
+func (b *modelDeadlineBody) Close() error {
+	b.mu.Lock()
+	b.closed = true
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.mu.Unlock()
+	b.cancel(nil)
+	return b.ReadCloser.Close()
+}
 
 func toolTimeout(policy RuntimeTimeoutPolicy, tc ToolCall) time.Duration {
 	if isInspectionToolCall(tc) {

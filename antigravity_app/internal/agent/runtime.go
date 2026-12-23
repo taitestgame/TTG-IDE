@@ -515,6 +515,7 @@ type AgentRuntime struct {
 	visionModelResolver        func() *MultiAIConfig
 	askChan                    chan string
 	askMu                      sync.Mutex
+	pendingQuestions           map[string]pendingAgentQuestion
 	sessions                   sessionService
 	permissionMode             string // "full", "ask", "plan"
 	permMu                     sync.RWMutex
@@ -5097,7 +5098,7 @@ func requiresActionApproval(toolName string, args map[string]any) bool {
 	}
 	if lower == "manage_task" {
 		switch strings.ToLower(toolActionArg(args)) {
-		case "kill", "kill_all", "send_input":
+		case "kill", "kill_all", "send_input", "pty_input":
 			return true
 		default:
 			return false
@@ -5129,7 +5130,7 @@ func invalidateInspectionKeys(executedKeys map[string]bool) {
 
 func isLiveInteractionTool(name string) bool {
 	switch name {
-	case "browser_control", "desktop_control", "agent_desktop", "computer_use", "launch_application":
+	case "browser_control", "desktop_control", "agent_desktop":
 		return true
 	}
 	return false

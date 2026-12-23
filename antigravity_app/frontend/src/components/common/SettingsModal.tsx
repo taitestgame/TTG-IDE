@@ -66,6 +66,7 @@ interface SettingsModalProps {
   onSelectModel?: (modelId: string) => void;
   initialTab?: string;
   asWorkspace?: boolean;
+  workspace?: string;
   wallpaper?: WallpaperControls;
 }
 
@@ -116,6 +117,15 @@ const PRESET_PROVIDERS: PresetProvider[] = [
     keyUrl: 'https://platform.openai.com/api-keys',
     keyUrlLabel: 'OpenAI Platform',
     recommendedModels: ['gpt-4o', 'gpt-4o-mini', 'o3-mini'],
+  },
+  {
+    name: 'Xingchi API (Responses)',
+    baseUrl: 'https://api.xingchiapi.com/v1/responses',
+    apiKey: '',
+    desc: 'Gọi Xingchi qua OpenAI Responses API.',
+    category: 'recommended',
+    badge: 'Responses',
+    badgeColor: '#0ea5e9',
   },
   {
     name: 'Google Gemini (Native AI Studio)',
@@ -371,6 +381,49 @@ const PRESET_PROVIDERS: PresetProvider[] = [
   },
 ];
 
+function WorkspaceTerminalAccess({ workspace }: { workspace: string }) {
+  const [trusted, setTrusted] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void WailsService.getVibeExecutionMode(workspace).then((mode) => {
+      if (active) setTrusted(mode === 'trusted_developer');
+    }).catch(() => {
+      if (active) setError('Không đọc được quyền terminal của workspace.');
+    });
+    return () => { active = false; };
+  }, [workspace]);
+
+  const setTerminalAccess = async (enabled: boolean) => {
+    setSaving(true);
+    setError('');
+    try {
+      await WailsService.setVibeExecutionMode(workspace, enabled ? 'trusted_developer' : 'sandbox');
+      setTrusted(enabled);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section style={{ marginBottom: 20 }}>
+      <ToggleSwitch
+        checked={trusted !== true}
+        disabled={trusted === null || saving}
+        label="Sandbox cho terminal Vibe"
+        description="Tắt để cho Vibe chạy bằng quyền tài khoản Windows của bạn, kể cả truy cập mạng và tệp ngoài workspace. Bật lại sẽ dừng các tiến trình được mở bằng quyền này."
+        onChange={(sandboxEnabled) => { void setTerminalAccess(!sandboxEnabled); }}
+      />
+      <p>{workspace}</p>
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
@@ -379,6 +432,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSelectModel,
   initialTab = 'providers',
   asWorkspace = false,
+  workspace,
   wallpaper,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>(
@@ -2363,6 +2417,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <h3 style={{ fontSize: '16px', fontWeight: 700, margin: '0 0 4px 0', color: 'var(--ag-text-primary)' }}>Khởi động & Hành vi Ứng dụng</h3>
                 <p style={{ fontSize: '12px', color: 'var(--ag-text-secondary)', marginBottom: '20px' }}>Tùy biến hành vi khởi động, công cụ tương tác và trải nghiệm người dùng trong IDE.</p>
 
+                {workspace && <WorkspaceTerminalAccess key={workspace} workspace={workspace} />}
+
                 <div style={{ marginBottom: 20 }}>
                   <label style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
                     <input type="checkbox" checked={developerMode} onChange={event => setDeveloperMode(event.target.checked)} />
@@ -2800,6 +2856,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   placeholder="ví dụ: OpenRouter Gateway"
                   style={{ width: '100%', background: 'rgba(0, 0, 0, 0.35)', border: '1px solid rgba(255, 255, 255, 0.12)', borderRadius: '10px', padding: '9px 12px', color: 'var(--ag-text-primary)', fontSize: '12px' }}
                 />
+              </div>
+
+              <div style={{ marginBottom: '14px' }}>
+                <label htmlFor="provider-api-style" style={{ fontSize: '11.5px', color: 'var(--ag-text-secondary)', display: 'block', marginBottom: '6px', fontWeight: 600 }}>Giao thức API</label>
+                <select id="provider-api-style"
+                  value={/\/responses\/?(?:[?#].*)?$/.test(provBaseUrl.trim()) ? 'responses' : 'auto'}
+                  onChange={(e) => {
+                    const url = provBaseUrl.trim();
+                    try {
+                      const endpoint = new URL(url);
+                      const path = endpoint.pathname.replace(/\/+$/, '').replace(/\/responses$/, '');
+                      endpoint.pathname = e.target.value === 'responses'
+                        ? path.replace(/\/(chat\/completions|models)$/, '').replace(/(?:\/v1)?$/, '/v1') + '/responses'
+                        : path || '/';
+                      setProvBaseUrl(endpoint.toString());
+                      setProviderSaveError('');
+                    } catch {
+                      setProviderSaveError('Nhập Base URL hợp lệ trước khi chọn giao thức.');
+                    }
+                  }}>
+                  <option value="auto">Compatible / Tự động</option>
+                  <option value="responses">OpenAI Responses API</option>
+                </select>
               </div>
 
               <div style={{ marginBottom: '14px' }}>

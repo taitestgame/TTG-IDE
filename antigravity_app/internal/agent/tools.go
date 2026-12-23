@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 	"ttgide/internal/capabilities"
+	"ttgide/internal/capabilities/tools/terminal"
 	"unicode/utf8"
 )
 
@@ -194,6 +195,16 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 					reason = "Tool execution was stopped by a runtime hook."
 				}
 				tc.Result, tc.IsError = reason, true
+				meta := capabilities.ExecutionProfile(ctx, sessionID, "agent")
+				if operationID != "" {
+					meta = prepared.contract.Identity
+					tc.hostWorkspaceRoot = prepared.scope.WorkspaceRoot
+				}
+				tc.hostExecution, tc.hostOutcome = &meta, capabilities.OutcomeNoEffect
+				receipt := BuildExecutionReceipt(tc, manager)
+				receipt.Metadata["scope_blocked"] = "true"
+				receipt.Metadata["policy_blocked"] = "runtime_hook"
+				tc.Receipt = &receipt
 				h.emit("error", eventSessionID, reason)
 				h.emit("tool_end", eventSessionID, tc)
 				return tc, false, nil
@@ -259,8 +270,11 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	if !ok {
 		policy = h.GetConfig().Timeouts
 	}
-	ctx, cancelTool := context.WithTimeout(ctx, toolTimeout(policy, tc))
-	defer cancelTool()
+	if !waitsForInteractiveClarification(ctx, toolName) {
+		var cancelTool context.CancelFunc
+		ctx, cancelTool = context.WithTimeout(ctx, toolTimeout(policy, tc))
+		defer cancelTool()
+	}
 	if err := ctx.Err(); err != nil {
 		return tc, false, err
 	}
@@ -273,6 +287,9 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	}
 	if intentErr != nil {
 		tc.IsError, tc.Result = true, intentErr.Error()
+		if errors.Is(intentErr, errWorkspaceTargetBusy) {
+			tc.Result += "\nThis write was not dispatched. Inspect the current file before planning another edit. If the lock persists, report the blocked file and any changes already verified."
+		}
 		h.emit("tool_end", eventSessionID, tc)
 		return tc, false, intentErr
 	}
@@ -291,6 +308,10 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	}
 	if intent != nil && intent.replayed {
 		tc.Result = replay
+		if intent.observedCommand != nil {
+			tc.hostOutcome = capabilities.OutcomeObserved
+			tc.IsError = *intent.observedCommand
+		}
 		hostMeta := prepared.contract.Identity
 		hostMeta.AttemptID = intent.attempt
 		tc.hostExecution = &hostMeta
@@ -309,6 +330,9 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 			}
 		}
 		rec := BuildExecutionReceipt(tc, manager)
+		if intent.observedCommand != nil {
+			applyObservedCommandReceipt(&rec, "replay")
+		}
 		rec.Metadata["op_key"], rec.Metadata["attempt_id"] = intent.operation, intent.attempt
 		rec.Metadata["persisted_ledger"] = "true"
 		tc.Receipt = &rec
@@ -340,8 +364,17 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	tc.hostExecution = &hostMeta
 	var cmdSnaps commandSnapshotPair
 	isCommandTool := prepared.contract.Tool == "run_command" || prepared.contract.Tool == "execute_code"
+	isPTYInput := prepared.contract.Tool == "manage_task" && terminalAction(prepared.dispatchArgs) == "pty_input"
 	execCtx := ctx
+	if isPTYInput && prepared.scope.HasCapability(CapProjectWrite) && prepared.scope.HasCapability(CapCommandExec) {
+		execCtx = capabilities.WithDeveloperCommandAdmission(execCtx)
+	}
 	if isCommandTool {
+		if prepared.contract.Tool == "run_command" && prepared.scope.HasCapability(CapProjectWrite) && prepared.scope.HasCapability(CapCommandExec) {
+			if grant, ok := capabilities.DeveloperExecutionFor(ctx, ownerProjectRootForScope(prepared.scope.WorkspaceRoot)); ok && grant.Life.Err() == nil {
+				execCtx = capabilities.WithDeveloperCommandAdmission(execCtx)
+			}
+		}
 		if prepared.scope.Enforced && !prepared.scope.HasCapability(CapProjectWrite) {
 			if prepared.contract.Tool == "execute_code" && !capabilities.IsPureComputationExecuteCode(prepared.dispatchArgs) {
 				err := fmt.Errorf("ACTION_OUT_OF_SCOPE: TERMINAL_ISOLATION_UNSUPPORTED: execute_code lacks OS-level read-only process isolation while project_write is prohibited")
@@ -383,7 +416,16 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	var hasCmdReconciledFiles bool
 	var cmdDimensions commandReconciliationResult
 	if isCommandTool {
-		cmdRec := reconcileExecutedCommandSideEffects(prepared.scope, prepared.dispatchArgs, cmdSnaps, evidence.Snapshot(), execErr, ctx.Err())
+		ev := evidence.Snapshot()
+		cmdRec := reconcileExecutedCommandSideEffects(prepared.scope, prepared.dispatchArgs, cmdSnaps, ev, execErr, ctx.Err())
+		// A live job has no exit code yet. Only acknowledge its launch, never its effects.
+		if b := ev.Boundary; execErr == nil && ctx.Err() == nil && cmdRec.OverrideErr == nil && cmdRec.WorkspaceChangesReconciled &&
+			cmdRec.UnverifiedReason == "PROCESS_BACKGROUNDED_OR_INCOMPLETE" && b != nil && b.Enforced && b.JobObjectIsolated && b.LowIntegrityToken && b.SanitizedEnv &&
+			terminal.MatchesRunningJob(prepared.scope.WorkspaceRoot, sessionID, ev.Process) {
+			cmdRec.Outcome = capabilities.OutcomeObserved
+			cmdRec.UnverifiedReason = "MANAGED_JOB_RUNNING"
+			cmdRec.ExternalSideEffects = "unverified_managed_job"
+		}
 		cmdDimensions = cmdRec
 		cmdDimCopy := cmdRec
 		tc.hostCmdDimensions = &cmdDimCopy
@@ -400,6 +442,19 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 		if cmdRec.HasFileList {
 			cmdReconciledFiles = cmdRec.VerifiedFiles
 			hasCmdReconciledFiles = true
+		}
+	}
+	isStdinInput := prepared.contract.Tool == "manage_task" && terminalAction(prepared.dispatchArgs) == "send_input"
+	if isStdinInput && execErr == nil && stdinDelivered(prepared.dispatchArgs, evidence.Snapshot().Process) {
+		tc.hostOutcome = capabilities.OutcomeObserved
+	}
+	if isPTYInput {
+		ev := evidence.Snapshot()
+		if ev.Process != nil && ev.Process.PTYInputQueued && ev.Boundary != nil &&
+			ev.Boundary.Kind == capabilities.DeveloperProcessBoundary && ev.Boundary.JobObjectIsolated {
+			tc.hostOutcome = capabilities.OutcomeObserved
+		} else if ev.Boundary != nil && ev.Boundary.PreLaunchBlocked {
+			tc.hostOutcome = capabilities.OutcomeNoEffect
 		}
 	}
 	tc.hostHandlerSuccess = execErr == nil
@@ -539,6 +594,18 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 			rec.Metadata["recovery_state"] = string(OpStatusUnknownOutcome)
 		}
 	}
+	if cmdDimensions.Outcome == capabilities.OutcomeObserved || (isPTYInput || isStdinInput) && tc.hostOutcome == capabilities.OutcomeObserved {
+		if intent != nil && intent.outcome == capabilities.OutcomeUnknown {
+			rec.Outcome, rec.Verified = capabilities.OutcomeUnknown, false
+		} else {
+			applyObservedCommandReceipt(&rec, cmdDimensions.UnverifiedReason)
+			if isStdinInput {
+				delete(rec.Metadata, "execution_mode")
+				rec.Metadata["external_side_effects"] = "unverified"
+				rec.Metadata["unverified_reason"] = "STDIN_WRITTEN_PROCESS_RESULT_PENDING"
+			}
+		}
+	}
 	tc.Receipt = &rec
 	id := prepared.contract.Identity
 	if intent != nil {
@@ -578,6 +645,34 @@ func (h *AgentRuntime) executeToolCallWithManager(ctx context.Context, eventSess
 	h.emit("execution", eventSessionID, capabilities.ExecutionObservation{Identity: id, Stage: "effect_outcome", Outcome: outcome, Authorization: "allowed", PayloadDigest: prepared.contract.PayloadDigest, Effects: prepared.contract.Effects, EvidenceKinds: kinds, DurationMS: int64(tc.DurationMs), CancelCause: cancelCause})
 	h.emit("tool_end", eventSessionID, tc)
 	return tc, true, execErr
+}
+
+func stdinDelivered(args map[string]any, p *capabilities.ProcessEvidence) bool {
+	return terminalAction(args) == "send_input" && p != nil && p.StdinWritten && p.TaskID != "" && args["task_id"] == p.TaskID
+}
+func applyObservedCommandReceipt(receipt *ExecutionReceipt, reason string) {
+	receipt.Outcome = capabilities.OutcomeObserved
+	receipt.Verified = false
+	delete(receipt.Metadata, "recovery_state")
+	receipt.Metadata["unverified_reason"] = "TRUSTED_DEVELOPER_EFFECTS_UNVERIFIED"
+	receipt.Metadata["external_side_effects"] = "unverified_trusted_developer"
+	receipt.Metadata["execution_mode"] = "trusted_developer"
+	if reason == "MANAGED_JOB_RUNNING" || reason == "replay" {
+		delete(receipt.Metadata, "execution_mode")
+		receipt.Metadata["external_side_effects"] = "unverified"
+		receipt.Metadata["unverified_reason"] = "REPLAYED_PROCESS_OBSERVATION"
+		if reason == "MANAGED_JOB_RUNNING" {
+			receipt.Metadata["execution_mode"] = "sandbox"
+			receipt.Metadata["unverified_reason"] = reason
+		}
+	}
+	kept := receipt.Evidence[:0]
+	for _, evidence := range receipt.Evidence {
+		if evidence.Kind != capabilities.EvidenceCommitted {
+			kept = append(kept, evidence)
+		}
+	}
+	receipt.Evidence = kept
 }
 
 // -----------------------------------------------------------------------------
@@ -879,7 +974,9 @@ func (h *AgentRuntime) authorizeToolExecutionWithManager(ctx context.Context, se
 		if isRunCommandToolName(toolName) && hasActiveScope && activeScope.Enforced && !activeScope.HasCapability(CapProjectWrite) {
 			approvalPrompt = "Approve running this command under the read-only project boundary (Windows Low-Integrity process token; project_write remains disabled and is NOT expanded by this approval)."
 		}
-		approved, err := h.RequestToolApproval(ctx, sessionID, tc.ID, tc.Name, approvalPrompt, args)
+		approved, err := waitForNativeApproval(ctx, func(waitCtx context.Context) (bool, error) {
+			return h.RequestToolApproval(waitCtx, sessionID, tc.ID, tc.Name, approvalPrompt, args)
+		})
 		if err != nil {
 			return false, "", err
 		}
@@ -892,7 +989,7 @@ func (h *AgentRuntime) authorizeToolExecutionWithManager(ctx context.Context, se
 
 // [attachTaskSession] Tác dụng: Xử lý nghiệp vụ attach task phiên hội thoại (Session) | Tệp: internal/agent/tools.go.
 func attachTaskSession(toolName string, args map[string]any, sessionID string) map[string]any {
-	if toolName != "run_command" && toolName != "manage_task" && toolName != "schedule" && toolName != "tool_call" && toolName != "tool_describe" && toolName != "todo_list" && toolName != "browser_control" && toolName != "execute_code" && toolName != "spawn_subagent" && toolName != "manage_subagent" {
+	if toolName != "run_command" && toolName != "manage_task" && toolName != "schedule" && toolName != "tool_call" && toolName != "tool_describe" && toolName != "todo_list" && toolName != "browser_control" && toolName != "execute_code" && toolName != "spawn_subagent" && toolName != "manage_subagent" && !strings.HasPrefix(toolName, "custom_") {
 		return args
 	}
 	withSession := make(map[string]any, len(args)+1)
@@ -985,13 +1082,6 @@ func (h *AgentRuntime) applySessionWorkingDir(sessionID, toolName string, args m
 		}
 		return withDir
 	}
-	if toolName == "desktop_control" {
-		if action, _ := args["action"].(string); strings.EqualFold(action, "screenshot") {
-			withDir["_working_dir"] = dir
-		}
-		return withDir
-	}
-
 	if toolName == "read_file" || toolName == "write_file" || toolName == "write_to_file" || toolName == "send_file" || toolName == "edit_file" ||
 		toolName == "delete_file" || toolName == "list_dir" || toolName == "list_files" ||
 		toolName == "move_file" || toolName == "file_ops" || toolName == "grep_search" || toolName == "search_code" || toolName == "find_files" || toolName == "extract_symbols" {

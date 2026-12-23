@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,7 +79,7 @@ func RegisterScheduleTool(m *capabilities.Manager, configurations ...CronSchedul
 					"Action":            map[string]any{"type": "string", "enum": []string{"create", "health", "list", "delete", "pause", "resume", "edit", "run_now"}, "description": "Schedule operation; default is create."},
 					"DurationSeconds":   map[string]any{"type": "integer", "minimum": 1, "maximum": 31536000, "description": "Delay for a one-time timer, in seconds."},
 					"CronExpression":    map[string]any{"type": "string", "description": "Optional five-field cron expression: minute hour day month weekday."},
-					"Timezone":          map[string]any{"type": "string", "description": "IANA timezone for recurring cron jobs, for example Asia/Ho_Chi_Minh or UTC. Defaults to Local."},
+					"Timezone":          map[string]any{"type": "string", "description": "IANA time zone for recurring jobs. Defaults to the time zone of this request, or the host zone if none is available."},
 					"RepeatCount":       map[string]any{"type": "integer", "minimum": 1, "maximum": 100000, "description": "Optional total scheduled executions. Omit for an unlimited recurring schedule."},
 					"ModelConfigID":     map[string]any{"type": "string", "description": "Optional saved model configuration ID to pin this schedule to. Omit to follow the currently selected model."},
 					"SkillNames":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional ordered skill names from skills_list to load before each recurring job prompt."},
@@ -162,6 +161,9 @@ func RegisterScheduleTool(m *capabilities.Manager, configurations ...CronSchedul
 				timezone, _ := args["Timezone"].(string)
 				if timezone == "" {
 					timezone, _ = args["timezone"].(string)
+				}
+				if strings.TrimSpace(timezone) == "" {
+					timezone = capabilities.RequestTimeZone(ctx).String()
 				}
 				location, err := CronLocation(timezone)
 				if err != nil {
@@ -1171,9 +1173,9 @@ func RunCronScript(ctx context.Context, workspace, name string) (output string, 
 	var argv []string
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".py":
-		python := "python3"
-		if runtime.GOOS == "windows" {
-			python = "python"
+		python, err := pythonCommand("", exec.LookPath)
+		if err != nil {
+			return "", err
 		}
 		interpreter, err := exec.LookPath(python)
 		if err != nil {

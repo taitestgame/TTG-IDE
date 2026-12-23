@@ -47,8 +47,8 @@ func (s *assistantService) recordDelegationEvidence(ctx context.Context, rec sql
 			if strings.TrimSpace(m.ToolCallsJSON) == "" {
 				continue
 			}
-			var failedPlan agent.Plan
-			if json.Unmarshal([]byte(m.ToolCallsJSON), &failedPlan) != nil {
+			failedPlan := decodeDelegatedVibeTurn(m.ToolCallsJSON).Plan
+			if failedPlan == nil {
 				continue
 			}
 			sawPersistedPlan = true
@@ -100,18 +100,22 @@ func (s *assistantService) recordDelegationEvidence(ctx context.Context, rec sql
 	if err != nil {
 		return
 	}
-	var plan agent.Plan
-	found := false
+	var plan *agent.Plan
 	for i := len(messages) - 1; i >= 0; i-- {
 		m := messages[i]
 		if m.Sender == "assistant" && strings.Contains(m.ID, "_result_") {
-			if json.Unmarshal([]byte(m.ToolCallsJSON), &plan) == nil && plan.TaskCompleted {
-				found = true
-			}
+			plan = decodeDelegatedVibeTurn(m.ToolCallsJSON).Plan
 			break
 		}
 	}
-	if !found {
+	if plan == nil || !plan.TaskCompleted {
+		return
+	}
+	var result delegatedResult
+	if json.Unmarshal([]byte(rec.Result), &result) != nil || result.Report == nil {
+		return
+	}
+	if _, err := readDelegationReport(rec, result.Report); err != nil {
 		return
 	}
 	files := map[string]string{}

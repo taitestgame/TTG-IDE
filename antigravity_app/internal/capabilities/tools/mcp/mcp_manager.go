@@ -47,10 +47,11 @@ type mcpConnectFailure struct {
 
 // [mcpConnectCall] Cấu trúc dữ liệu (struct) biểu diễn máy chủ giao thức MCP connect call (internal/capabilities/tools/mcp/mcp_manager.go).
 type mcpConnectCall struct {
-	done   chan struct{}
-	cancel context.CancelFunc
-	client *Client
-	err    error
+	ownerCanceled bool // published before done closes
+	done          chan struct{}
+	cancel        context.CancelFunc
+	client        *Client
+	err           error
 }
 
 // MCPReadbackResult is returned by an independent host readback verifier for external MCP mutations.
@@ -298,7 +299,17 @@ func executeAndRecordMCPCall(
 	reqSum := sha256.Sum256(reqBytes)
 	reqDigest := hex.EncodeToString(reqSum[:])
 
-	readOnlyTool := mgr.isToolReadOnly(ctx, client, sName, tName)
+	readOnlyTool := false
+	localObservation := false
+	if client.isBuiltinAgentDesktop() && tName == "agent_desktop_command" {
+		command, _ := toolArgs["command"].(string)
+		// Screenshots are captured into memory and written only to host-chosen
+		// storage. The existing MCP permission check still applies.
+		localObservation = capabilities.IsAgentDesktopInventory(toolArgs) || strings.TrimSpace(command) == "screenshot"
+		readOnlyTool = localObservation
+	} else {
+		readOnlyTool = mgr.isToolReadOnly(ctx, client, sName, tName)
+	}
 
 	details, err := client.CallToolDetailed(ctx, tName, toolArgs)
 	respSum := sha256.Sum256([]byte(details.ResultText))
@@ -320,6 +331,9 @@ func executeAndRecordMCPCall(
 		EffectState:    capabilities.ExternalEffectUnknown,
 		ReadOnlyTool:   readOnlyTool,
 	}
+	if localObservation {
+		ev.Protocol = capabilities.AgentDesktopLocalProtocol
+	}
 
 	// Check response identity claims against dispatched (opID, sName, tName).
 	if (details.ClaimedOperationID != "" && opID != "" && details.ClaimedOperationID != opID) ||
@@ -336,7 +350,11 @@ func executeAndRecordMCPCall(
 	}
 
 	if err != nil {
-		if details.TransportAck && (details.IsToolError || details.ProtocolStatus == capabilities.ExternalProtocolError) {
+		if localObservation {
+			ev.ProtocolStatus = capabilities.ExternalProtocolError
+			ev.RemoteState = capabilities.ExternalRemoteFailed
+			ev.EffectState = capabilities.ExternalEffectReadOnly
+		} else if details.TransportAck && (details.IsToolError || details.ProtocolStatus == capabilities.ExternalProtocolError) {
 			ev.ProtocolStatus = capabilities.ExternalProtocolError
 			ev.RemoteState = capabilities.ExternalRemoteFailed
 			ev.EffectState = capabilities.ExternalEffectFailed
@@ -366,7 +384,11 @@ func executeAndRecordMCPCall(
 		ev.EffectState = capabilities.ExternalEffectUnknown
 		ev.ReadbackVerified = false
 	default:
-		if readOnlyTool {
+		if details.focusReadback != "" {
+			ev.ReadbackDigest = details.focusReadback
+			ev.ReadbackVerified = true
+			ev.EffectState = capabilities.ExternalEffectVerifiedCommitted
+		} else if readOnlyTool {
 			ev.EffectState = capabilities.ExternalEffectReadOnly
 			ev.ReadbackVerified = false
 		} else {
@@ -403,10 +425,15 @@ func executeAndRecordMCPCall(
 		}
 	}
 
-	capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{
+	evidence := capabilities.ToolEvidence{
 		WorkspaceRoot: workspaceRoot,
 		ExternalCall:  &ev,
-	})
+	}
+	if len(details.captureFiles) == 1 {
+		evidence.Files = details.captureFiles
+		evidence.Boundary = &capabilities.ExecutionBoundaryEvidence{Kind: capabilities.AgentDesktopCaptureBoundary, Enforced: true}
+	}
+	capabilities.RecordToolEvidence(ctx, evidence)
 	return details.ResultText, nil
 }
 
@@ -857,6 +884,14 @@ func (m *Manager) GetClient(ctx context.Context, serverName string) (*Client, er
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-inFlight.done:
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				// A canceled tab cannot cancel another tab waiting for the same connection.
+				// Re-enter single-flight admission only for canceled setup, never replay a tool.
+				if inFlight.ownerCanceled {
+					continue
+				}
 				return inFlight.client, inFlight.err
 			}
 		}
@@ -893,6 +928,7 @@ func (m *Manager) GetClient(ctx context.Context, serverName string) (*Client, er
 			}
 		}
 		if startErr != nil {
+			call.ownerCanceled = callerCanceled && !invalidated
 			if !callerCanceled && !invalidated {
 				failure := m.connectErrors[serverName]
 				failure.attempts++
@@ -1705,9 +1741,11 @@ func (c *discoveredMCPToolCatalog) replace(serverName string, list MCPToolList, 
 // [discoveredMCPToolCatalog.replaceLocal] Tác dụng: Xử lý nghiệp vụ replace local | Gọi tới: mcpServerFingerprint, c.serverConfig, dynamicMCPToolName, json.Marshal, logger.Log, GetClient, client.CallTool, Register, RegisterIfAbsent, Unregister, stripTTGToolNames, UnixMilli, c.writeCache.
 func (c *discoveredMCPToolCatalog) replaceLocal(serverName string, list MCPToolList, persist bool) []MCPToolInfo {
 	tools := append([]MCPToolInfo(nil), list.Tools...)
+	serverConfig := c.serverConfig(serverName)
+	localAgentDesktop := (&Client{cfg: serverConfig}).isBuiltinAgentDesktop()
 	var fp string
 	if persist {
-		fp = mcpServerFingerprint(c.serverConfig(serverName))
+		fp = mcpServerFingerprint(serverConfig)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1748,10 +1786,11 @@ func (c *discoveredMCPToolCatalog) replaceLocal(serverName string, list MCPToolL
 		}
 		seen[name] = true
 		remoteName, exactServerName := tool.Name, serverName
+		localDesktopTool := localAgentDesktop && remoteName == "agent_desktop_command"
 		dynamic := capabilities.Tool{
 			Definition: capabilities.ToolDefinition{
 				Name: name, Description: fmt.Sprintf("MCP %s: %s", serverName, tool.Description),
-				Category: "mcp", Parameters: parameters, RequiresAuth: true, Deferred: true,
+				Category: "mcp", Parameters: parameters, RequiresAuth: true, Deferred: true, LocalAgentDesktop: localDesktopTool,
 			},
 			Handler: func(ctx context.Context, args map[string]any) (string, error) {
 				toolArgs := make(map[string]any, len(args))
@@ -1763,6 +1802,9 @@ func (c *discoveredMCPToolCatalog) replaceLocal(serverName string, list MCPToolL
 				client, err := c.mcp.GetClient(ctx, exactServerName)
 				if err != nil {
 					return "", err
+				}
+				if localDesktopTool && !client.isBuiltinAgentDesktop() {
+					return "", capabilities.ErrStaleRegistryBinding
 				}
 				return executeAndRecordMCPCall(ctx, c.mcp, client, c.mcp.workspaceRoot, exactServerName, remoteName, toolArgs)
 			},

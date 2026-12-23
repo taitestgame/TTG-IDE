@@ -14,6 +14,7 @@ import (
 
 // [RecallSource] Cấu trúc dữ liệu (struct) biểu diễn recall source (internal/storage/sqlite/recall.go).
 type RecallSource struct {
+	SessionID string `json:"-"`
 	MessageID string `json:"messageId"`
 	Sender    string `json:"sender"`
 	Content   string `json:"content"`
@@ -24,6 +25,15 @@ type RecallSource struct {
 // already supplied as normal history. FTS input is built from quoted words only.
 // [DB.RecallSession] Tác dụng: Xử lý nghiệp vụ recall phiên hội thoại (Session) | Gọi tới: unicode.IsLetter, unicode.IsNumber, QueryContext, rows.Close, rows.Next, rows.Scan, rows.Err.
 func (d *DB) RecallSession(ctx context.Context, workspace, sessionID, query string) ([]RecallSource, error) {
+	return d.recallConversation(ctx, workspace, sessionID, query, false)
+}
+
+// RecallAssistantHistory searches only user messages from other local Assistant chats.
+func (d *DB) RecallAssistantHistory(ctx context.Context, workspace, sessionID, query string) ([]RecallSource, error) {
+	return d.recallConversation(ctx, workspace, sessionID, query, true)
+}
+
+func (d *DB) recallConversation(ctx context.Context, workspace, sessionID, query string, priorAssistantChats bool) ([]RecallSource, error) {
 	stop := map[string]bool{}
 	for _, word := range strings.Fields("tôi bạn anh em cho giúp với của là và thì mà này đó các những một được không có lại làm hãy về đã đang the a an is are to of in and please hi hello chào xin ơi") {
 		stop[word] = true
@@ -43,12 +53,16 @@ func (d *DB) RecallSession(ctx context.Context, workspace, sessionID, query stri
 	if len(terms) == 0 || sessionID == "" || workspace == "" {
 		return nil, nil
 	}
-	rows, err := d.conn.QueryContext(ctx, `SELECT m.id,m.sender,snippet(messages_fts,2,'','',' … ',64),m.timestamp
+	filter := `m.session_id=? AND lower(m.sender) IN ('user','assistant','agent')
+	 AND m.rowid NOT IN (SELECT rowid FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 12)`
+	args := []any{"content : (" + strings.Join(terms, " OR ") + ")", workspace, sessionID, sessionID}
+	if priorAssistantChats {
+		filter = `m.session_id<>? AND s.id GLOB 'asst_*' AND s.parent_session_id='' AND lower(m.sender)='user'`
+		args = args[:3]
+	}
+	rows, err := d.conn.QueryContext(ctx, `SELECT m.session_id,m.id,m.sender,snippet(messages_fts,2,'','',' … ',64),m.timestamp
 	 FROM messages_fts JOIN messages m ON m.rowid=messages_fts.rowid JOIN sessions s ON s.id=m.session_id
-	 WHERE messages_fts MATCH ? AND m.session_id=? AND s.workspace_path=?
-	 AND lower(m.sender) IN ('user','assistant','agent')
-	 AND m.rowid NOT IN (SELECT rowid FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 12)
-	 ORDER BY rank,m.rowid DESC LIMIT 4`, "content : ("+strings.Join(terms, " OR ")+")", sessionID, workspace, sessionID)
+	 WHERE messages_fts MATCH ? AND s.workspace_path=? AND `+filter+` ORDER BY rank,m.rowid DESC LIMIT 4`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +73,7 @@ func (d *DB) RecallSession(ctx context.Context, workspace, sessionID, query stri
 	const maxTotalRecallRunes = 3200
 	for rows.Next() {
 		var source RecallSource
-		if err := rows.Scan(&source.MessageID, &source.Sender, &source.Content, &source.Timestamp); err != nil {
+		if err := rows.Scan(&source.SessionID, &source.MessageID, &source.Sender, &source.Content, &source.Timestamp); err != nil {
 			return nil, err
 		}
 		trimmed := strings.TrimSpace(source.Content)

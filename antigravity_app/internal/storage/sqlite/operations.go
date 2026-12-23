@@ -966,8 +966,23 @@ func (d *DB) SaveSessionWithParent(id, title, wsPath, parentSessionID string) er
 // ListSessions lấy danh sách session theo workspace
 // [DB.ListSessions] Tác dụng: Liệt kê danh sách danh sách phiên hội thoại | Gọi tới: Query, rows.Close, rows.Next, rows.Scan.
 func (d *DB) ListSessions(wsPath string) ([]SessionRecord, error) {
-	query := `SELECT id, title, workspace_path, created_at, updated_at
-		FROM sessions WHERE workspace_path = ? AND parent_session_id='' AND id NOT GLOB 'tg_chat_*' AND id NOT GLOB 'tg_msg_*' ORDER BY updated_at DESC`
+	return d.listWorkspaceSessions(wsPath, `s.id NOT GLOB 'tg_chat_*' AND s.id NOT GLOB 'tg_msg_*'`)
+}
+
+// ListAssistantSessions includes real Telegram sessions in the current workspace.
+func (d *DB) ListAssistantSessions(wsPath string) ([]SessionRecord, error) {
+	return d.listWorkspaceSessions(wsPath, `(s.id GLOB 'asst_*' OR s.id GLOB 'cron_asst_*' OR (s.id GLOB 'tg_*' AND s.id NOT GLOB 'tg_msg_*'))`)
+}
+
+func (d *DB) listWorkspaceSessions(wsPath, sessionFilter string) ([]SessionRecord, error) {
+	query := `SELECT s.id, s.title, s.workspace_path, s.created_at, s.updated_at
+		FROM sessions s
+		WHERE s.workspace_path = ? AND ` + sessionFilter + `
+		AND (s.parent_session_id='' OR EXISTS (
+			SELECT 1 FROM ide_delegations d
+			WHERE d.child=s.id AND d.workspace=s.workspace_path AND d.parent=s.parent_session_id
+		))
+		ORDER BY s.updated_at DESC`
 	rows, err := d.conn.Query(query, wsPath)
 	if err != nil {
 		return nil, err

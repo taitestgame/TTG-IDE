@@ -36,7 +36,6 @@ import {
   Image as ImageIcon,
   FolderOpen,
   Paperclip,
-  Eye,
 } from 'lucide-react';
 import { Plan, Checkpoint, MultiAISession, MultiAIConfig, ToolCall, UnifiedMessage, TrajectoryItem } from '../../types';
 import { ModelSelector } from './ModelSelector';
@@ -51,6 +50,7 @@ import { MessageActionBar } from './MessageActionBar';
 import { StandardFileIcon } from '../common/StandardFileIcon';
 import { MarkdownMessage } from './MarkdownMessage';
 import { ImageViewerModal } from '../common/ImageViewerModal';
+import { ChatImageThumbnail } from '../common/ChatImageThumbnail';
 import { SlashCommandsMenu, SlashCommandItem } from '../common/SlashCommandsMenu';
 import { QuestionCard, PendingQuestionData, extractOptionsFromText, extractQuestionPrompt } from './QuestionCard';
 import { SafetyGateModal } from './SafetyGateModal';
@@ -89,7 +89,7 @@ interface AgentChatPanelProps {
   liveSeconds?: number;
   selectedModel?: string;
   onSelectModel?: (m: string) => void;
-  onSendMessage?: (text: string, images?: string[], files?: string[], intent?: 'execute_plan' | 'quantum_lab') => void | Promise<void>;
+  onSendMessage?: (text: string, images?: string[], files?: string[], intent?: 'execute_plan') => void | Promise<void>;
   onCancelChat?: () => void;
   onSelectSession?: (sess: { id: string; title: string }) => void;
   onNewConversation?: () => void;
@@ -151,7 +151,6 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
   const [showDiffCard, setShowDiffCard] = useState(false);
   const [modifiedFiles, setModifiedFiles] = useState<string[]>([]);
   const [isPlusMenuOpen, setIsPlusMenuOpen] = useState(false);
-  const [isQuantumActive, setIsQuantumActive] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
   const [attachedImages, setAttachedImages] = useState<string[]>([]);
@@ -251,29 +250,14 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     setTimeout(() => setCopiedId(null), 1800);
   };
 
-  const handleUndo = async (msg: UnifiedMessage) => {
-    setInput(msg.text || '');
-    if (msg.images && msg.images.length > 0) {
-      replaceAttachedImages(msg.images);
-    }
-    if (msg.files && msg.files.length > 0) {
-      setAttachedFiles(msg.files);
-    }
-    if (onUndoMessage) {
-      await onUndoMessage(msg);
-    }
-    setTimeout(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus();
-          textareaRef.current.select();
-      }
-    }, 50);
-  };
+  const handleUndo = (msg: UnifiedMessage) => onUndoMessage?.(msg);
 
   useEffect(() => {
     const handleRestorePrompt = (e: any) => {
       if (e?.detail?.text) {
         setInput(e.detail.text);
+        replaceAttachedImages(e.detail.images ?? []);
+        setAttachedFiles(e.detail.files ?? []);
         setTimeout(() => {
           textareaRef.current?.focus();
           textareaRef.current?.select();
@@ -458,7 +442,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
     setImageReadError(false);
     setAttachedFiles([]);
 
-    onSendMessage?.(userText, currentImgs, currentFiles, isQuantumActive ? 'quantum_lab' : undefined);
+    onSendMessage?.(userText, currentImgs, currentFiles, undefined);
   };
 
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1191,56 +1175,13 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
               {attachedImages.length > 0 && (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', paddingBottom: '6px', borderBottom: '1px solid #27272a' }}>
                   {attachedImages.map((b64, idx) => (
-                    <div
+                    <ChatImageThumbnail
                       key={idx}
-                      className="thumb-card"
-                      style={{ width: '52px', height: '52px' }}
-                      onClick={() => setPreviewImage(b64)}
-                      title="Nhấn để xem ảnh phóng to"
-                    >
-                      <img
-                        src={b64}
-                        alt="attachment-preview"
-                        className="thumb-img"
-                      />
-
-                      {/* Subtle hover overlay with eye preview cue */}
-                      <div className="thumb-overlay">
-                        <Eye size={15} color="#ffffff" style={{ filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.8))' }} />
-                      </div>
-
-                      {/* Modern prominent remove button */}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          replaceAttachedImages(attachedImagesRef.current.filter((_, i) => i !== idx));
-                        }}
-                        style={{
-                          position: 'absolute',
-                          top: '2px',
-                          right: '2px',
-                          width: '20px',
-                          height: '20px',
-                          borderRadius: '50%',
-                          background: '#ef4444',
-                          color: '#ffffff',
-                          border: '1.5px solid #ffffff',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          cursor: 'pointer',
-                          zIndex: 20,
-                          boxShadow: '0 2px 6px rgba(0,0,0,0.8)',
-                          padding: 0,
-                        }}
-                        className="hover:scale-110 hover:bg-red-600"
-                        title="Xóa ảnh này"
-                      >
-                        <X size={12} strokeWidth={3} />
-                      </button>
-                    </div>
+                      src={b64}
+                      name={String(idx + 1)}
+                      onPreview={() => setPreviewImage(b64)}
+                      onRemove={() => replaceAttachedImages(attachedImagesRef.current.filter((_, i) => i !== idx))}
+                    />
                   ))}
                 </div>
               )}
@@ -1361,7 +1302,7 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                         transform: isPlusMenuOpen ? 'rotate(45deg)' : 'none',
                       }}
                       className="hover:bg-zinc-800 hover:text-white"
-                      title="Tùy chọn: Đính kèm tệp, ảnh hoặc bật Quantum Lab (phản biện chéo)"
+                      title="Tùy chọn: Đính kèm tệp, ảnh (phản biện chéo)"
                     >
                       <Plus size={14} />
                     </button>
@@ -1433,87 +1374,10 @@ export const AgentChatPanel: React.FC<AgentChatPanelProps> = ({
                           <span>Tải lên hình ảnh</span>
                         </button>
 
-                        <div style={{ height: '1px', background: 'var(--ag-border, #27272a)', margin: '2px 0' }} />
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsPlusMenuOpen(false);
-                            setIsQuantumActive((prev) => !prev);
-                          }}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: '8px',
-                            padding: '7px 10px',
-                            borderRadius: '6px',
-                            background: isQuantumActive ? 'rgba(255, 255, 255, 0.08)' : 'transparent',
-                            border: isQuantumActive ? '1px solid #3f3f46' : 'none',
-                            color: isQuantumActive ? '#f4f4f5' : '#e4e4e7',
-                            fontSize: '12px',
-                            fontWeight: isQuantumActive ? 600 : 400,
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                          }}
-                          className="hover:bg-zinc-800 hover:text-white"
-                        >
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={isQuantumActive ? '#f4f4f5' : '#a1a1aa'} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                              <circle cx="9" cy="7" r="4" />
-                              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                            </svg>
-                            <span>Chế độ Vanguard Team (Lập kế hoạch & Đối chọi)</span>
-                          </span>
-                          {isQuantumActive && <Check size={13} color="#e4e4e7" />}
-                        </button>
                       </AnchoredPopover>
                     )}
                   </div>
 
-                  {isQuantumActive && (
-                    <div
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '5px',
-                        padding: '2px 8px',
-                        borderRadius: '9999px',
-                        background: 'rgba(255, 255, 255, 0.06)',
-                        border: '1px solid #3f3f46',
-                        color: '#e4e4e7',
-                        fontSize: '10.5px',
-                        fontWeight: 500,
-                      }}
-                      title="Đang bật Vanguard Team: Chạy từ từ ngay trên phiên chat (Lập kế hoạch · Đối chọi phản biện · Hợp nhất)"
-                    >
-                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                        <circle cx="9" cy="7" r="4" />
-                        <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                      </svg>
-                      <span>Vanguard Team</span>
-                      <button
-                        type="button"
-                        onClick={() => setIsQuantumActive(false)}
-                        style={{
-                          background: 'none',
-                          border: 'none',
-                          color: '#a1a1aa',
-                          cursor: 'pointer',
-                          padding: '0 2px',
-                          fontSize: '12px',
-                          lineHeight: 1,
-                        }}
-                        title="Tắt Vanguard Team"
-                      >
-                        ×
-                      </button>
-                    </div>
-                  )}
 
                   <ModelSelector
                     selectedModelId={selectedModel}

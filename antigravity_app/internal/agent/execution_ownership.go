@@ -1,13 +1,41 @@
 package agent
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"ttgide/internal/capabilities"
 )
+
+var errWorkspaceTargetBusy = errors.New("TARGET_IN_PROGRESS: cooperative workspace mutation is active")
+
+func waitForWorkspaceTargets(ctx context.Context, root string, paths []string) (func(), error) {
+	deadline := time.NewTimer(750 * time.Millisecond)
+	defer deadline.Stop()
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		release, err := lockWorkspaceTargets(root, paths)
+		if !errors.Is(err, errWorkspaceTargetBusy) {
+			return release, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.C:
+			return nil, err
+		case <-retry.C:
+		}
+	}
+}
 
 type liveOperationContextKey struct{}
 type liveOperationOwner struct{ session, operation string }
@@ -102,6 +130,9 @@ func lockWorkspaceTargetsCore(root string, paths []string) (func(), error) {
 	sort.Strings(keys)
 	accessUnlock, err := capabilities.LockFileTargetAccess(keys)
 	if err != nil {
+		if isOperationLockBusy(err) {
+			return nil, fmt.Errorf("%w: %w", errWorkspaceTargetBusy, err)
+		}
 		return nil, err
 	}
 	var directoryUnlocks []func()
@@ -118,6 +149,9 @@ func lockWorkspaceTargetsCore(root string, paths []string) (func(), error) {
 		if info, err := os.Stat(path); err == nil && info.IsDir() {
 			release, err := capabilities.LockWorkspaceExecution(path)
 			if err != nil {
+				if isOperationLockBusy(err) {
+					return nil, fmt.Errorf("%w: %w", errWorkspaceTargetBusy, err)
+				}
 				return nil, err
 			}
 			directoryUnlocks = append(directoryUnlocks, release)
@@ -146,7 +180,10 @@ func lockWorkspaceTargetsCore(root string, paths []string) (func(), error) {
 			if err := lockOperationFile(file); err != nil {
 				_ = file.Close()
 				release()
-				return nil, fmt.Errorf("TARGET_IN_PROGRESS: cooperative workspace mutation is active: %w", err)
+				if isOperationLockBusy(err) {
+					return nil, fmt.Errorf("%w: %w", errWorkspaceTargetBusy, err)
+				}
+				return nil, err
 			}
 			files = append(files, file)
 		}

@@ -22,8 +22,10 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"ttgide/internal/capabilities"
 	"unicode/utf8"
+
+	"ttgide/internal/capabilities"
+	"ttgide/internal/capabilities/tools/desktop"
 )
 
 const (
@@ -146,6 +148,7 @@ type FetchWebMetadata struct {
 	ArtifactBytes    int                     `json:"artifact_bytes,omitempty"`
 	ArtifactSHA256   string                  `json:"artifact_sha256,omitempty"`
 	ExtractedRecords []FetchStructuredRecord `json:"extracted_records,omitempty"`
+	SourcePreviews   []SourcePreview         `json:"source_previews,omitempty"`
 }
 
 func firstNonEmptyStringField(m map[string]any, keys ...string) string {
@@ -597,10 +600,14 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 	if len(workspaceRoot) > 0 {
 		fallbackRoot = strings.TrimSpace(workspaceRoot[0])
 	}
-	m.Register(capabilities.Tool{
+	m.Register(httpReadTool(fallbackRoot))
+}
+
+func httpReadTool(fallbackRoot string) capabilities.Tool {
+	return capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:         "fetch_web_request",
-			Description:  "Fetch a public URL via read-only HTTP GET (supports JSON APIs with automatic item-boundary compaction and pagination, XML/RSS, plain text, and HTML pages with strict SSRF and redirect validation). Suggests switching to fetch_web_browser if blocked by JavaScript/anti-bot.",
+			Description:  "Fetch a public URL via read-only HTTP GET (supports JSON APIs with item-boundary compaction and pagination, XML/RSS, plain text, and HTML with strict SSRF and redirect validation). If a site returns an access challenge, report it or use another authorized source. Respect restrictions on browser use.",
 			Category:     "web",
 			RequiresAuth: true,
 			Parameters: map[string]any{
@@ -655,7 +662,7 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 				return "", fmt.Errorf("failed to create HTTP request: %w", err)
 			}
 
-			req.Header.Set("User-Agent", "TTG-IDE-Assistant/1.0 (+https://github.com) Mozilla/5.0")
+			req.Header.Set("User-Agent", "TTG-IDE-Assistant/1.0")
 			req.Header.Set("Accept", "application/json, text/html, application/xhtml+xml, application/xml;q=0.9, text/plain;q=0.8, */*;q=0.5")
 			req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
@@ -682,34 +689,35 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 				finalURL = resp.Request.URL.String()
 			}
 
-			// 1. Check HTTP response status
-			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-				return "", fmt.Errorf("REQUEST_BLOCKED (Status %d): Website blocks raw HTTP requests. Use tool 'fetch_web_browser' instead", resp.StatusCode)
+			isJSONPayload := strings.Contains(lowerCT, "application/json") || strings.Contains(lowerCT, "+json")
+			retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
+			rateLimit := resp.StatusCode == http.StatusTooManyRequests ||
+				resp.StatusCode == http.StatusForbidden &&
+					(retryAfter != "" || resp.Header.Get("X-RateLimit-Remaining") == "0")
+			if rateLimit {
+				if retryAfter != "" {
+					return "", fmt.Errorf("REQUEST_BLOCKED: RATE_LIMITED (Status %d, Retry-After=%q). Wait for the source's quota before retrying", resp.StatusCode, retryAfter)
+				}
+				return "", fmt.Errorf("REQUEST_BLOCKED: RATE_LIMITED (Status %d). Use another authorized source or wait for the quota reset", resp.StatusCode)
+			}
+			if resp.StatusCode == http.StatusForbidden && !isJSONPayload {
+				return "", fmt.Errorf("REQUEST_BLOCKED (Status %d): Website refused raw HTTP access", resp.StatusCode)
 			}
 			if resp.StatusCode >= 400 {
 				return "", fmt.Errorf("HTTP_ERROR (Status %d) fetching %s", resp.StatusCode, finalURL)
 			}
 
-			isJSONPayload := strings.Contains(lowerCT, "application/json") || strings.Contains(lowerCT, "+json")
-			isStructuredPayload := isJSONPayload ||
+			isFeed := isFeedResponse(lowerCT, bodyStr)
+			isImage := strings.HasPrefix(lowerCT, "image/")
+			isStructuredPayload := isJSONPayload || isFeed || isImage ||
 				strings.Contains(lowerCT, "text/plain") ||
 				strings.Contains(lowerCT, "application/xml") ||
 				strings.Contains(lowerCT, "application/rss+xml") ||
 				strings.Contains(lowerCT, "application/atom+xml")
 
 			// 2. Check JavaScript required or anti-bot shield for HTML pages only
-			if !isStructuredPayload {
-				lowerBody := strings.ToLower(bodyStr)
-				isAntiBot := strings.Contains(lowerBody, "cloudflare") ||
-					strings.Contains(lowerBody, "checking your browser") ||
-					strings.Contains(lowerBody, "enable javascript to run this app") ||
-					strings.Contains(lowerBody, "please enable javascript") ||
-					strings.Contains(lowerBody, "just a moment...") ||
-					strings.Contains(lowerBody, "captcha")
-
-				if isAntiBot {
-					return "", fmt.Errorf("REQUEST_BLOCKED: Website requires JavaScript execution or triggered anti-bot protection. Use tool 'fetch_web_browser' instead")
-				}
+			if !isStructuredPayload && isWebAccessChallenge(resp.Header, bodyStr) {
+				return "", fmt.Errorf("REQUEST_BLOCKED: ACCESS_CHALLENGE (Status %d): the site returned a verification page instead of the requested content", resp.StatusCode)
 			}
 
 			const maxCleanBudget = 12000
@@ -722,7 +730,35 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 			}
 
 			cleanText := bodyStr
-			if isJSONPayload {
+			var pageImages []string
+			if isFeed {
+				entries := feedPreviews(finalURL, bodyStr)
+				start := min(max(offset, 0), len(entries))
+				end := start
+				for end < len(entries) && end-start < min(maxItems, 20) &&
+					len(compactFeed(entries[start:end+1])) <= maxCleanBudget {
+					end++
+				}
+				fetchMeta.Compacted = true
+				fetchMeta.ItemsReceived = len(entries)
+				fetchMeta.ItemsDelivered = end - start
+				fetchMeta.Offset = start
+				if end < len(entries) {
+					fetchMeta.NextOffset = end
+				}
+				fetchMeta.SourcePreviews = entries[start:end]
+				cleanText = "Feed entries:\n" + compactFeed(fetchMeta.SourcePreviews)
+				fetchMeta.DeliveredBytes = len(cleanText)
+			} else if isImage {
+				cleanText = "The source returned an image response."
+				if sourceImageMIME(bodyBytes) != "" {
+					if source := previewURL(&url.URL{}, finalURL, true); source != "" {
+						fetchMeta.SourcePreviews = []SourcePreview{{Title: "Ảnh nguồn", URL: source, ImageURL: source}}
+					}
+				}
+				fetchMeta.Compacted = true
+				fetchMeta.DeliveredBytes = len(cleanText)
+			} else if isJSONPayload {
 				if compactedText, jsonMeta, ok := compactStructuredJSONPayload(bodyStr, maxCleanBudget, offset, maxItems, jsonFields); ok {
 					cleanText = compactedText
 					jsonMeta.FinalURL = finalURL
@@ -742,6 +778,14 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 			} else {
 				if !isStructuredPayload {
 					cleanText = stripHTML(bodyStr)
+					if source := previewURL(&url.URL{}, finalURL, false); source != "" {
+						pageImages = pageImageURLs(source, bodyStr)
+						for _, image := range pageImages {
+							fetchMeta.SourcePreviews = append(fetchMeta.SourcePreviews, SourcePreview{
+								Title: "Ảnh từ " + resp.Request.URL.Hostname(), URL: source, ImageURL: image,
+							})
+						}
+					}
 				}
 				if len(cleanText) > maxCleanBudget {
 					cleanText = truncateUTF8BytesWeb(cleanText, maxCleanBudget) + "\n\n...[Content truncated to optimize token budget]..."
@@ -766,9 +810,37 @@ func RegisterHTTPRequestTool(m *capabilities.Manager, workspaceRoot ...string) {
 			if isStructuredPayload {
 				return header + cleanText, nil
 			}
-			return header + cleanText + pageImageReferences(finalURL, bodyStr), nil
+			return header + cleanText + pageImageReferences(finalURL, pageImages), nil
 		},
-	})
+	}
+}
+
+var webPageTitle = regexp.MustCompile(`(?is)<title\b[^>]*>([^<]{1,240})</title\s*>`)
+
+func isWebAccessChallenge(headers http.Header, body string) bool {
+	if strings.EqualFold(strings.TrimSpace(headers.Get("Cf-Mitigated")), "challenge") {
+		return true
+	}
+	verificationTitle := false
+	if title := webPageTitle.FindStringSubmatch(body); title != nil {
+		normalized := strings.ToLower(strings.Join(strings.Fields(html.UnescapeString(title[1])), " "))
+		switch normalized {
+		case "challenge validation", "checking your browser", "just a moment...", "verify you are human":
+			return true
+		}
+		verificationTitle = strings.Contains(normalized, "verification")
+	}
+	// A bare app shell can return only a short JavaScript notice. Mentions
+	// in article text or script bundles do not make a page a challenge.
+	notice := strings.ToLower(strings.Join(strings.Fields(html.UnescapeString(stripHTML(body))), " "))
+	if verificationTitle && strings.Contains(notice, "to continue, please complete the verification test below") {
+		return true
+	}
+	switch strings.TrimRight(notice, ".!") {
+	case "enable javascript to run this app", "you need to enable javascript to run this app", "please enable javascript", "checking your browser":
+		return true
+	}
+	return false
 }
 
 // stripHTML làm sạch các thẻ HTML và giữ lại văn bản hữu ích
@@ -804,13 +876,14 @@ func RegisterBrowserTool(m *capabilities.Manager, workspaceRoot string) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:         "fetch_web_browser",
-			Description:  "Launch a headless browser (Chrome/Edge) to load and render web pages with full JavaScript execution, SPA hydration, and anti-bot/Cloudflare handling.",
+			Description:  "Set mode=http for static read-only HTTP without launching a browser (no JS, no screenshots). Otherwise launch a headless browser (Chrome/Edge) to load and render web pages with full JavaScript execution, SPA hydration, and anti-bot/Cloudflare handling.",
 			Category:     "web",
 			RequiresAuth: true,
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"url":             map[string]any{"type": "string", "minLength": 1, "description": "Target URL to navigate to (must start with http:// or https://)"},
+					"mode":            map[string]any{"type": "string", "enum": []string{"http", "render"}},
 					"wait_seconds":    map[string]any{"type": "integer", "minimum": 1, "description": "Seconds to wait for JavaScript execution and DOM rendering (optional, default: 5)"},
 					"take_screenshot": map[string]any{"type": "boolean", "description": "Whether to take a page screenshot and save to the workspace (optional)"},
 				},
@@ -818,6 +891,18 @@ func RegisterBrowserTool(m *capabilities.Manager, workspaceRoot string) {
 			},
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
+			if mode, _ := args["mode"].(string); mode == "http" {
+				if snap, _ := args["take_screenshot"].(bool); snap {
+					return "", fmt.Errorf("HTTP mode cannot take screenshots")
+				}
+				body, err := httpReadTool(workspaceRoot).Handler(ctx, map[string]any{"url": args["url"]})
+				if err != nil {
+					return "", err
+				}
+				return "Static HTTP only (no rendered DOM or JavaScript)\n" + body, nil
+			} else if mode != "" && mode != "render" {
+				return "", fmt.Errorf("unsupported browser mode")
+			}
 			rawURL, ok := args["url"].(string)
 			if !ok || rawURL == "" {
 				return "", fmt.Errorf("missing parameter 'url'")
@@ -899,17 +984,10 @@ func RegisterBrowserTool(m *capabilities.Manager, workspaceRoot string) {
 // [findBrowserExecutable] Tác dụng: Dò tìm phần tử trình duyệt tự động executable | Gọi tới: os.Getenv, os.Stat, exec.LookPath.
 func findBrowserExecutable() string {
 	if runtime.GOOS == "windows" {
-		candidates := []string{
-			// Prefer Chrome for browser control; Edge remains a supported fallback.
-			`C:\Program Files\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
-			os.Getenv("LOCALAPPDATA") + `\Google\Chrome\Application\chrome.exe`,
-			`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
-			`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
-			os.Getenv("LOCALAPPDATA") + `\Microsoft\Edge\Application\msedge.exe`,
-		}
-		for _, path := range candidates {
-			if _, err := os.Stat(path); err == nil {
+		// CDP requires Chromium. Resolve supported browser executables from
+		// the current Windows installation instead of assuming a drive.
+		for _, name := range []string{"chrome.exe", "msedge.exe", "chromium.exe"} {
+			if path, err := desktop.ResolveDesktopLaunchTarget(name); err == nil {
 				return path
 			}
 		}
@@ -1328,9 +1406,21 @@ func executeStructuredWebSearch(ctx context.Context, query string, maxResults in
 		opts.DateField = "any"
 	}
 	now := searchWebClock()
-	loc, tzLabel, cutoff, cutoffISO, tzErr := resolveSearchTimezoneAndCutoff(opts.TimeRange, opts.Timezone, now)
+	zone := opts.Timezone
+	if zone == "" {
+		requestZone := capabilities.RequestTimeZone(ctx)
+		if requestZone != time.Local {
+			zone = requestZone.String()
+		}
+	}
+	loc, tzLabel, cutoff, cutoffISO, tzErr := resolveSearchTimezoneAndCutoff(opts.TimeRange, zone, now)
 	if tzErr != nil {
 		return SearchWebReport{}, tzErr
+	}
+	if opts.TimeRange == "today" {
+		if err := validateSearchTodayQuery(query, opts.DateField, now.In(loc)); err != nil {
+			return SearchWebReport{}, err
+		}
 	}
 
 	report := SearchWebReport{

@@ -127,8 +127,10 @@ func (g *Gateway) SetModelHandler(listFunc func() ([]string, string), setFunc fu
 func (g *Gateway) SetReplySessionStore(lookup func(int64, int64) string, save func(int64, int64, string)) {
 	g.replyLookup, g.replySave = lookup, save
 }
+
 // [Gateway.SetSessionStateHandler] Tác dụng: Thiết lập cấu hình / giá trị cho phiên hội thoại (Session) state handler | Tệp: internal/gateway/telegram/gateway.go.
-func (g *Gateway) SetSessionStateHandler(state func(int64) string)  { g.sessionState = state }
+func (g *Gateway) SetSessionStateHandler(state func(int64) string) { g.sessionState = state }
+
 // [Gateway.SetInfoHandler] Tác dụng: Thiết lập cấu hình / giá trị cho info handler | Tệp: internal/gateway/telegram/gateway.go.
 func (g *Gateway) SetInfoHandler(info func(string) (string, error)) { g.infoFunc = info }
 
@@ -1018,7 +1020,9 @@ func (g *Gateway) handleMessage(ctx context.Context, msg *Message) {
 	fmt.Printf("[TG-TRACE] chatID=%d msg=%d prompt=%q model=%s provider=%s tools=%d queue=%v duration=%v artifacts=%d\n", chatID, msg.MessageID, text, result.Model, result.Provider, result.ToolCalls, queueWait, dispatchDuration, len(result.Artifacts))
 
 	// Send only artifacts the runtime recorded as written in this run.
-	g.sendArtifacts(chatCtx, chatID, result.Artifacts)
+	if failed := g.sendArtifacts(chatCtx, chatID, result.Artifacts); failed > 0 {
+		_, _ = g.client.SendMessage(chatCtx, chatID, fmt.Sprintf("Không gửi được %d tệp đính kèm. Xem kết quả và trạng thái trong TTG IDE.", failed), nil)
+	}
 }
 
 // [Gateway.rememberReplySession] Tác dụng: Xử lý nghiệp vụ remember reply phiên hội thoại (Session) | Gọi tới: g.replySave, uint64.
@@ -1057,13 +1061,15 @@ func (g *Gateway) ForgetChatReplies(chatID int64) { g.clearReplySessions(chatID)
 // No directory scan, no "newest file" heuristic, no path parsing from the
 // model's answer: an empty list sends nothing.
 // [Gateway.sendArtifacts] Tác dụng: Gửi thông điệp / yêu cầu artifacts | Gọi tới: filepath.IsAbs, os.Stat, info.IsDir, filepath.Base, info.Size, SendChatAction, SendPhoto, SendDocument, atomic.AddInt64, os.Remove.
-func (g *Gateway) sendArtifacts(ctx context.Context, chatID int64, artifacts []string) {
+func (g *Gateway) sendArtifacts(ctx context.Context, chatID int64, artifacts []string) int {
 	sent := make(map[string]bool, len(artifacts))
+	failed := 0
 	for _, raw := range artifacts {
 		path := strings.TrimSpace(raw)
 		if path == "" || sent[path] {
 			continue
 		}
+		sent[path] = true
 		resolved := path
 		if !filepath.IsAbs(resolved) && g.cfg.WorkspaceRoot != "" {
 			cand := filepath.Join(g.cfg.WorkspaceRoot, ".ttgide", "assistant", "workspace", path)
@@ -1075,13 +1081,14 @@ func (g *Gateway) sendArtifacts(ctx context.Context, chatID int64, artifacts []s
 		}
 		info, err := os.Stat(resolved)
 		if err != nil || info.IsDir() {
+			failed++
 			continue
 		}
 		if err := asstArtifacts.VerifyDeliverableIntegrity(resolved); err != nil {
 			logger.Log("WARN", "Telegram", fmt.Sprintf("Blocked stale or invalid deliverable %s: %v", filepath.Base(resolved), err))
+			failed++
 			continue
 		}
-		sent[path] = true
 		sent[resolved] = true
 
 		lower := strings.ToLower(resolved)
@@ -1097,17 +1104,19 @@ func (g *Gateway) sendArtifacts(ctx context.Context, chatID int64, artifacts []s
 			}
 			if sendErr == nil {
 				atomic.AddInt64(&g.messagesSent, 1)
-				if strings.Contains(strings.ToLower(filepath.Base(resolved)), "screenshot") {
-					_ = os.Remove(resolved)
-				}
+			} else {
+				failed++
 			}
 			continue
 		}
 		_ = g.client.SendChatAction(ctx, chatID, "upload_document")
 		if _, err := g.client.SendDocument(ctx, chatID, resolved, "📁 "+caption); err == nil {
 			atomic.AddInt64(&g.messagesSent, 1)
+		} else {
+			failed++
 		}
 	}
+	return failed
 }
 
 // RequestApproval displays interactive inline buttons for human confirmation of sensitive actions

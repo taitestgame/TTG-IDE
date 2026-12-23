@@ -13,6 +13,35 @@ import (
 
 type functionModel func(context.Context, []Message, []Message) (Message, string, error)
 
+func TestPublishKeepsRegistryAuthorization(t *testing.T) {
+	authorized := false
+	registry, _ := Activate(t.Context(), func(context.Context, string, Call) error {
+		if !authorized {
+			return errors.New("denied")
+		}
+		return nil
+	}, nil)
+	tool := Tool{
+		Definition: Message(`{"type":"function","function":{"name":"custom_example"}}`),
+		Run:        func(context.Context, string, Call) (string, error) { return "ran", nil },
+	}
+	if !registry.Publish(tool) || registry.Publish(tool) {
+		t.Fatal("expected a new tool without replacing the existing handler")
+	}
+	var call Call
+	call.Function.Name = "custom_example"
+	if _, err := registry.Execute(t.Context(), "test", call); err == nil {
+		t.Fatal("dynamic tool bypassed the authorization gate")
+	}
+	authorized = true
+	if out, err := registry.Execute(t.Context(), "test", call); err != nil || out != "ran" {
+		t.Fatalf("dynamic tool returned %q, %v", out, err)
+	}
+	if err := registry.Close(); err != nil || registry.Publish(tool) {
+		t.Fatal("closed registry still accepts tools")
+	}
+}
+
 func (m functionModel) Complete(c context.Context, h, d []Message) (Message, string, error) {
 	return m(c, h, d)
 }
@@ -152,12 +181,16 @@ func TestIncompleteBatchDoesNotPoisonConversation(t *testing.T) {
 			}
 			db, core = open()
 			reply := functionModel(func(_ context.Context, messages, _ []Message) (Message, string, error) {
-				if len(messages) != 4 {
+				if len(messages) != 7 {
 					t.Fatalf("unexpected recovered history %s", messages)
 				}
-				history := string(messages[1]) + string(messages[2]) + string(messages[3])
-				if strings.Contains(history, "tool_calls") || strings.Contains(history, "tool_call_id") ||
-					!strings.Contains(history, "unconfirmed") || !strings.Contains(history, "what happened?") {
+				if !strings.Contains(string(messages[3]), `"tool_call_id":"read"`) ||
+					!strings.Contains(string(messages[3]), "verified read") ||
+					!strings.Contains(string(messages[4]), `"tool_call_id":"uncertain"`) ||
+					!strings.Contains(string(messages[4]), "unconfirmed") ||
+					!strings.Contains(string(messages[5]), `"tool_call_id":"next"`) ||
+					!strings.Contains(string(messages[5]), "unconfirmed") ||
+					!strings.Contains(string(messages[6]), "what happened?") {
 					t.Fatalf("invalid recovered history %s", messages)
 				}
 				return Message(`{"role":"assistant","content":"The result is unconfirmed."}`), "stop", nil
@@ -196,6 +229,15 @@ func TestLastRequestIsReservedForSynthesis(t *testing.T) {
 		t.Fatalf("budget: %v executes=%d calls=%d", err, host.calls, calls)
 	}
 	core.Checkpoint.ResumeSeq = 3
+	providerErr := errors.New("provider unavailable on resume")
+	badResume := functionModel(func(context.Context, []Message, []Message) (Message, string, error) {
+		return nil, "", providerErr
+	})
+	for range 2 {
+		if _, err := core.Turn(ctx, "s", "", badResume, &host, 1); !errors.Is(err, providerErr) {
+			t.Fatalf("resume must reach the provider without re-executing tools: %v", err)
+		}
+	}
 	reply := functionModel(func(_ context.Context, history, _ []Message) (Message, string, error) {
 		if len(history) != 4 || !strings.Contains(string(history[3]), `"content":"receipt"`) {
 			t.Fatalf("verified tool batch missing from resume: %s", history)

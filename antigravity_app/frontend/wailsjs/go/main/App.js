@@ -26,6 +26,10 @@ export function AnswerAgentQuestion(arg1) {
   return window['go']['main']['App']['AnswerAgentQuestion'](arg1);
 }
 
+export function AnswerAgentSessionQuestion(arg1, arg2, arg3) {
+  return window['go']['main']['App']['AnswerAgentSessionQuestion'](arg1, arg2, arg3);
+}
+
 export function AnswerMultiAIQuestion(arg1, arg2) {
   return window['go']['main']['App']['AnswerMultiAIQuestion'](arg1, arg2);
 }
@@ -356,6 +360,10 @@ export function GetTelegramSessions() {
 
 export function GetVerifiedCodingProposal(arg1) {
   return window['go']['main']['App']['GetVerifiedCodingProposal'](arg1);
+}
+
+export function GetVibeExecutionMode(arg1) {
+  return window['go']['main']['App']['GetVibeExecutionMode'](arg1);
 }
 
 export function GetWorkspace() {
@@ -730,6 +738,10 @@ export function SetSubagentWorktreeIsolation(arg1) {
   return window['go']['main']['App']['SetSubagentWorktreeIsolation'](arg1);
 }
 
+export function SetVibeExecutionMode(arg1, arg2) {
+  return window['go']['main']['App']['SetVibeExecutionMode'](arg1, arg2);
+}
+
 export function SetWorkspace(arg1) {
   return window['go']['main']['App']['SetWorkspace'](arg1);
 }
@@ -762,6 +774,14 @@ export function TriggerAgent(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['TriggerAgent'](arg1, arg2, arg3, arg4);
 }
 
+export function TriggerAgentForModel(arg1, arg2, arg3, arg4, arg5, arg6) {
+  return window['go']['main']['App']['TriggerAgentForModel'](arg1, arg2, arg3, arg4, arg5, arg6);
+}
+
+export function TriggerAgentWithTimeZone(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['TriggerAgentWithTimeZone'](arg1, arg2, arg3, arg4, arg5);
+}
+
 export function TriggerMultiAIAgent(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['TriggerMultiAIAgent'](arg1, arg2, arg3, arg4);
 }
@@ -792,4 +812,24 @@ export function VerifyAndActivateSkill(arg1, arg2, arg3) {
 
 export function WaitForAssistantBackgroundReview(arg1) {
   return window['go']['main']['App']['WaitForAssistantBackgroundReview'](arg1);
+}
+
+export function OpenUserTerminal(arg1, arg2, arg3) {
+  return window['go']['main']['App']['OpenUserTerminal'](arg1, arg2, arg3);
+}
+
+export function ReadUserTerminal(arg1) {
+  return window['go']['main']['App']['ReadUserTerminal'](arg1);
+}
+
+export function WriteUserTerminal(arg1, arg2) {
+  return window['go']['main']['App']['WriteUserTerminal'](arg1, arg2);
+}
+
+export function ResizeUserTerminal(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ResizeUserTerminal'](arg1, arg2, arg3);
+}
+
+export function CloseUserTerminal(arg1) {
+  return window['go']['main']['App']['CloseUserTerminal'](arg1);
 }

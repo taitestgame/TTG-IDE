@@ -123,6 +123,9 @@ func (s *EditorBuffers) Open(root, path string) (EditorBuffer, error) {
 	if err := VerifyWorkspaceTargetAtExecutionTime(root, path); err != nil {
 		return EditorBuffer{}, err
 	}
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return EditorBuffer{}, &FileConflict{Code: "BUFFER_IS_DIRECTORY", Path: path}
+	}
 	for _, b := range s.entries {
 		if b.Path == path && b.Namespace == root {
 			return *b, nil

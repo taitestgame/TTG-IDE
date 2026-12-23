@@ -33,7 +33,6 @@ import {
   FileText,
   Bot,
   Wrench,
-  Terminal,
   Copy,
   Check,
   Undo2,
@@ -115,7 +114,7 @@ interface VibeModeProps {
   liveSeconds?: number;
   selectedModel?: string;
   onSelectModel?: (m: string) => void;
-  onSendMessage?: (text: string, images?: string[], files?: string[], intent?: 'execute_plan' | 'quantum_lab', arenaModels?: string[]) => void | Promise<void>;
+  onSendMessage?: (text: string, images?: string[], files?: string[], intent?: 'execute_plan', arenaModels?: string[]) => void | Promise<void>;
   onCancelChat?: () => void;
   onSelectSession?: (sess: { id: string; title: string }) => void;
   onNewConversation?: () => void;
@@ -206,26 +205,14 @@ export const VibeMode: React.FC<VibeModeProps> = ({
   const [prompt, setPrompt] = useState('');
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [internalArenaOpen, setInternalArenaOpen] = useState(false);
-  const [isQuantumActive, setIsQuantumActive] = useState(false);
   const isArenaActive = isArenaOpen !== undefined ? isArenaOpen : internalArenaOpen;
   const toggleArena = () => {
     const next = !isArenaActive;
-    if (next) setIsQuantumActive(false);
     if (onToggleArena) {
       onToggleArena(next);
     } else {
       setInternalArenaOpen(next);
     }
-  };
-  const toggleQuantum = () => {
-    setIsQuantumActive((prev) => {
-      const next = !prev;
-      if (next && isArenaActive) {
-        if (onToggleArena) onToggleArena(false);
-        else setInternalArenaOpen(false);
-      }
-      return next;
-    });
   };
 
   const [arenaModelList, setArenaModelList] = useState<string[]>(() => [
@@ -256,8 +243,8 @@ export const VibeMode: React.FC<VibeModeProps> = ({
   }, [isArenaActive]);
 
   const currentProjectName = workspace
-    ? workspace.split(/[/\\]/).pop() || 'Anchuyennganh'
-    : 'Anchuyennganh';
+    ? workspace.split(/[/\\]/).pop() || 'Workspace'
+    : 'Workspace';
 
   const [vibeConfig, setVibeConfig] = useState<VibeSettingsConfig>(getStoredVibeConfig);
   const [sidebarWidth, setSidebarWidth] = useState(() => getStoredVibeConfig().sidebarWidth || 216);
@@ -461,29 +448,14 @@ export const VibeMode: React.FC<VibeModeProps> = ({
     setTimeout(() => setCopiedId(null), 1800);
   };
 
-  const handleUndo = async (msg: UnifiedMessage) => {
-    setPrompt(msg.text || '');
-    if (msg.images && msg.images.length > 0) {
-      setAttachedImages(msg.images);
-    }
-    if (msg.files && msg.files.length > 0) {
-      setAttachedFiles(msg.files);
-    }
-    if (onUndoMessage) {
-      await onUndoMessage(msg);
-    }
-    setTimeout(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus();
-        textareaRef.current.select();
-      }
-    }, 50);
-  };
+  const handleUndo = (msg: UnifiedMessage) => onUndoMessage?.(msg);
 
   useEffect(() => {
     const handleRestorePrompt = (e: any) => {
       if (e?.detail?.text) {
         setPrompt(e.detail.text);
+        setAttachedImages(e.detail.images ?? []);
+        setAttachedFiles(e.detail.files ?? []);
         setTimeout(() => {
           textareaRef.current?.focus();
           textareaRef.current?.select();
@@ -715,8 +687,8 @@ export const VibeMode: React.FC<VibeModeProps> = ({
       text,
       currentImages,
       currentFiles,
-      isQuantumActive ? 'quantum_lab' : undefined,
-      !isQuantumActive && isArenaActive ? arenaModelList : undefined
+      undefined,
+      isArenaActive ? arenaModelList : undefined
     );
   };
 
@@ -1688,60 +1660,10 @@ export const VibeMode: React.FC<VibeModeProps> = ({
                         <Split size={14} /><span>Đối chiếu mô hình</span>
                         {isArenaActive && <Check size={14} />}
                       </button>
-                      <button type="button" aria-pressed={isQuantumActive} onClick={() => { setIsPlusMenuOpen(false); toggleQuantum(); }}>
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                            <circle cx="9" cy="7" r="4" />
-                            <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                          </svg><span>Vanguard Team</span>
-                        {isQuantumActive && <Check size={14} />}
-                      </button>
                     </AnchoredPopover>
                   )}
                 </div>
 
-                {isQuantumActive && (
-                  <div
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '5px',
-                      padding: '3px 9px',
-                      borderRadius: '9999px',
-                      background: 'rgba(255, 255, 255, 0.06)',
-                      border: '1px solid #3f3f46',
-                      color: '#e4e4e7',
-                      fontSize: '11px',
-                      fontWeight: 500,
-                    }}
-                    title="Đang bật Vanguard Team: Chạy tuần tự/từ từ ngay trên phiên chat (Lập kế hoạch · Đối chọi phản biện · Hợp nhất)"
-                  >
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#a1a1aa" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                      <circle cx="9" cy="7" r="4" />
-                      <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                    </svg>
-                    <span>Vanguard Team</span>
-                    <button
-                      type="button"
-                      onClick={() => setIsQuantumActive(false)}
-                      style={{
-                        background: 'none',
-                        border: 'none',
-                        color: '#a1a1aa',
-                        cursor: 'pointer',
-                        padding: '0 2px',
-                        fontSize: '13px',
-                        lineHeight: 1,
-                      }}
-                      title="Tắt Vanguard Team"
-                    >
-                      ×
-                    </button>
-                  </div>
-                )}
 
 
                 {!isArenaActive ? (
@@ -1954,6 +1876,7 @@ export const VibeMode: React.FC<VibeModeProps> = ({
             </div>
           </div>
         </div>
+
       </div>
 
       {/* Lightbox Modal xem ảnh toàn màn hình */}

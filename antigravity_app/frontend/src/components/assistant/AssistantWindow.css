@@ -478,41 +478,6 @@ button.asst-primary:hover:not(:disabled) {
   position: relative;
 }
 
-.asst-chat-head {
-  height: 40px;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  border-bottom: 1px solid var(--asst-border);
-  background: var(--asst-sidebar);
-  color: var(--asst-muted);
-  font-size: 12px;
-  flex-shrink: 0;
-}
-
-.asst-chat-head button {
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
-  background: var(--asst-bg);
-  border-color: var(--asst-border);
-  font-size: 11px;
-  font-weight: 500;
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-
-.asst-head-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ttg-text-primary);
-  font-weight: 500;
-  font-size: 12px;
-}
-
 .asst-mode-tag {
   color: var(--asst-cyan);
   font-weight: 600;
@@ -844,6 +809,12 @@ button.asst-primary:hover:not(:disabled) {
   width: 100%;
 }
 
+.asst-question p {
+  width: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
 .asst-error {
   border-color: rgba(239, 68, 68, 0.4);
   background: rgba(239, 68, 68, 0.1);
@@ -900,8 +871,9 @@ button.asst-primary:hover:not(:disabled) {
 
 .asst-composer textarea {
   width: 100%;
-  min-height: 44px;
-  max-height: 140px;
+  min-height: 52px;
+  max-height: 160px;
+  overflow-y: auto;
   resize: none;
   border: 0;
   outline: 0;
@@ -1775,11 +1747,64 @@ button.asst-danger:hover {
   }
 }
 
-.asst-execution-steps {
+.asst-source-previews {
+  margin: 14px 0;
+}
+
+.asst-source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.asst-source-card {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid rgba(127, 127, 127, 0.25);
+  border-radius: 10px;
+}
+
+.asst-source-card img,
+.asst-source-placeholder {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  background: rgba(127, 127, 127, 0.1);
+}
+
+.asst-source-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px;
   font-size: 12px;
-  color: var(--ttg-text-secondary);
+}
+
+.asst-source-card button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.asst-source-card button:hover {
+  background: rgba(127, 127, 127, 0.12);
+}
+
+.asst-source-card button span {
   overflow-wrap: anywhere;
 }
-.asst-execution-steps p {
-  margin: 4px 0;
+
+.asst-source-card button svg {
+  flex-shrink: 0;
 }

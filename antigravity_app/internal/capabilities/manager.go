@@ -14,6 +14,7 @@ import (
 	"go/parser"
 	"go/token"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -569,7 +570,6 @@ var defaultToolRegistryDescriptors = map[string]ToolDescriptor{
 	"call_mcp_tool":       {ID: "call_mcp_tool", Effects: []EffectKind{EffectRead, EffectExternal}},
 	"research_synthesis":  {ID: "research_synthesis", Effects: []EffectKind{EffectRead, EffectExternal}},
 	"vanguard_team":       {ID: "vanguard_team", Effects: []EffectKind{EffectExternal, EffectSystem}},
-	"quantum_council":     {ID: "quantum_council", Effects: []EffectKind{EffectRead, EffectExternal}},
 	"memory":              {ID: "memory", Effects: []EffectKind{EffectRead, EffectExternal}},
 	"remember_lesson":     {ID: "remember_lesson", Effects: []EffectKind{EffectExternal}},
 	"remember_preference": {ID: "remember_preference", Effects: []EffectKind{EffectExternal}},
@@ -665,6 +665,15 @@ func ResolveToolCallEffects(manager *Manager, name string, args map[string]any) 
 		clean = aliasTarget
 	}
 	lower := strings.ToLower(clean)
+	if manager != nil && strings.HasPrefix(lower, "mcp__") {
+		manager.mu.RLock()
+		tool := manager.tools[clean]
+		manager.mu.RUnlock()
+		if tool.Definition.LocalAgentDesktop && IsAgentDesktopInventory(args) {
+			// The local adapter rejects non-observation options before launch.
+			return []EffectKind{EffectRead}
+		}
+	}
 
 	action := ""
 	if args != nil {
@@ -676,6 +685,11 @@ func ResolveToolCallEffects(manager *Manager, name string, args map[string]any) 
 	}
 
 	switch lower {
+	case "tool_forge":
+		if action == "list" {
+			return []EffectKind{EffectRead}
+		}
+		return []EffectKind{EffectExternal}
 	case "schedule":
 		if action == "list" || action == "status" {
 			return []EffectKind{EffectRead}
@@ -683,10 +697,7 @@ func ResolveToolCallEffects(manager *Manager, name string, args map[string]any) 
 		return []EffectKind{EffectSchedule}
 	case "git_action":
 		switch action {
-		case "status", "diff", "log", "branch", "show", "":
-			if action == "" {
-				return []EffectKind{EffectRead}
-			}
+		case "status", "diff", "log", "branch":
 			return []EffectKind{EffectRead}
 		case "commit", "push", "pull", "merge", "rebase":
 			return []EffectKind{EffectExternal, EffectFileWrite}
@@ -702,7 +713,9 @@ func ResolveToolCallEffects(manager *Manager, name string, args map[string]any) 
 		default:
 			return []EffectKind{EffectSystem}
 		}
-	case "desktop_control", "agent_desktop_command":
+	case "desktop_control":
+		return []EffectKind{EffectSystem}
+	case "agent_desktop_command":
 		switch action {
 		case "screenshot", "list_apps", "snapshot", "find", "get":
 			return []EffectKind{EffectRead}
@@ -724,8 +737,14 @@ func ResolveToolCallEffects(manager *Manager, name string, args map[string]any) 
 			return []EffectKind{EffectSystem}
 		}
 	case "browser_control":
-		switch action {
-		case "snapshot", "get_text", "screenshot", "read", "extract":
+		browserAction, _ := args["action"].(string)
+		browserAction = strings.ToLower(strings.TrimSpace(browserAction))
+		expression, _ := args["expression"].(string)
+		if BrowserObservationScript(browserAction, expression) != "" {
+			return []EffectKind{EffectRead}
+		}
+		switch browserAction {
+		case "tabs", "screenshot", "read", "extract":
 			return []EffectKind{EffectRead}
 		default:
 			return []EffectKind{EffectRead, EffectExternal}
@@ -748,6 +767,96 @@ func ResolveToolCallEffects(manager *Manager, name string, args map[string]any) 
 		return desc.Effects
 	}
 	return nil
+}
+
+// AgentDesktopWindowInventoryArgs accepts only options that cannot write files,
+// focus windows or deliver input. The CLI already emits JSON for list-windows.
+func AgentDesktopWindowInventoryArgs(args map[string]any) ([]string, bool) {
+	command, _ := args["command"].(string)
+	switch strings.TrimSpace(command) {
+	case "list-windows", "list-apps":
+		return agentDesktopObservationArgs(args, true, "--app", "--timeout-ms")
+	case "list-displays", "status":
+		return agentDesktopObservationArgs(args, true)
+	default:
+		return nil, false
+	}
+}
+
+// IsAgentDesktopInventory identifies the CLI operations that the host routes
+// through the closed inventory argument parser, even if input is invalid.
+func IsAgentDesktopInventory(args map[string]any) bool {
+	command, _ := args["command"].(string)
+	switch strings.TrimSpace(command) {
+	case "list-windows", "list-apps", "list-displays", "status":
+		return true
+	default:
+		return false
+	}
+}
+
+// AgentDesktopScreenshotArgs allows capture into memory only; TTG chooses the
+// destination after validating the image. Capture still requires MCP approval.
+func AgentDesktopScreenshotArgs(args map[string]any) ([]string, bool) {
+	clean, ok := agentDesktopObservationArgs(args, false, "--app", "--window-id", "--window", "--screen")
+	for i := 0; i < len(clean); i++ {
+		key, _, inline := strings.Cut(clean[i], "=")
+		if key == "--window" {
+			clean[i] = "--window-id" + strings.TrimPrefix(clean[i], "--window")
+		}
+		if !inline {
+			i++
+		}
+	}
+	return clean, ok
+}
+
+// AgentDesktopFocusArgs accepts the single explicit window target for readback.
+func AgentDesktopFocusArgs(args map[string]any) ([]string, bool) {
+	return agentDesktopObservationArgs(args, false, "--window-id")
+}
+
+func agentDesktopObservationArgs(args map[string]any, inventory bool, allowed ...string) ([]string, bool) {
+	var values []string
+	switch raw := args["args"].(type) {
+	case nil:
+	case []string:
+		values = raw
+	case []any:
+		for _, item := range raw {
+			value, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			values = append(values, value)
+		}
+	default:
+		return nil, false
+	}
+	var clean []string
+	for i := 0; i < len(values); i++ {
+		value := values[i]
+		if value == "--json" || (inventory && value == "--compact") {
+			continue
+		}
+		key, parameter, inline := strings.Cut(value, "=")
+		if !slices.Contains(allowed, key) {
+			return nil, false
+		}
+		if inline {
+			if strings.TrimSpace(parameter) == "" {
+				return nil, false
+			}
+			clean = append(clean, value)
+			continue
+		}
+		if i+1 >= len(values) || strings.TrimSpace(values[i+1]) == "" || strings.HasPrefix(values[i+1], "-") {
+			return nil, false
+		}
+		clean = append(clean, value, values[i+1])
+		i++
+	}
+	return clean, true
 }
 
 var (
@@ -815,6 +924,17 @@ func StripLeadingGoPackageClause(code string) string {
 
 // HasDisallowedPureGoConstruct inspects code for non-allowlisted imports, nested Tool/toolbridge RPC
 // references, or background goroutines that are prohibited in pure-computation sandbox mode.
+// ValidatePureGoCellSyntax accepts declarations and statement cells. It does not authorize execution.
+func ValidatePureGoCellSyntax(code string) error {
+	body := StripLeadingGoPackageClause(code)
+	if _, err := parser.ParseFile(token.NewFileSet(), "<tool>", "package main\n"+body, 0); err == nil {
+		return nil
+	}
+	statements := pureGoImportDeclRe.ReplaceAllString(body, "")
+	_, err := parser.ParseFile(token.NewFileSet(), "<tool>", "package main\nfunc check(){\n"+statements+"\n}", 0)
+	return err
+}
+
 func HasDisallowedPureGoConstruct(code string) bool {
 	trimmed := strings.TrimSpace(code)
 	if trimmed == "" || len(code) > 200*1024 {

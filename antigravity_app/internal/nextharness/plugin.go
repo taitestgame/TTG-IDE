@@ -129,6 +129,26 @@ func (r *Registry) Registered(name string) bool {
 	return ok
 }
 
+// Publish adds a host-admitted tool for this turn without replacing a plugin.
+func (r *Registry) Publish(tool Tool) bool {
+	var def struct {
+		Type     string
+		Function struct{ Name string }
+	}
+	if json.Unmarshal(tool.Definition, &def) != nil || def.Type != "function" || def.Function.Name == "" || tool.Run == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tools == nil || r.tools[def.Function.Name].Run != nil {
+		return false
+	}
+	tool.Definition = append(Message(nil), tool.Definition...)
+	r.tools[def.Function.Name] = tool
+	r.open[def.Function.Name] = func() error { return nil }
+	return true
+}
+
 func (r *Registry) Definitions() []Message {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

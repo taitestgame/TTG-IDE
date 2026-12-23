@@ -1216,6 +1216,10 @@ func effectiveEffectsForCapabilityCheck(scope ActionScope, lowerName string, eff
 	switch lowerName {
 	case "run_command", "execute_command", "bash", "terminal", "execute_code":
 		addCap(CapCommandExec)
+	case "manage_task":
+		if terminalAction(call.Arguments) == "pty_input" {
+			addCap(CapCommandExec)
+		}
 	case "desktop_control", "agent_desktop_command":
 		if receiptHasEffect(effectiveEffects, EffectSystem) {
 			addCap(CapDesktopControl)
@@ -1645,16 +1649,17 @@ type PersistedOpRecord struct {
 	Continuation *DomainContinuation `json:"continuation,omitempty"` // existing journal control record, never a task dispatcher
 	WorkerClaim  json.RawMessage     `json:"workerClaim,omitempty"`  // native dispatch observation, not task authority
 
-	RequestID     string         `json:"requestId"`
-	OperationID   string         `json:"operationId"`
-	AttemptID     string         `json:"attemptId,omitempty"`
-	OpKey         string         `json:"opKey"`
-	Tool          string         `json:"tool"`
-	Arguments     map[string]any `json:"arguments,omitempty"`
-	Status        string         `json:"status"` // PREPARED, EXECUTING, UNKNOWN_OUTCOME, COMMITTED, FAILED
-	AttemptCount  int            `json:"attemptCount"`
-	ResultSummary string         `json:"resultSummary,omitempty"`
-	UpdatedAt     string         `json:"updatedAt"`
+	RequestID       string         `json:"requestId"`
+	OperationID     string         `json:"operationId"`
+	AttemptID       string         `json:"attemptId,omitempty"`
+	OpKey           string         `json:"opKey"`
+	Tool            string         `json:"tool"`
+	Arguments       map[string]any `json:"arguments,omitempty"`
+	Status          string         `json:"status"` // PREPARED, EXECUTING, UNKNOWN_OUTCOME, COMMITTED, FAILED
+	AttemptCount    int            `json:"attemptCount"`
+	ResultSummary   string         `json:"resultSummary,omitempty"`
+	ObservedCommand *bool          `json:"observedCommandFailed,omitempty"`
+	UpdatedAt       string         `json:"updatedAt"`
 }
 
 type persistedOpLedger struct {
@@ -1980,7 +1985,7 @@ func savePersistedUnknownOutcome(workspaceRoot, sessionDir, sessionID, requestID
 	return writePersistedOpLedger(workspaceRoot, sessionDir, sessionID, ledger)
 }
 
-func savePersistedExecutedKey(workspaceRoot, sessionDir, sessionID, requestID, opKey, toolName, resultSummary string) error {
+func savePersistedExecutedKey(workspaceRoot, sessionDir, sessionID, requestID, opKey, toolName, resultSummary string, observedFailure ...bool) error {
 	if sessionID == "" || opKey == "" {
 		return nil
 	}
@@ -2010,6 +2015,11 @@ func savePersistedExecutedKey(workspaceRoot, sessionDir, sessionID, requestID, o
 		AttemptCount:  attemptCount,
 		ResultSummary: summary,
 		UpdatedAt:     time.Now().Format(time.RFC3339Nano),
+	}
+	if len(observedFailure) != 0 {
+		record := ledger.Records[opKey]
+		record.ObservedCommand = &observedFailure[0]
+		ledger.Records[opKey] = record
 	}
 	ledger.Keys[opKey] = summary
 	return writePersistedOpLedger(workspaceRoot, sessionDir, sessionID, ledger)
@@ -2547,6 +2557,17 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 					wsRoot = owner
 				}
 			}
+		} else if !call.IsError && host.Boundary != nil && host.Boundary.Kind == capabilities.AgentDesktopCaptureBoundary &&
+			host.Boundary.Enforced && host.ExternalCall != nil && host.ExternalCall.Protocol == capabilities.AgentDesktopLocalProtocol &&
+			host.ExternalCall.EffectState == capabilities.ExternalEffectReadOnly && len(host.Files) == 1 {
+			for path, hash := range host.Files {
+				if filepath.IsAbs(path) && len(hash) == 64 {
+					canonicalTarget = capabilities.CanonicalFileTarget(path)
+					postimageSHA256 = hash
+					artifactDomain, _ = classifyArtifactDomain(path)
+					meta["verified_desktop_capture"] = "true"
+				}
+			}
 		} else if !call.IsError && (canonical == "generate_image" || canonical == "desktop_control") {
 			if mediaPath := screenshotArtifactPath(canonical, call.Arguments, call.Result); mediaPath != "" && filepath.IsAbs(mediaPath) {
 				wantMediaCanon := capabilities.CanonicalFileTarget(mediaPath)
@@ -2577,6 +2598,10 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 	}
 
 	if host := call.hostEvidence; host != nil && host.Process != nil {
+		if host.Process.LifecycleState == capabilities.ProcessLifecycleRunning && host.Process.PID > 0 &&
+			!host.Process.Done && !host.Process.Canceled && host.Process.TaskID != "" {
+			meta["running_process_task_id"] = host.Process.TaskID
+		}
 		if strings.TrimSpace(host.Process.WorkDir) != "" {
 			meta["host_process_workdir"] = capabilities.CanonicalFileTarget(host.Process.WorkDir)
 		}
@@ -2810,6 +2835,17 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 
 	assurance := executionAssurance(call)
 	outcome := receiptEffectOutcome(call, effects, assurance)
+	jobStatusRead := canonical == "manage_task" && terminalAction(call.Arguments) == "status" &&
+		success && call.hostEvidence != nil && call.hostEvidence.Process != nil &&
+		call.hostEvidence.Process.TaskID != "" && call.hostOutcome != capabilities.OutcomeUnknown
+	jobStopConfirmed := canonical == "manage_task" && terminalAction(call.Arguments) == "kill" &&
+		success && call.hostReconciled && call.hostOutcome == capabilities.OutcomeCommitted && trustedJobStopped(call.hostEvidence)
+	if jobStatusRead {
+		outcome = capabilities.OutcomeNoEffect
+	}
+	if jobStopConfirmed {
+		outcome = capabilities.OutcomeCommitted
+	}
 
 	// Host process lifecycle metadata & fail-closed verification (P12-01).
 	if call.hostEvidence != nil && call.hostEvidence.Process != nil {
@@ -2820,10 +2856,10 @@ func BuildExecutionReceipt(call ToolCall, manager *capabilities.Manager) Executi
 		if strings.TrimSpace(p.LifecycleState) != "" {
 			meta["process_lifecycle_state"] = p.LifecycleState
 		}
-		if p.Canceled ||
+		if !jobStatusRead && !jobStopConfirmed && (p.Canceled ||
 			p.LifecycleState == capabilities.ProcessLifecycleStarted ||
 			p.LifecycleState == capabilities.ProcessLifecycleRunning ||
-			p.LifecycleState == capabilities.ProcessLifecycleUnknown {
+			p.LifecycleState == capabilities.ProcessLifecycleUnknown) {
 			verified = false
 			if meta["unverified_reason"] == "" {
 				meta["unverified_reason"] = "PROCESS_LIFECYCLE_" + p.LifecycleState

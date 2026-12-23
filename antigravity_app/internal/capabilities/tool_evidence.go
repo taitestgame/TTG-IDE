@@ -28,6 +28,8 @@ type ToolEvidence struct {
 }
 
 const NodeTestBoundary = "windows_lpac_node_test"
+const AgentDesktopLocalProtocol = "mcp-local-agent-desktop"
+const AgentDesktopCaptureBoundary = "agent_desktop_capture"
 const ToolchainVersionBoundary = "windows_lpac_toolchain_version"
 
 // Authoritative host verdict kinds (domain-agnostic; produced only by host tools/oracles).
@@ -121,6 +123,8 @@ type ExternalCallEvidence struct {
 	IdentityMismatch bool   `json:"identity_mismatch,omitempty"`
 }
 
+const ToolForgeValidationBoundary = "tool_forge_validation"
+
 // ExecutionBoundaryEvidence records host-verified OS/process containment properties
 // observed at execution time. Never populated from model arguments or shell token heuristics.
 type ExecutionBoundaryEvidence struct {
@@ -134,6 +138,7 @@ type ExecutionBoundaryEvidence struct {
 	HermeticOfflineToolchain bool   `json:"hermetic_offline_toolchain,omitempty"`
 	PureGoImportClosure      bool   `json:"pure_go_import_closure,omitempty"`
 	ExternalEffectsBlocked   bool   `json:"external_effects_blocked"`
+	WorkspaceWritesBlocked   bool   `json:"workspace_writes_blocked,omitempty"`
 }
 
 // MemoryCandidateEvidence records host-produced candidate provenance from ProposeMemory.
@@ -151,6 +156,8 @@ type ProcessEvidence struct {
 	ExitCode       *int
 	WorkDir        string // Host-confirmed cmd.Dir (never model-declared cwd)
 	Command        string // Host-confirmed executed command string
+	StdinWritten   bool   // Full pipe write only, not command success.
+	PTYInputQueued bool   // Local delivery queue accepted input; command effects are not established.
 }
 
 // ScheduleEvidence records host-verified schedule persistence and readback state.

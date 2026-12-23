@@ -9,6 +9,7 @@ import React, { memo, useMemo, useState } from 'react';
 import {
   Activity,
   AlertCircle,
+  ChevronRight,
   CheckCircle2,
   FileCode,
   FileSearch,
@@ -42,7 +43,7 @@ export interface TimelineActivityEntry {
   category: Exclude<ActivityCategory, 'all'>;
   title: string;
   detail?: string;
-  status: 'running' | 'done' | 'error';
+  status: 'running' | 'done' | 'error' | 'reconciliation';
   durationMs?: number;
   toolCall?: ToolCall;
 }
@@ -99,7 +100,7 @@ export function extractTimelineEntries(
         category: classifyToolActivity(tc),
         title: tc.toolSummary || tc.name,
         detail: tc.arguments?.path || tc.arguments?.filePath || tc.arguments?.command || tc.name,
-        status: tc.isError ? 'error' : 'done',
+        status: tc.receipt?.outcome === 'unknown_outcome' ? 'reconciliation' : tc.isError ? 'error' : 'done',
         durationMs: tc.durationMs,
         toolCall: tc,
       });
@@ -119,7 +120,7 @@ export function extractTimelineEntries(
       category: classifyToolActivity(tc),
       title: tc.toolSummary || tc.name,
       detail: tc.arguments?.path || tc.arguments?.filePath || tc.arguments?.command || tc.name,
-      status: tc.isError ? 'error' : tc.result !== undefined ? 'done' : 'running',
+      status: tc.receipt?.outcome === 'unknown_outcome' ? 'reconciliation' : tc.isError ? 'error' : tc.result !== undefined ? 'done' : 'running',
       durationMs: tc.durationMs,
       toolCall: tc,
     });
@@ -143,6 +144,7 @@ export const ConversationTimeline: React.FC<ConversationTimelineProps> = memo(({
   onJumpToEntry,
   onInspectEntry,
 }) => {
+  const [expanded, setExpanded] = useState(false);
   const [filter, setFilter] = useState<ActivityCategory>('all');
 
   const entries = useMemo(
@@ -181,7 +183,7 @@ export const ConversationTimeline: React.FC<ConversationTimelineProps> = memo(({
               role="tab"
               aria-selected={filter === id}
               className={`ttg-timeline-chip${filter === id ? ' is-active' : ''}`}
-              onClick={() => setFilter(id)}
+              onClick={() => {setFilter(id); setExpanded(false)}}
             >
               <span>{label}</span>
               <small>{count}</small>
@@ -194,13 +196,13 @@ export const ConversationTimeline: React.FC<ConversationTimelineProps> = memo(({
         <div className="ttg-timeline-empty">{VI.timeline.empty}</div>
       ) : (
         <ol className="ttg-timeline-list">
-          {filtered.map((entry) => (
+          {(expanded ? filtered : filtered.slice(-5)).map((entry) => (
             <li key={entry.id} className="ttg-timeline-item">
               <button
                 type="button"
                 className={`ttg-timeline-row is-${entry.status}`}
                 onClick={() => onJumpToEntry(entry)}
-                title={VI.timeline.jumpTo}
+                title={[entry.title,entry.detail,VI.timeline.jumpTo].filter(Boolean).join(' · ')}
               >
                 <span className="ttg-timeline-icon">{iconFor(entry.category)}</span>
                 <span className="ttg-timeline-copy">
@@ -208,9 +210,10 @@ export const ConversationTimeline: React.FC<ConversationTimelineProps> = memo(({
                   {entry.detail && <small>{entry.detail}</small>}
                 </span>
                 <span className="ttg-timeline-meta">
-                  <span>Lượt {entry.turnIndex}</span>
+                  <span>#{entry.turnIndex}</span>
                   {entry.status === 'done' && <CheckCircle2 size={12} style={{ color: 'var(--ttg-success)' }} />}
                   {entry.status === 'error' && <AlertCircle size={12} style={{ color: 'var(--ttg-danger)' }} />}
+                  {entry.status === 'reconciliation' && <span style={{ color: 'var(--ttg-warning)' }}>Cần đối soát</span>}
                 </span>
               </button>
               {onInspectEntry && entry.toolCall && (
@@ -218,15 +221,19 @@ export const ConversationTimeline: React.FC<ConversationTimelineProps> = memo(({
                   type="button"
                   className="ttg-timeline-inspect-btn"
                   onClick={() => onInspectEntry(entry)}
+                  aria-label={VI.actions.inspectDetails + " · " + entry.title}
                   title={VI.actions.inspectDetails}
                 >
-                  Chi tiết
+                  <ChevronRight size={14} aria-hidden="true" />
                 </button>
               )}
             </li>
           ))}
         </ol>
       )}
+      {filtered.length > 5 && <button className="ttg-history-more" type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+        {expanded ? 'Thu gọn' : 'Xem thêm ' + (filtered.length-5) + ' thao tác trước'}
+      </button>}
     </div>
   );
 });

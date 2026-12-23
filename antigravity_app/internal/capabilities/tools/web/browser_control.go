@@ -5,6 +5,7 @@ package web
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 	"ttgide/internal/capabilities"
+	"ttgide/internal/capabilities/tools/desktop"
 	"ttgide/internal/logger"
 	"unicode"
 )
@@ -199,13 +201,31 @@ func (b *chromeProcess) close() error {
 	return err
 }
 
+// Open the user's normal browser, never a controlled debugging profile.
+func OpenPersonalChrome(site string) error {
+	u, err := url.Parse(site)
+	if err != nil || u.User != nil || u.Hostname() == "" || u.RawQuery != "" || u.Fragment != "" || u.Path != "/" || u.Scheme != "https" && !(u.Scheme == "http" && u.Hostname() == "127.0.0.1") {
+		return errors.New("expected an HTTPS origin or local loopback test page")
+	}
+	path, err := desktop.ResolveDesktopLaunchTarget("chrome.exe")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(path, site)
+	cmd.Dir = filepath.Dir(path)
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+
 func (c *ChromeController) newClient(base string) *cdpClient {
 	client := newCDPClient(base)
 	client.generation = c.generation
 	return client
 }
 
-func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
+func (c *ChromeController) devTools(ctx context.Context, allowLaunch bool) (*cdpClient, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -227,6 +247,9 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+	if !allowLaunch {
+		return nil, nil
 	}
 	if c.browser != nil || c.baseURL != "" {
 		if err := c.closeLocked(); err != nil {
@@ -312,7 +335,7 @@ func (c *ChromeController) devTools(ctx context.Context) (*cdpClient, error) {
 }
 
 // [ChromeController.target] Tác dụng: Xử lý nghiệp vụ target | Gọi tới: client.targets, client.browserWebSocket, client.call, json.Unmarshal.
-func (c *ChromeController) target(ctx context.Context, client *cdpClient, sessionID string) (chromeTarget, error) {
+func (c *ChromeController) target(ctx context.Context, client *cdpClient, sessionID string, allowCreate bool) (chromeTarget, error) {
 	if sessionID == "" {
 		sessionID = "default"
 	}
@@ -327,6 +350,9 @@ func (c *ChromeController) target(ctx context.Context, client *cdpClient, sessio
 		if target.ID == preferred && target.Type == "page" {
 			return target, nil
 		}
+	}
+	if !allowCreate {
+		return chromeTarget{}, errors.New("no active browser tab for this session; list tabs and select an authorized existing tab before reading")
 	}
 	wsURL, err := client.browserWebSocket(ctx)
 	if err != nil {
@@ -357,13 +383,20 @@ func (c *ChromeController) target(ctx context.Context, client *cdpClient, sessio
 	return chromeTarget{}, fmt.Errorf("new Chrome tab was not listed by DevTools")
 }
 
-// [ChromeController.Control] Tác dụng: Xử lý nghiệp vụ control | Gọi tới: c.devTools, client.targets, json.Marshal, browserStringArg, c.setSessionTarget, client.browserWebSocket, validateChromeURL, ResolveYouTubeURL, client.call, json.Unmarshal, c.target, json.RawMessage, c.browserSession, session.attachedTargets, truncateBrowserText, c.enableDownloadsForWorkspace, c.downloadReport, session.hasAttached, frameSession.call, call, c.evaluate, DecodeString, browserArtifactDir, os.WriteFile.
+// [ChromeController.Control] Tác dụng: Xử lý nghiệp vụ control | Gọi tới: c.devTools, client.targets, json.Marshal, browserStringArg, c.setSessionTarget, client.browserWebSocket, validateChromeURL, client.call, json.Unmarshal, c.target, json.RawMessage, c.browserSession, session.attachedTargets, truncateBrowserText, c.enableDownloadsForWorkspace, c.downloadReport, session.hasAttached, frameSession.call, call, c.evaluate, DecodeString, browserArtifactDir, os.WriteFile.
 func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, action string, args map[string]any) (string, error) {
-	client, err := c.devTools(ctx)
+	observation := capabilities.BrowserObservationScript(action, browserStringArg(args, "expression"))
+	client, err := c.devTools(ctx, action != "tabs" && action != "switch_tab" && action != "close_tab" && observation == "")
 	if err != nil {
 		return "", err
 	}
+	if client == nil && (observation != "" || action == "switch_tab" || action == "close_tab") {
+		return "", errors.New("no active browser tab for this session; reading or selecting a tab does not launch a browser")
+	}
 	if action == "tabs" {
+		if client == nil {
+			return "[]", nil
+		}
 		targets, err := client.targets(ctx)
 		if err != nil {
 			return "", err
@@ -371,6 +404,7 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 		pages := make([]chromeTarget, 0, len(targets))
 		for _, target := range targets {
 			if target.Type == "page" {
+				target.WebSocketDebuggerURL = ""
 				pages = append(pages, target)
 			}
 		}
@@ -388,7 +422,9 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 		}
 		for _, target := range targets {
 			if target.ID == targetID && target.Type == "page" {
-				c.setSessionTarget(sessionID, target.ID)
+				boundTarget := c.setSessionTarget(sessionID, target.ID)
+				digest := sha256.Sum256([]byte(sessionID + "\n" + boundTarget))
+				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{StateReadbackSHA256: fmt.Sprintf("%x", digest)})
 				return fmt.Sprintf("Switched to tab %q (%s)", target.Title, target.URL), nil
 			}
 		}
@@ -406,11 +442,6 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 		if err := validateChromeURL(url); err != nil {
 			return "", err
 		}
-		resolvedURL, videoTitle, err := ResolveYouTubeURL(ctx, url)
-		if err != nil {
-			return "", err
-		}
-		url = resolvedURL
 		created, err := client.call(ctx, wsURL, "Target.createTarget", map[string]any{"url": url, "newWindow": false})
 		if err != nil {
 			return "", err
@@ -422,13 +453,13 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 			return "", fmt.Errorf("Chrome did not return a new tab ID")
 		}
 		c.setSessionTarget(sessionID, response.TargetID)
-		if videoTitle != "" {
-			return fmt.Sprintf("Opened a new Chrome tab: %s -> %s (Title: %q)", response.TargetID, url, videoTitle), nil
+		if err := verifyTabChange(ctx, client.targets, response.TargetID, url); err != nil {
+			return "Created tab " + response.TargetID + " but its destination is unverified. Inspect tabs before retrying.", err
 		}
 		return "Opened a new Chrome tab: " + response.TargetID, nil
 	}
 	if action == "frames" {
-		target, err := c.target(ctx, client, sessionID)
+		target, err := c.target(ctx, client, sessionID, true)
 		if err != nil {
 			return "", err
 		}
@@ -450,7 +481,7 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 		return truncateBrowserText(string(encoded), 20000), nil
 	}
 	if action == "handle_dialog" {
-		target, err := c.target(ctx, client, sessionID)
+		target, err := c.target(ctx, client, sessionID, true)
 		if err != nil {
 			return "", err
 		}
@@ -478,7 +509,7 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 		return c.downloadReport(browserStringArg(args, "guid"))
 	}
 
-	target, err := c.target(ctx, client, sessionID)
+	target, err := c.target(ctx, client, sessionID, observation == "" && action != "close_tab")
 	if err != nil {
 		return "", err
 	}
@@ -488,6 +519,9 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 			return "", err
 		}
 		if _, err := client.call(ctx, wsURL, "Target.closeTarget", map[string]any{"targetId": target.ID}); err != nil {
+			return "", err
+		}
+		if err := verifyTabChange(ctx, client.targets, target.ID, ""); err != nil {
 			return "", err
 		}
 		c.setSessionTarget(sessionID, "")
@@ -521,26 +555,47 @@ func (c *ChromeController) Control(ctx context.Context, workspace, sessionID, ac
 		}
 		return client.call(ctx, target.WebSocketDebuggerURL, method, params)
 	}
+	if observation != "" {
+		if frameSession == nil {
+			session, err := openCDPSession(ctx, target.WebSocketDebuggerURL)
+			if err != nil {
+				return "", err
+			}
+			defer session.Close()
+			call = func(method string, params any) (json.RawMessage, error) {
+				return session.call(ctx, "", method, params)
+			}
+		}
+		return c.observePage(call, observation)
+	}
 	switch action {
 	case "open", "navigate":
 		url := browserStringArg(args, "url")
 		if err := validateChromeURL(url); err != nil {
 			return "", err
 		}
-		resolvedURL, videoTitle, err := ResolveYouTubeURL(ctx, url)
+		navigation, err := call("Page.navigate", map[string]any{"url": url})
 		if err != nil {
 			return "", err
 		}
-		url = resolvedURL
-		if _, err := call("Page.navigate", map[string]any{"url": url}); err != nil {
+		var accepted struct {
+			FrameID    string `json:"frameId"`
+			ErrorText  string `json:"errorText"`
+			IsDownload bool   `json:"isDownload"`
+		}
+		if err := json.Unmarshal(navigation, &accepted); err != nil {
+			return "", fmt.Errorf("decode browser navigation: %w", err)
+		}
+		if accepted.ErrorText != "" {
+			return "", fmt.Errorf("browser navigation failed: %s", accepted.ErrorText)
+		}
+		if accepted.FrameID == "" || accepted.IsDownload {
+			return "", errors.New("browser did not report a page navigation")
+		}
+		if err := c.verifyNavigation(ctx, call, target.ID, accepted.FrameID, url); err != nil {
 			return "", err
 		}
-		if videoTitle != "" {
-			return fmt.Sprintf("Navigated Chrome tab to %s (Playing verified YouTube video: %q)", url, videoTitle), nil
-		}
 		return "Navigated Chrome tab to " + url, nil
-	case "snapshot":
-		return c.evaluate(ctx, call, `JSON.stringify({title:document.title,url:location.href,text:document.body?document.body.innerText:""})`)
 	case "click":
 		selector := browserStringArg(args, "selector")
 		if selector == "" {
@@ -637,126 +692,6 @@ func validateChromeURL(raw string) error {
 	return nil
 }
 
-// ResolveYouTubeURL verifies YouTube watch URLs via oEmbed so hallucinated/dead video IDs are rejected,
-// and automatically resolves YouTube search URLs (/results?search_query=...) to the first working video.
-// [ResolveYouTubeURL] Tác dụng: Phân giải và đối chiếu you tube url | Gọi tới: url.Parse, u.Hostname, Get, u.Query, checkYouTubeOEmbed, findFirstWorkingYouTubeVideo.
-func ResolveYouTubeURL(ctx context.Context, rawURL string) (string, string, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return rawURL, "", nil
-	}
-	host := strings.ToLower(u.Hostname())
-	isYT := host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" || host == "youtu.be"
-	if !isYT {
-		return rawURL, "", nil
-	}
-	var videoID string
-	if host == "youtu.be" {
-		videoID = strings.Trim(u.Path, "/")
-	} else if strings.HasPrefix(u.Path, "/watch") {
-		videoID = strings.TrimSpace(u.Query().Get("v"))
-	} else if strings.HasPrefix(u.Path, "/shorts/") {
-		videoID = strings.TrimPrefix(u.Path, "/shorts/")
-	}
-	if videoID != "" {
-		title, ok := checkYouTubeOEmbed(ctx, videoID)
-		if !ok {
-			return "", "", fmt.Errorf("VIDEO_UNAVAILABLE: Video YouTube %q (v=%s) không tồn tại hoặc không còn hoạt động. Tuyệt đối KHÔNG tự đoán mã v=... từ trí nhớ. Hãy truyền URL tìm kiếm https://www.youtube.com/results?search_query=<từ_khóa> vào browser_control để hệ thống tự động chọn và phát video thật đang hoạt động", rawURL, videoID)
-		}
-		return "https://www.youtube.com/watch?v=" + videoID, title, nil
-	}
-	if strings.HasPrefix(u.Path, "/results") && strings.TrimSpace(u.Query().Get("search_query")) != "" {
-		if id, title, ok := findFirstWorkingYouTubeVideo(ctx, rawURL); ok {
-			return "https://www.youtube.com/watch?v=" + id, title, nil
-		}
-	}
-	return rawURL, "", nil
-}
-
-// [checkYouTubeOEmbed] Tác dụng: Kiểm tra tính hợp lệ / trạng thái you tube oembed | Gọi tới: context.WithTimeout, cancel, url.QueryEscape, http.NewRequestWithContext, Set, Do, Close, Decode.
-func checkYouTubeOEmbed(ctx context.Context, videoID string) (string, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	oembedURL := "https://www.youtube.com/oembed?url=" + url.QueryEscape("https://www.youtube.com/watch?v="+videoID) + "&format=json"
-	req, err := http.NewRequestWithContext(reqCtx, "GET", oembedURL, nil)
-	if err != nil {
-		return "", false
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
-	if err != nil {
-		return "", false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", false
-	}
-	var payload struct {
-		Title string `json:"title"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || strings.TrimSpace(payload.Title) == "" {
-		return "", false
-	}
-	return payload.Title, true
-}
-
-// [findFirstWorkingYouTubeVideo] Tác dụng: Dò tìm phần tử first working you tube video | Gọi tới: context.WithTimeout, cancel, http.NewRequestWithContext, Set, Do, Close, Read, checkYouTubeOEmbed.
-func findFirstWorkingYouTubeVideo(ctx context.Context, searchURL string) (string, string, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, "GET", searchURL, nil)
-	if err != nil {
-		return "", "", false
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-	req.Header.Set("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7")
-	resp, err := (&http.Client{Timeout: 6 * time.Second}).Do(req)
-	if err != nil {
-		return "", "", false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", "", false
-	}
-	var buf [512 * 1024]byte
-	n := 0
-	for n < len(buf) {
-		k, readErr := resp.Body.Read(buf[n:])
-		n += k
-		if readErr != nil {
-			break
-		}
-	}
-	htmlText := string(buf[:n])
-	const marker = `"videoId":"`
-	seen := make(map[string]bool)
-	checked := 0
-	for {
-		idx := strings.Index(htmlText, marker)
-		if idx < 0 {
-			break
-		}
-		htmlText = htmlText[idx+len(marker):]
-		end := strings.IndexByte(htmlText, '"')
-		if end != 11 {
-			continue
-		}
-		candidate := htmlText[:11]
-		if seen[candidate] {
-			continue
-		}
-		seen[candidate] = true
-		if title, ok := checkYouTubeOEmbed(ctx, candidate); ok {
-			return candidate, title, true
-		}
-		checked++
-		if checked >= 5 {
-			break
-		}
-	}
-	return "", "", false
-}
-
 // [browserArtifactDir] Tác dụng: Xử lý nghiệp vụ trình duyệt tự động tệp thành phẩm (Artifact) dir | Gọi tới: filepath.Abs, filepath.EvalSymlinks, os.MkdirAll, filepath.Rel, filepath.IsAbs.
 func browserArtifactDir(workspace string, extra ...string) (string, error) {
 	if strings.TrimSpace(workspace) == "" {
@@ -788,9 +723,125 @@ func browserArtifactDir(workspace string, extra ...string) (string, error) {
 	return dir, nil
 }
 
+func sameBrowserURL(destination, actual string) bool {
+	expected, expectedErr := url.Parse(destination)
+	observed, observedErr := url.Parse(actual)
+	return expectedErr == nil && observedErr == nil &&
+		strings.EqualFold(expected.Scheme, observed.Scheme) &&
+		expected.Opaque == observed.Opaque && expected.User == nil && observed.User == nil && strings.EqualFold(expected.Host, observed.Host) &&
+		strings.TrimPrefix(expected.EscapedPath(), "/") == strings.TrimPrefix(observed.EscapedPath(), "/") &&
+		equivalentQuery(expected.RawQuery, observed.RawQuery) && expected.Fragment == observed.Fragment
+}
+
+func equivalentQuery(a, b string) bool {
+	if a == b {
+		return true
+	}
+	left, e1 := url.ParseQuery(a)
+	right, e2 := url.ParseQuery(b)
+	return e1 == nil && e2 == nil && left.Encode() == right.Encode()
+}
+
+// Only poll the target inventory. Never replay creation or closing during readback.
+// Empty destination means close. A missing or malformed inventory is not proof.
+func verifyTabChange(ctx context.Context, list func(context.Context) ([]chromeTarget, error), id, destination string) error {
+	if id == "" {
+		return errors.New("missing tab identity")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		targets, err := list(ctx)
+		if err == nil && targets != nil && ctx.Err() == nil {
+			match := destination == ""
+			for _, target := range targets {
+				if target.ID != id {
+					continue
+				}
+				match = destination != "" && target.Type == "page" && sameBrowserURL(destination, target.URL)
+				break
+			}
+			if match {
+				digest := sha256.Sum256([]byte("tab\n" + id + "\n" + destination))
+				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{StateReadbackSHA256: fmt.Sprintf("%x", digest)})
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-tick.C:
+		}
+	}
+	return fmt.Errorf("could not confirm browser tab state: %w", ctx.Err())
+}
+
 // [ChromeController.evaluate] Tác dụng: Xử lý nghiệp vụ evaluate | Gọi tới: call, json.Unmarshal, truncateBrowserText, json.Marshal.
+func (c *ChromeController) verifyNavigation(ctx context.Context, call func(string, any) (json.RawMessage, error), targetID, frameID, destination string) error {
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(75 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		actual, err := c.evaluate(ctx, call, "location.href")
+		if err == nil {
+			if sameBrowserURL(destination, actual) {
+				digest := sha256.Sum256([]byte(targetID + "\n" + frameID + "\n" + actual))
+				capabilities.RecordToolEvidence(ctx, capabilities.ToolEvidence{StateReadbackSHA256: fmt.Sprintf("%x", digest)})
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return errors.New("browser accepted navigation but the requested URL could not be verified in the target")
+		case <-tick.C:
+		}
+	}
+}
+
 func (c *ChromeController) evaluate(ctx context.Context, call func(string, any) (json.RawMessage, error), expression string) (string, error) {
-	result, err := call("Runtime.evaluate", map[string]any{"expression": expression, "returnByValue": true, "awaitPromise": true})
+	return evaluateBrowserScript(call, map[string]any{"expression": expression, "returnByValue": true, "awaitPromise": true})
+}
+
+func (c *ChromeController) observePage(call func(string, any) (json.RawMessage, error), expression string) (string, error) {
+	result, err := call("Page.getFrameTree", nil)
+	if err != nil {
+		return "", err
+	}
+	var tree struct {
+		FrameTree struct {
+			Frame struct {
+				ID string `json:"id"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+	if err := json.Unmarshal(result, &tree); err != nil {
+		return "", err
+	}
+	if tree.FrameTree.Frame.ID == "" {
+		return "", errors.New("Chrome did not return the document frame ID")
+	}
+	result, err = call("Page.createIsolatedWorld", map[string]any{"frameId": tree.FrameTree.Frame.ID, "worldName": "ttg-page-observation"})
+	if err != nil {
+		return "", err
+	}
+	var world struct {
+		ContextID int `json:"executionContextId"`
+	}
+	if err := json.Unmarshal(result, &world); err != nil {
+		return "", err
+	}
+	if world.ContextID <= 0 {
+		return "", errors.New("Chrome did not return the isolated context ID")
+	}
+	return evaluateBrowserScript(call, map[string]any{"expression": expression, "returnByValue": true, "contextId": world.ContextID})
+}
+
+func evaluateBrowserScript(call func(string, any) (json.RawMessage, error), params map[string]any) (string, error) {
+	result, err := call("Runtime.evaluate", params)
 	if err != nil {
 		return "", err
 	}
@@ -839,17 +890,18 @@ func browserStringArg(args map[string]any, key string) string {
 }
 
 // [ChromeController.setSessionTarget] Tác dụng: Thiết lập cấu hình / giá trị cho phiên hội thoại (Session) target | Tệp: internal/capabilities/tools/web/browser_control.go.
-func (c *ChromeController) setSessionTarget(sessionID, targetID string) {
+func (c *ChromeController) setSessionTarget(sessionID, targetID string) string {
 	if sessionID == "" {
 		sessionID = "default"
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if targetID == "" {
 		delete(c.sessionTargets, sessionID)
 	} else {
 		c.sessionTargets[sessionID] = targetID
 	}
-	c.mu.Unlock()
+	return c.sessionTargets[sessionID]
 }
 
 // [RegisterBrowserControlTool] Tác dụng: Đăng ký năng lực / công cụ trình duyệt tự động control công cụ (Tool Call) | Gọi tới: os.Getenv, os.UserCacheDir, os.TempDir, NewChromeController, m.Register.
@@ -866,9 +918,9 @@ func RegisterBrowserControlTool(m *capabilities.Manager, workspaceRoot string, c
 	}
 	m.Register(capabilities.Tool{Definition: capabilities.ToolDefinition{
 		Name: "browser_control", Category: "browser", RequiresAuth: true,
-		Description: "Control a visible persistent Chrome/Edge browser using Chrome DevTools Protocol. Actions: tabs, new_tab, switch_tab, close_tab, open/navigate, snapshot, frames, click by CSS selector, type into a focused element, press_key, back, forward, reload, evaluate JavaScript in the current page, handle_dialog (accept/dismiss), set_download_directory, downloads, and screenshot. For YouTube playback, open https://www.youtube.com/results?search_query=<url_encoded_query> instead of guessing watch?v= IDs. Downloads save under .ttgide/browser/downloads; each session owns an isolated tab.",
+		Description: "Control a visible persistent Chrome/Edge browser using Chrome DevTools Protocol. Use snapshot for the current page's title, URL and visible text, or get_text for just visible text. Both read the existing session tab. Other actions: tabs, new_tab, switch_tab, close_tab, open/navigate, frames, click, type, press_key, back, forward, reload, evaluate JavaScript, handle_dialog, set_download_directory, downloads, screenshot. Preserve requested URLs. Inspect the live page to select matching links instead of guessing IDs or assuming the first result matches. Downloads save under .ttgide/browser/downloads; each session owns an isolated tab.",
 		Parameters: map[string]any{"type": "object", "properties": map[string]any{
-			"action":   map[string]any{"type": "string", "enum": []string{"tabs", "new_tab", "switch_tab", "close_tab", "open", "navigate", "snapshot", "frames", "click", "type", "press_key", "back", "forward", "reload", "evaluate", "handle_dialog", "set_download_directory", "downloads", "screenshot"}},
+			"action":   map[string]any{"type": "string", "enum": []string{"tabs", "new_tab", "switch_tab", "close_tab", "open", "navigate", "snapshot", "get_text", "frames", "click", "type", "press_key", "back", "forward", "reload", "evaluate", "handle_dialog", "set_download_directory", "downloads", "screenshot"}},
 			"frame_id": map[string]any{"type": "string", "description": "Optional attached frame session id from action=frames (attachedSessions). Routes click/type/press_key/evaluate/snapshot/screenshot into that cross-origin iframe or popup instead of the top-level page."},
 			"url":      map[string]any{"type": "string"}, "target_id": map[string]any{"type": "string"}, "selector": map[string]any{"type": "string"},
 			"guid": map[string]any{"type": "string"},
@@ -1377,7 +1429,7 @@ type chromeTarget struct {
 	Type                 string `json:"type"`
 	Title                string `json:"title"`
 	URL                  string `json:"url"`
-	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl,omitempty"`
 }
 
 // [cdpClient] Cấu trúc dữ liệu (struct) biểu diễn cdp client (internal/capabilities/tools/web/browser_control.go).

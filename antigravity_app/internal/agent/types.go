@@ -354,6 +354,7 @@ type AgentRuntimeConfig struct {
 	WorkspaceRoot            string               `json:"-"`
 	SupportsVision           *bool                `json:"supportsVision,omitempty"`
 	FallbackModels           []MultiAIConfig      `json:"fallbackModels,omitempty"`
+	RecoverProviderInPlace   bool                 `json:"-"`
 	SubagentModel            *MultiAIConfig       `json:"subagentModel,omitempty"`
 	EscalationModel          *MultiAIConfig       `json:"escalationModel,omitempty"`
 	// VisionModel is the auxiliary route that describes attached images when

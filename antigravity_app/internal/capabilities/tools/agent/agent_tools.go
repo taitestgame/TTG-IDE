@@ -6,12 +6,14 @@ package agenttools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	snowballenglish "github.com/kljensen/snowball/english"
 	"ttgide/internal/capabilities"
@@ -33,6 +35,7 @@ type backgroundSubagentHost interface {
 	StartSubAgentBackground(ctx context.Context, task, instructions string) (string, error)
 	StartSubAgentBackgroundBatch(ctx context.Context, tasks []capabilities.SubagentTask) ([]string, error)
 	ManageSubagents(ctx context.Context, action, jobID, message string) (string, error)
+	WaitForAnySubagent(ctx context.Context, ids []string) (string, error)
 }
 
 // [todoListHost] Giao diện (interface) định nghĩa hợp đồng phương thức cho todo list host (internal/capabilities/tools/agent/agent_tools.go).
@@ -510,12 +513,14 @@ func RegisterManageSubagentsTool(m *capabilities.Manager, host AgentHost) {
 	m.Register(capabilities.Tool{
 		Definition: capabilities.ToolDefinition{
 			Name:        "manage_subagent",
-			Description: "List, inspect, wait for, steer, or stop background subagent jobs started in this chat.",
+			Description: "List, inspect, wait for, steer, or stop background subagent jobs started in this chat. Use wait_any to collect whichever of several jobs finishes. Use timeout_seconds on either wait action to continue working if no result is ready.",
 			Category:    "agent",
 			Parameters: map[string]any{"type": "object", "properties": map[string]any{
-				"action":  map[string]any{"type": "string", "enum": []string{"list", "status", "wait", "stop", "steer"}},
-				"job_id":  map[string]any{"type": "string", "description": "Job handle returned by spawn_subagent; omit for list"},
-				"message": map[string]any{"type": "string", "maxLength": 8000, "description": "New direction for a running subagent; required for steer"},
+				"action":          map[string]any{"type": "string", "enum": []string{"list", "status", "wait", "wait_any", "stop", "steer"}},
+				"job_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 10, "uniqueItems": true, "description": "Job handles to wait on; required for wait_any."},
+				"job_id":          map[string]any{"type": "string", "description": "Job handle returned by spawn_subagent; omit for list"},
+				"message":         map[string]any{"type": "string", "maxLength": 8000, "description": "New direction for a running subagent; required for steer"},
+				"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Optional maximum wait in seconds for wait or wait_any. Expiry leaves the jobs running."},
 			}, "required": []string{"action"}, "additionalProperties": false},
 		},
 		Handler: func(ctx context.Context, args map[string]any) (string, error) {
@@ -526,7 +531,41 @@ func RegisterManageSubagentsTool(m *capabilities.Manager, host AgentHost) {
 			action, _ := args["action"].(string)
 			jobID, _ := args["job_id"].(string)
 			message, _ := args["message"].(string)
-			return manager.ManageSubagents(ctx, action, jobID, message)
+			waitContext := ctx
+			waitExpired := errors.New("subagent poll expired")
+			if value, present := args["timeout_seconds"]; present {
+				seconds := intArg(value, 0)
+				if (action != "wait" && action != "wait_any") || seconds < 1 || seconds > 30 {
+					return "", fmt.Errorf("timeout_seconds must be 1–30 and may only be used with wait or wait_any")
+				}
+				var stop context.CancelFunc
+				waitContext, stop = context.WithTimeoutCause(ctx, time.Duration(seconds)*time.Second, waitExpired)
+				defer stop()
+			}
+			var response string
+			var err error
+			if action == "wait_any" {
+				var ids []string
+				switch values := args["job_ids"].(type) {
+				case []string:
+					ids = values
+				case []any:
+					for _, value := range values {
+						id, ok := value.(string)
+						if !ok {
+							return "", fmt.Errorf("job_ids must contain strings")
+						}
+						ids = append(ids, id)
+					}
+				}
+				response, err = manager.WaitForAnySubagent(waitContext, ids)
+			} else {
+				response, err = manager.ManageSubagents(waitContext, action, jobID, message)
+			}
+			if errors.Is(err, context.DeadlineExceeded) && context.Cause(waitContext) == waitExpired && ctx.Err() == nil {
+				return "{\"status\":\"wait_timed_out\",\"message\":\"No job result became available within this wait.\"}", nil
+			}
+			return response, err
 		},
 	})
 }
@@ -872,12 +911,24 @@ func withSubagentContext(task, reference string) string {
 }
 
 // [RegisterToolBridge] Tác dụng: Đăng ký năng lực / công cụ công cụ (Tool Call) bridge | Gọi tới: m.Register, searchTools, scoped.DescribeToolsForSession, describer.DescribeTools, scoped.CallBridgeTools, dispatcher.CallTools.
+type discoveryScopeKey struct{}
+
+// WithDiscoveryScope narrows catalog visibility for this turn only. Execution
+// is independently authorized by the broker, including argument-level checks.
+func WithDiscoveryScope(ctx context.Context, allowed func(string) bool) context.Context {
+	return context.WithValue(ctx, discoveryScopeKey{}, allowed)
+}
+func discoveryScope(ctx context.Context) func(string) bool {
+	allowed, _ := ctx.Value(discoveryScopeKey{}).(func(string) bool)
+	return allowed
+}
+
 func RegisterToolBridge(m *capabilities.Manager, host AgentHost) {
 	m.Register(capabilities.Tool{Definition: capabilities.ToolDefinition{
 		Name: "tool_search", Category: "agent",
 		Description: "Search available tools by capability. Returns matching names and descriptions. Call tool_describe for their input schemas before invoking a deferred tool.",
 		Parameters:  map[string]any{"type": "object", "properties": map[string]any{"query": map[string]any{"type": "string"}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 30}}, "required": []string{"query"}},
-	}, Handler: func(_ context.Context, args map[string]any) (string, error) {
+	}, Handler: func(ctx context.Context, args map[string]any) (string, error) {
 		query, _ := args["query"].(string)
 		if strings.TrimSpace(query) == "" {
 			return "", fmt.Errorf("query is required")
@@ -894,13 +945,13 @@ func RegisterToolBridge(m *capabilities.Manager, host AgentHost) {
 		if capProv, ok := host.(toolCapabilityMetadataProvider); ok {
 			capFn = capProv.ToolRequiredCapabilities
 		}
-		return searchToolsWithMetadata(m, query, limit, deferredFn, capFn), nil
+		return searchToolsWithMetadata(m, query, limit, deferredFn, capFn, discoveryScope(ctx)), nil
 	}})
 	m.Register(capabilities.Tool{Definition: capabilities.ToolDefinition{
 		Name: "tool_describe", Category: "agent",
 		Description: "Load the exact input schemas for one or more tools returned by tool_search. Once loaded, those tools become available to the model on the next turn.",
 		Parameters:  map[string]any{"type": "object", "properties": map[string]any{"names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "maxItems": 10}}, "required": []string{"names"}},
-	}, Handler: func(_ context.Context, args map[string]any) (string, error) {
+	}, Handler: func(ctx context.Context, args map[string]any) (string, error) {
 		describer, ok := host.(toolDescribeHost)
 		if !ok {
 			return "", fmt.Errorf("tool schema discovery is unavailable")
@@ -914,6 +965,9 @@ func RegisterToolBridge(m *capabilities.Manager, host AgentHost) {
 			name, ok := value.(string)
 			if !ok || strings.TrimSpace(name) == "" {
 				return "", fmt.Errorf("each tool name must be a non-empty string")
+			}
+			if allowed := discoveryScope(ctx); allowed != nil && !allowed(name) {
+				return "", fmt.Errorf("Tool %q is unavailable in this turn. Use only tools returned by the current search or explain the permission limit.", name)
 			}
 			toolNames = append(toolNames, name)
 		}
@@ -974,50 +1028,31 @@ type toolCapabilityMetadataProvider interface {
 	ToolRequiredCapabilities(name string) []string
 }
 
-// toolSemanticGlossary provides static bilingual (English + Vietnamese) capability descriptors
-// indexed ONLY on tool catalog documents for BM25 tool_search retrieval (never used for user intent routing).
-func toolSemanticGlossary(name, category string) string {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	switch lower {
-	case "desktop_control":
-		return "desktop window app application launch close list screenshot capture screen display chụp ảnh màn hình cửa sổ ứng dụng mở đóng phần mềm máy tính"
-	case "browser_control", "fetch_web_browser":
-		return "browser chrome cdp web page click navigate tab dom trình duyệt web trang mạng điều khiển mở trang chụp trang"
-	case "search_web", "fetch_web_request":
-		return "internet search web fetch http url documentation lookup tìm kiếm web tra cứu mạng đọc liên kết tài liệu"
-	case "schedule":
-		return "cron timer reminder recurring schedule alarm job lập lịch hẹn giờ nhắc nhở định kỳ tự động mỗi ngày mỗi sáng"
-	case "generate_image":
-		return "image picture illustration mockup artwork draw render tạo ảnh sinh hình ảnh vẽ minh họa thiết kế ảnh"
-	case "vision_analyze":
-		return "vision image ocr inspect photo screenshot diagram phân tích ảnh đọc chữ trong ảnh nhận diện hình ảnh"
-	case "extract_symbols":
-		return "ast symbol outline function struct class method signature trích xuất ký hiệu hàm lớp cấu trúc cây cú pháp"
-	case "session_search":
-		return "conversation history recall past chat session transcript message tìm lịch sử trò chuyện hội thoại cũ tin nhắn trước phiên chat ký ức"
-	case "ide_control":
-		return "delegate coding agent ide handoff task code edit giao việc cho coding agent ủy quyền sửa mã nguồn dự án"
-	case "spawn_subagent", "manage_subagent":
-		return "subagent parallel worker delegate background job phân tách tác vụ con chạy song song subagent nền"
-	case "living_codebase_analyze":
-		return "architecture dependency graph impact blast radius symbol callgraph phân tích kiến trúc phụ thuộc phạm vi ảnh hưởng biểu tượng"
-	case "causal_analyze_failure":
-		return "root cause failure stacktrace test crash bug diagnosis phân tích nguyên nhân gốc lỗi kiểm thử sập chương trình"
-	case "experiment_run_controlled":
-		return "experiment benchmark hypothesis verification sandbox thử nghiệm kiểm chứng có kiểm soát"
-	case "send_file":
-		return "export deliver pdf docx csv attachment report gửi tệp xuất báo cáo đính kèm tài liệu"
-	case "git_action":
-		return "git status diff commit branch log version control quản lý phiên bản kho mã nguồn thay đổi"
-	case "skill_view", "skills_list", "skill_manage":
-		return "skill workflow instruction playbook kỹ năng hướng dẫn quy trình chuyên môn"
-	case "manage_mcp_server", "call_mcp_tool", "list_mcp_tools":
-		return "mcp model context protocol external server plugin kết nối máy chủ mcp công cụ mở rộng"
+// Expand concepts from actual catalog metadata, including newly registered tools.
+// No tool IDs, dispatch decisions or permission changes belong here.
+var catalogTerms = map[string]string{
+	"desktop": "window application máy tính cửa sổ", "application": "ứng dụng phần mềm", "launch": "open mở", "close": "đóng",
+	"screenshot": "capture chụp ảnh màn hình", "browser": "trình duyệt điều hướng trang", "navigate": "điều hướng",
+	"web": "internet mạng trang", "search": "lookup tìm kiếm tra cứu", "fetch": "đọc tải liên kết",
+	"schedule": "cron reminder hẹn giờ lập lịch nhắc nhở định kỳ", "image": "picture ảnh hình", "generate": "tạo sinh", "vision": "ocr phân tích ảnh",
+	"symbol": "ký hiệu hàm lớp", "session": "phiên hội thoại", "history": "lịch sử", "memory": "ký ức bộ nhớ",
+	"delegate": "giao việc ủy quyền", "subagent": "parallel tác vụ con song song", "code": "mã nguồn", "edit": "sửa",
+	"architecture": "kiến trúc", "dependency": "phụ thuộc", "failure": "lỗi nguyên nhân", "test": "kiểm thử", "experiment": "thử nghiệm",
+	"send": "gửi", "file": "tệp tập tin", "report": "báo cáo", "git": "kho mã phiên bản", "skill": "kỹ năng quy trình",
+	"mcp": "kết nối tích hợp", "server": "máy chủ", "command": "lệnh", "run": "chạy", "read": "đọc", "write": "ghi",
+}
+
+func catalogTokens(tool capabilities.ToolDefinition) []string {
+	text := tool.Name + " " + tool.Description + " " + tool.Category + " " + toolSearchParameterNames(tool.Parameters)
+	tokens := tokenizeToolQuery(text)
+	seen := map[string]bool{}
+	for _, word := range toolQueryTokenPattern.FindAllString(strings.ToLower(text), -1) {
+		if extra := catalogTerms[word]; extra != "" && !seen[word] {
+			seen[word] = true
+			tokens = append(tokens, tokenizeToolQuery(extra)...)
+		}
 	}
-	if strings.HasPrefix(lower, "mcp__") || strings.Contains(strings.ToLower(category), "mcp") {
-		return "mcp external integration server ticket issue document kết nối mở rộng tích hợp ngoài"
-	}
-	return ""
+	return tokens
 }
 
 var toolQueryStopwords = map[string]bool{
@@ -1033,7 +1068,7 @@ func searchTools(m *capabilities.Manager, query string, limit int, policies ...f
 	if len(policies) > 0 {
 		deferredFn = policies[0]
 	}
-	return searchToolsWithMetadata(m, query, limit, deferredFn, nil)
+	return searchToolsWithMetadata(m, query, limit, deferredFn, nil, nil)
 }
 
 func fallbackRequiredCapabilitiesFromEffects(m *capabilities.Manager, toolName string) []string {
@@ -1054,7 +1089,14 @@ func fallbackRequiredCapabilitiesFromEffects(m *capabilities.Manager, toolName s
 	return out
 }
 
-func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, deferredFn func(string) bool, capFn func(string) []string) string {
+func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, deferredFn func(string) bool, capFn func(string) []string, allowed func(string) bool) string {
+	if limit <= 0 {
+		return encodeToolSearchResults(query, nil)
+	}
+	identifiers := map[string]bool{}
+	for _, id := range toolIdentifierPattern.FindAllString(strings.ToLower(query), -1) {
+		identifiers[strings.Trim(id, ".-")] = true
+	}
 	rawTokens := tokenizeToolQuery(query)
 	var queryTokens []string
 	for _, tok := range rawTokens {
@@ -1071,7 +1113,7 @@ func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, d
 	}
 	var found []toolSearchMatch
 	for _, tool := range m.GetDefinitions() {
-		if !m.ToolEnabled(tool.Name) || tool.Name == "tool_search" || tool.Name == "tool_describe" || tool.Name == "tool_call" {
+		if (allowed != nil && !allowed(tool.Name)) || !m.ToolEnabled(tool.Name) || tool.Name == "tool_search" || tool.Name == "tool_describe" || tool.Name == "tool_call" {
 			continue
 		}
 		var reqCaps []string
@@ -1080,7 +1122,7 @@ func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, d
 		} else {
 			reqCaps = fallbackRequiredCapabilitiesFromEffects(m, tool.Name)
 		}
-		tokens := tokenizeToolQuery(tool.Name + " " + tool.Description + " " + tool.Category + " " + toolSearchParameterNames(tool.Parameters) + " " + toolSemanticGlossary(tool.Name, tool.Category))
+		tokens := catalogTokens(tool)
 		found = append(found, toolSearchMatch{
 			Name:                 tool.Name,
 			Description:          tool.Description,
@@ -1120,8 +1162,6 @@ func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, d
 			continue
 		}
 		answerable[token] = true
-		_ = gate
-		_ = gateIDF
 		idf := math.Log(1 + (float64(len(found)-df)+0.5)/(float64(df)+0.5))
 		if idf > gateIDF || (idf == gateIDF && (gate == "" || token < gate)) {
 			gate, gateIDF = token, idf
@@ -1143,11 +1183,10 @@ func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, d
 				coverage++
 			}
 		}
-		lowerQuery := strings.ToLower(strings.TrimSpace(query))
 		lowerToolName := strings.ToLower(tool.Name)
 		if strings.EqualFold(tool.Name, strings.TrimSpace(query)) {
 			tool.score = math.MaxFloat64
-		} else if lowerToolName != "" && strings.Contains(lowerQuery, lowerToolName) {
+		} else if lowerToolName != "" && identifiers[lowerToolName] {
 			tool.score = 1000.0 + bm25ToolScore(queryTokens, tool.tokens, docFrequency, len(found), averageLength)
 		} else if coverage >= requiredCoverage {
 			// M4 D10 closure: rank by BM25 + coverage without single-token highest-IDF veto
@@ -1165,6 +1204,7 @@ func searchToolsWithMetadata(m *capabilities.Manager, query string, limit int, d
 	return encodeToolSearchResults(query, found)
 }
 
+var toolIdentifierPattern = regexp.MustCompile("[\\pL\\pN_.-]+")
 var toolQueryTokenPattern = regexp.MustCompile(`(?i)[\pL\pN]+`)
 
 // [tokenizeToolQuery] Tác dụng: Xử lý nghiệp vụ tokenize công cụ (Tool Call) query | Gọi tới: toolQueryTokenPattern.FindAllString, stemToolSearchToken.
@@ -1186,18 +1226,61 @@ func stemToolSearchToken(token string) string {
 	return snowballenglish.Stem(token, true)
 }
 
-// [toolSearchParameterNames] Tác dụng: Xử lý nghiệp vụ công cụ (Tool Call) search parameter names | Tệp: internal/capabilities/tools/agent/agent_tools.go.
+// Only index schema metadata. Ignore defaults, examples and runtime arguments.
 func toolSearchParameterNames(parameters map[string]any) string {
-	properties, ok := parameters["properties"].(map[string]any)
-	if !ok || len(properties) == 0 {
-		return ""
+	var out strings.Builder
+	remaining := 128
+	add := func(v any) {
+		if text, ok := v.(string); ok && len(text) <= 1024 && out.Len()+len(text) < 8192 {
+			out.WriteString(text)
+			out.WriteByte(' ')
+		}
 	}
-	names := make([]string, 0, len(properties))
-	for name := range properties {
-		names = append(names, name)
+	var visit func(any, int)
+	visit = func(raw any, depth int) {
+		node, ok := raw.(map[string]any)
+		if !ok || depth > 6 || remaining <= 0 {
+			return
+		}
+		remaining--
+		add(node["title"])
+		add(node["description"])
+		add(node["const"])
+		switch values := node["enum"].(type) {
+		case []string:
+			for _, value := range values[:min(64, len(values))] {
+				add(value)
+			}
+		case []any:
+			for _, value := range values[:min(64, len(values))] {
+				add(value)
+			}
+		}
+		props, _ := node["properties"].(map[string]any)
+		names := make([]string, 0, len(props))
+		for name := range props {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names[:min(128, len(names))] {
+			add(name)
+		}
+		for _, name := range names[:min(128, len(names))] {
+			if remaining == 0 {
+				break
+			}
+			visit(props[name], depth+1)
+		}
+		visit(node["items"], depth+1)
+		for _, k := range []string{"oneOf", "anyOf", "allOf"} {
+			options, _ := node[k].([]any)
+			for _, option := range options[:min(32, len(options))] {
+				visit(option, depth+1)
+			}
+		}
 	}
-	sort.Strings(names)
-	return strings.Join(names, " ")
+	visit(parameters, 0)
+	return strings.TrimSpace(out.String())
 }
 
 // [bm25ToolScore] Tác dụng: Xử lý nghiệp vụ bm25 công cụ (Tool Call) score | Tệp: internal/capabilities/tools/agent/agent_tools.go.
@@ -1227,7 +1310,12 @@ func filterAndRankToolMatches(matches []toolSearchMatch, limit int) []toolSearch
 			filtered = append(filtered, match)
 		}
 	}
-	sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].score > filtered[j].score })
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if filtered[i].score == filtered[j].score {
+			return filtered[i].Name < filtered[j].Name
+		}
+		return filtered[i].score > filtered[j].score
+	})
 	if len(filtered) > limit {
 		filtered = filtered[:limit]
 	}
@@ -1236,6 +1324,9 @@ func filterAndRankToolMatches(matches []toolSearchMatch, limit int) []toolSearch
 
 // [encodeToolSearchResults] Tác dụng: Mã hóa dữ liệu công cụ (Tool Call) search results | Gọi tới: json.Marshal.
 func encodeToolSearchResults(query string, found []toolSearchMatch) string {
+	if found == nil {
+		found = []toolSearchMatch{}
+	}
 	encoded, _ := json.Marshal(map[string]any{"query": query, "tools": found})
 	return string(encoded)
 }

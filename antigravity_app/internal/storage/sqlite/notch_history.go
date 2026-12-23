@@ -21,7 +21,7 @@ func (d *DB) NotchMessages(workspace, session string) ([]MessageRecord, error) {
 	rows, err := d.conn.Query(`SELECT id,session_id,sender,
  CASE WHEN instr(content,'[IMAGE_BASE64:')>0 THEN substr(content,1,min(8000,instr(content,'[IMAGE_BASE64:')-1)) ELSE substr(content,1,8000) END,
  CASE WHEN json_valid(tool_calls_json) THEN json_object('files',coalesce(json_extract(tool_calls_json,'$.files'),json_extract(tool_calls_json,'$.artifacts'),json_extract(tool_calls_json,'$.plan.artifacts'))) ELSE '{}' END,timestamp
- FROM messages WHERE session_id=? AND sender IN ('user','assistant','agent','error') ORDER BY rowid DESC LIMIT 25`, session)
+ FROM messages WHERE session_id=? AND sender IN ('user','assistant','agent','error') ORDER BY rowid DESC LIMIT 8`, session)
 	if err != nil {
 		return nil, err
 	}

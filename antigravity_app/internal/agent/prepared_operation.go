@@ -78,6 +78,28 @@ func (h *AgentRuntime) PrepareOperationWithBindings(ctx context.Context, session
 	return h.prepareOperation(ctx, session, call, manager, bindings, nil)
 }
 
+// Drop only empty optional fields before authorization and journal identity.
+func terminalArgs(args map[string]any) map[string]any {
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		switch k {
+		case "code_navigation", "go_lsp":
+			if obj, ok := v.(map[string]any); ok && len(obj) == 0 {
+				continue
+			}
+			if v == nil {
+				continue
+			}
+		case "command", "script_args", "script_path", "interpreter", "cwd", "shell", "venv", "wait_ms", "interactive_pty":
+			if v == nil {
+				continue
+			}
+		}
+		out[k] = v
+	}
+	return out
+}
+
 func (h *AgentRuntime) prepareOperation(ctx context.Context, session string, call ToolCall, manager *capabilities.Manager, bindings map[string]ResultBinding, predecessors []*ResultHandle) (*PreparedOperation, error) {
 	ctx = WithRequestID(ctx, ResolveRequestID(ctx, session))
 	if manager == nil {
@@ -108,8 +130,11 @@ func (h *AgentRuntime) prepareOperation(ctx context.Context, session string, cal
 			return nil, fmt.Errorf("DATAFLOW_DEPENDENCY_LIMIT")
 		}
 	}
-	incomingCall := call
 	canonTool := manager.CanonicalToolName(call.Name)
+	if canonTool == "run_command" {
+		call.Arguments = terminalArgs(call.Arguments)
+	}
+	incomingCall := call
 	if !manager.ToolEnabled(canonTool) || !manager.ToolEnabled(call.Name) {
 		return nil, fmt.Errorf("TOOL_DISABLED_BY_USER: tool %q is disabled in IDE settings", canonTool)
 	}

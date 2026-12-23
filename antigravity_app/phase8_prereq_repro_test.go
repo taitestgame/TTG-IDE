@@ -4,14 +4,72 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"ttgide/internal/agent"
+	"ttgide/internal/capabilities"
+	skilltools "ttgide/internal/capabilities/tools/skills"
 	tfContext "ttgide/internal/context"
 	"ttgide/internal/skills"
 	"ttgide/internal/storage/sqlite"
 )
+
+func TestAssistantAutoApproveAppliesOnlyToDesktopFullOperations(t *testing.T) {
+	ctx := context.WithValue(context.Background(), desktopAssistantTurnKey{}, "asst_local")
+	req := agent.TaskAuthorizationRequest{
+		SessionID: "asst_local", PermissionMode: "full", ToolName: "tool_forge", ToolAction: "create",
+		RequestedCapabilities: []agent.ActionCapability{agent.CapExternalMutation},
+	}
+	if !autoApproveAssistantOperation(ctx, req) {
+		t.Fatal("local full mode should allow creating a reusable tool")
+	}
+	if autoApproveAssistantOperation(context.Background(), req) {
+		t.Fatal("remote request must not inherit desktop approval")
+	}
+	req.ToolAction = "delete"
+	if autoApproveAssistantOperation(ctx, req) {
+		t.Fatal("forge deletion needs its own authorization")
+	}
+	req.ToolName, req.ToolAction = "browser_control", "open"
+	if !autoApproveAssistantOperation(ctx, req) {
+		t.Fatal("local full mode should allow navigation")
+	}
+	req.PermissionMode = "ask"
+	if autoApproveAssistantOperation(ctx, req) {
+		t.Fatal("ask mode must retain approval")
+	}
+}
+
+func TestForgedGoToolRegistersAndUsesIsolatedKernel(t *testing.T) {
+	m := capabilities.NewManager()
+	skilltools.RegisterSkillsTools(m, filepath.Join(t.TempDir(), ".ttgide", "skills"))
+	m.Register(capabilities.Tool{
+		Definition: capabilities.ToolDefinition{Name: "execute_code"},
+		Handler: func(_ context.Context, args map[string]any) (string, error) {
+			if args["max_tool_calls"] != 0 || args["reset"] != true || args["_session_id"] != "asst_test:forge:custom_echo" {
+				t.Fatalf("unexpected kernel limits: %v", args)
+			}
+			if code, _ := args["code"].(string); strings.Contains(code, "{{TTG_TOOL_ARGS}}") || !strings.Contains(code, "sample") {
+				t.Fatalf("input was not substituted: %s", code)
+			}
+			return "sample", nil
+		},
+	})
+	ctx, sink := capabilities.WithToolEvidenceSink(t.Context())
+	_, err := m.Execute(ctx, "tool_forge", map[string]any{
+		"action": "create", "name": "echo", "description": "Echo input JSON using Go", "runtime": "go",
+		"script": `import "fmt"; fmt.Println({{TTG_TOOL_ARGS}})`,
+	})
+	if err != nil || sink.Snapshot().StateReadbackSHA256 == "" {
+		t.Fatalf("forge did not verify its stored definition: %v", err)
+	}
+	out, err := m.Execute(ctx, "custom_echo", map[string]any{"input": "sample", "_session_id": "asst_test"})
+	if err != nil || out != "sample" {
+		t.Fatalf("registered tool returned %q, %v", out, err)
+	}
+}
 
 func TestPhase8_PrereqA_FixtureCannotAutoActivate(t *testing.T) {
 	ws := t.TempDir()

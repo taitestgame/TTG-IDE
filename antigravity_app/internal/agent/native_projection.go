@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
 	"ttgide/internal/capabilities"
+	webTool "ttgide/internal/capabilities/tools/web"
 	projectcontext "ttgide/internal/context"
 	nh "ttgide/internal/nextharness"
 )
@@ -27,6 +29,54 @@ func hasNativeDSMLCall(text string) bool {
 	return false
 }
 
+func isNativeToolDiscovery(name string) bool {
+	switch name {
+	case "tool_search", "tool_describe", "list_mcp_tools":
+		return true
+	default:
+		return false
+	}
+}
+
+// Only surface structured untimed search hits, never snippets or inferred links.
+func partialSearchLinks(text string, r *ExecutionReceipt, seen map[string]bool) string {
+	if r.Metadata["search_evidence_present"] != "true" || r.Metadata["search_time_range"] != "any" {
+		return ""
+	}
+	_, raw, ok := strings.Cut(text, "\n<search_web_metadata_json>")
+	if !ok {
+		return ""
+	}
+	raw, tail, ok := strings.Cut(raw, "</search_web_metadata_json>")
+	var report webTool.SearchWebReport
+	if !ok || strings.TrimSpace(tail) != "" || json.Unmarshal([]byte(raw), &report) != nil || report.TimeRange != "any" {
+		return ""
+	}
+	var links []string
+	for _, hit := range report.Results {
+		u, e := url.Parse(hit.URL)
+		if e != nil || u.Hostname() == "" || u.User != nil || u.Scheme != "https" && u.Scheme != "http" || len(hit.URL) > 480 || strings.ContainsAny(hit.URL, " <>[]()\\\n\r\t") || seen[hit.URL] || RedactDiagnosticText(hit.URL) != hit.URL {
+			continue
+		}
+		title := strings.Join(strings.Fields(hit.Title), " ")
+		title = strings.Map(func(r rune) rune {
+			if strings.ContainsRune("[]<>\\*_!\x60", r) {
+				return -1
+			}
+			return r
+		}, title)
+		if strings.TrimSpace(title) == "" {
+			continue
+		}
+		seen[hit.URL] = true
+		links = append(links, "["+truncateUTF8BytesSafe(title, 140)+"]("+hit.URL+")")
+		if len(links) == 3 {
+			break
+		}
+	}
+	return strings.Join(links, "\n")
+}
+
 func (h *AgentRuntime) nativePartialEvidence(session string, calls []ToolCall, credentials ...string) string {
 	privacy, err := h.nativePrivacy(session, "")
 	if err != nil {
@@ -35,19 +85,67 @@ func (h *AgentRuntime) nativePartialEvidence(session string, calls []ToolCall, c
 	const maxBytes = 12 << 10
 	var results []string
 	seen := make(map[string]bool)
+	seenLinks := make(map[string]bool)
 	size := 0
 	for i := len(calls) - 1; i >= 0; i-- {
 		call := calls[i]
 		r := call.Receipt
-		if r == nil || !r.Verified || !r.Success ||
-			(r.Outcome != capabilities.OutcomeCommitted && r.Outcome != capabilities.OutcomeNoEffect) {
+		if r == nil || !r.Success {
+			continue
+		}
+		label := r.CanonicalID
+		switch {
+		case r.Verified && (r.Outcome == capabilities.OutcomeCommitted || r.Outcome == capabilities.OutcomeNoEffect):
+		case r.Outcome == capabilities.OutcomeObserved && r.Metadata["process_exit_verified"] == "true":
+			label += " (observed process output; side effects unverified)"
+		default:
+			continue
+		}
+		// File contents stay in the tool details. Partial answers carry the
+		// result of verification, not a transcript of source inspection.
+		if label == "read_file" || isNativeToolDiscovery(label) {
 			continue
 		}
 		text := strings.TrimSpace(call.Result)
-		if text == "" || privacy.excludes(text) || seen[text] {
+		if text == "" || privacy.excludes(text) {
+			continue
+		}
+		if label == "list_dir" {
+			text = "Directory listing is available in the tool details."
+		}
+		if seen[text] {
 			continue
 		}
 		seen[text] = true
+		if label == "search_web" {
+			label = "Nguồn tìm thấy · chưa xác minh nội dung"
+			text = partialSearchLinks(text, r, seenLinks)
+			if text == "" {
+				text = "Xem nguồn và kết quả truy vấn trong chi tiết công cụ."
+			}
+		} else if strings.HasPrefix(session, "asst_") {
+			switch label {
+			case "ide_control":
+				if action, _ := call.Arguments["action"].(string); action == "run_task" || action == "task_status" {
+					label = "Công việc đã giao"
+					text = "Xem trạng thái và kết quả của Vibe trong mục Công việc giao cho Vibe."
+				}
+			case "fetch_web_request", "fetch_web_browser":
+				label = "Nguồn web đã đọc"
+				if previews := webTool.FetchSourcePreviews(text); len(previews) > 0 {
+					var titles []string
+					for _, item := range previews[:min(3, len(previews))] {
+						title := strings.Join(strings.Fields(item.Title), " ")
+						if title != "" {
+							titles = append(titles, title)
+						}
+					}
+					text = strings.Join(titles, "\n")
+				} else {
+					text = "Xem nội dung và liên kết nguồn trong chi tiết công cụ."
+				}
+			}
+		}
 		for _, credential := range credentials {
 			if credential != "" {
 				text = strings.ReplaceAll(text, credential, "[REDACTED]")
@@ -57,7 +155,7 @@ func (h *AgentRuntime) nativePartialEvidence(session string, calls []ToolCall, c
 		if len(text) > 2048 {
 			text = truncateUTF8BytesSafe(text, 1536) + "\n…\n" + strings.ToValidUTF8(text[len(text)-384:], "")
 		}
-		section := r.CanonicalID + "\n> " + strings.ReplaceAll(text, "\n", "\n> ")
+		section := label + "\n> " + strings.ReplaceAll(text, "\n", "\n> ")
 		if size+len(section) > maxBytes {
 			break
 		}
@@ -219,6 +317,12 @@ func (v nativePrivacyView) history(rows []nh.Message) ([]nh.Message, error) {
 			continue
 		}
 		rewrite := hasID
+		if message["role"] == "tool" {
+			if content, ok := message["content"].(string); ok && strings.Contains(content, `"screenshot"`) && strings.Contains(content, "iVBORw0KGgo") {
+				message["content"] = "[LEGACY_DESKTOP_CAPTURE_OMITTED: image bytes stay outside model context]"
+				rewrite = true
+			}
+		}
 		if message["role"] == "user" {
 			if content, ok := message["content"].(string); ok {
 				if vision, count := parseVisionPrompt(content); count > 0 {
@@ -333,6 +437,42 @@ func (h *AgentRuntime) nativeCapabilityNotes(cfg AgentRuntimeConfig, scope Actio
 	sort.Strings(servers)
 	states = append(states, servers[:min(len(servers), 12)]...)
 	return strings.Join(states, "; ")
+}
+
+// Native events keep their original text for replay. Project attachments onto
+// the provider request as image blocks before measuring the context window.
+func nativeVisionHistory(rows []nh.Message) ([]nh.Message, error) {
+	var projected []nh.Message
+	for i, raw := range rows {
+		if !bytes.Contains(raw, []byte(imagePromptMarker+"data:image/")) {
+			continue
+		}
+		var message map[string]any
+		if err := json.Unmarshal(raw, &message); err != nil {
+			return nil, err
+		}
+		text, ok := message["content"].(string)
+		if !ok || message["role"] != "user" {
+			continue
+		}
+		blocks, count := parseVisionPrompt(text)
+		if count == 0 {
+			continue
+		}
+		message["content"] = blocks
+		wire, err := json.Marshal(message)
+		if err != nil {
+			return nil, err
+		}
+		if projected == nil {
+			projected = append([]nh.Message(nil), rows...)
+		}
+		projected[i] = wire
+	}
+	if projected == nil {
+		return rows, nil
+	}
+	return projected, nil
 }
 
 func nativeHistorySize(raw json.RawMessage) int {
